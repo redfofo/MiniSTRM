@@ -14,6 +14,8 @@ import (
 	"ministrm/internal/config"
 	"ministrm/internal/database"
 	"ministrm/internal/lifecycle"
+	"ministrm/internal/notify"
+	"ministrm/internal/outbound"
 	"ministrm/internal/pan115"
 	"ministrm/internal/strm"
 	syncsvc "ministrm/internal/sync"
@@ -57,6 +59,9 @@ func (s *Server) registerRuleRoutes() {
 
 	// Runtime settings persistence (STRM base URL, default STRM dir, encoding)
 	s.mux.HandleFunc("PUT /api/settings", s.requireAdmin(s.handleSaveSettings))
+
+	// Telegram notification test
+	s.mux.HandleFunc("POST /api/notify/telegram/test", s.requireAdmin(s.handleTestTelegramNotify))
 }
 
 func (s *Server) handleListCloudFolders(w http.ResponseWriter, r *http.Request) {
@@ -681,6 +686,13 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 		"cd2_api_url":                     true,
 		"cd2_api_token":                   true,
 		"cd2_upload_immediately":          true,
+		"telegram_enabled":                true,
+		"telegram_bot_token":              true,
+		"telegram_chat_id":                true,
+		"telegram_thread_id":              true,
+		"telegram_api_base_url":           true,
+		"telegram_batch_seconds":          true,
+		"telegram_silent":                 true,
 		"pan115_auth_strategy":            true,
 		"pan115_upload_auth":              true,
 		"pan115_download_auth":            true,
@@ -739,6 +751,19 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if rawTG, ok := body.Values["telegram_api_base_url"].(string); ok && strings.TrimSpace(rawTG) != "" {
+		if _, err := notify.NormalizeAPIBase(rawTG); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"detail": err.Error()})
+			return
+		}
+	}
+	if clearTG, ok := body.Values["clear_telegram_bot_token"].(bool); ok && clearTG {
+		if _, err := s.db.Exec(r.Context(), `DELETE FROM app_settings WHERE key='telegram_bot_token'`); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
+			return
+		}
+		s.cfg.TelegramBotToken = ""
+	}
 	if clearCD2, ok := body.Values["clear_cd2_api_token"].(bool); ok && clearCD2 {
 		if _, err := s.db.Exec(r.Context(), `DELETE FROM app_settings WHERE key='cd2_api_token'`); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
@@ -778,12 +803,19 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 		default:
 			continue
 		}
-		if (k == "emby_api_key" || k == "emby_webhook_secret" || k == "cd2_api_token") && strVal == "" {
+		if (k == "emby_api_key" || k == "emby_webhook_secret" || k == "cd2_api_token" || k == "telegram_bot_token") && strVal == "" {
 			// Blank secret leaves existing saved value untouched.
 			continue
 		}
-		if k == "strm_base_url" || k == "emby_url" || k == "cd2_api_url" {
+		if k == "strm_base_url" || k == "emby_url" || k == "cd2_api_url" || k == "telegram_api_base_url" {
 			strVal = strings.TrimRight(strVal, "/")
+		}
+		if k == "telegram_batch_seconds" {
+			if n, err := strconv.Atoi(strVal); err == nil {
+				strVal = strconv.Itoa(notify.ClampBatchSeconds(n))
+			} else {
+				strVal = strconv.Itoa(notify.DefaultBatchSeconds)
+			}
 		}
 		if k == "temp_folder_path" && strVal != "" {
 			strVal = config.NormalizeCloudPath(strVal)
@@ -834,6 +866,71 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated
 	if v, ok := body.Values["cd2_upload_immediately"].(bool); ok {
 		s.cfg.CD2UploadImmediately = v
 	}
+	if v, ok := body.Values["telegram_enabled"].(bool); ok {
+		s.cfg.TelegramEnabled = v
+	}
+	if v, ok := body.Values["telegram_bot_token"].(string); ok && strings.TrimSpace(v) != "" {
+		s.cfg.TelegramBotToken = strings.TrimSpace(v)
+	}
+	if v, ok := body.Values["telegram_chat_id"].(string); ok {
+		s.cfg.TelegramChatID = strings.TrimSpace(v)
+	}
+	if v, ok := body.Values["telegram_thread_id"].(float64); ok {
+		if int64(v) >= 0 {
+			s.cfg.TelegramThreadID = int64(v)
+		}
+	} else if v, ok := body.Values["telegram_thread_id"].(string); ok {
+		if strings.TrimSpace(v) == "" {
+			s.cfg.TelegramThreadID = 0
+		} else if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && n >= 0 {
+			s.cfg.TelegramThreadID = n
+		}
+	}
+	if v, ok := body.Values["telegram_api_base_url"].(string); ok {
+		if norm, err := notify.NormalizeAPIBase(v); err == nil {
+			s.cfg.TelegramAPIBaseURL = norm
+		}
+	}
+	if v, ok := body.Values["telegram_batch_seconds"].(float64); ok {
+		s.cfg.TelegramBatchSeconds = notify.ClampBatchSeconds(int(v))
+	} else if v, ok := body.Values["telegram_batch_seconds"].(string); ok {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			s.cfg.TelegramBatchSeconds = notify.ClampBatchSeconds(n)
+		}
+	}
+	if v, ok := body.Values["telegram_silent"].(bool); ok {
+		s.cfg.TelegramSilent = v
+	}
+	proxyChanged := false
+	if v, ok := body.Values["system_proxy_enabled"].(bool); ok {
+		if s.cfg.SystemProxyEnabled != v {
+			proxyChanged = true
+		}
+		s.cfg.SystemProxyEnabled = v
+	}
+	if v, ok := body.Values["system_proxy"].(string); ok {
+		trimmed := strings.TrimSpace(v)
+		if s.cfg.SystemProxy != trimmed {
+			proxyChanged = true
+		}
+		s.cfg.SystemProxy = trimmed
+	}
+	if s.notifier != nil {
+		s.notifier.SetConfig(notify.Config{
+			Enabled:      s.cfg.TelegramEnabled,
+			BotToken:     s.cfg.TelegramBotToken,
+			ChatID:       s.cfg.TelegramChatID,
+			ThreadID:     s.cfg.TelegramThreadID,
+			APIBaseURL:   s.cfg.TelegramAPIBaseURL,
+			BatchSeconds: s.cfg.TelegramBatchSeconds,
+			Silent:       s.cfg.TelegramSilent,
+		})
+		if proxyChanged {
+			if cli, err := outbound.NewClient(s.cfg, true); err == nil {
+				s.notifier.SetHTTPClient(cli)
+			}
+		}
+	}
 	if s.upload != nil {
 		s.upload.SetCD2Config(s.cfg.CD2APIURL, s.cfg.CD2APIToken, s.cfg.CD2UploadImmediately)
 	}
@@ -867,10 +964,44 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated
 		"strm_url_template":       tpl,
 		"emby_url":                 s.cfg.EmbyUpstream,
 		"emby_api_key_configured":  s.cfg.EmbyAPIKey != "",
-		"cd2_api_url":              s.cfg.CD2APIURL,
-		"cd2_api_token_configured": s.cfg.CD2APIToken != "",
-		"cd2_upload_immediately":   s.cfg.CD2UploadImmediately,
+		"cd2_api_url":                   s.cfg.CD2APIURL,
+		"cd2_api_token_configured":      s.cfg.CD2APIToken != "",
+		"cd2_upload_immediately":        s.cfg.CD2UploadImmediately,
+		"telegram_enabled":              s.cfg.TelegramEnabled,
+		"telegram_bot_token_configured": s.cfg.TelegramBotToken != "",
+		"telegram_chat_id":              s.cfg.TelegramChatID,
+		"telegram_thread_id":            s.cfg.TelegramThreadID,
+		"telegram_api_base_url":         s.cfg.TelegramAPIBaseURL,
+		"telegram_batch_seconds":        notify.ClampBatchSeconds(s.cfg.TelegramBatchSeconds),
+		"telegram_silent":               s.cfg.TelegramSilent,
 	})
+}
+
+func (s *Server) handleTestTelegramNotify(w http.ResponseWriter, r *http.Request) {
+	if s.notifier == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"detail": "Telegram notifier unavailable"})
+		return
+	}
+	var body struct {
+		BotToken   string `json:"bot_token"`
+		ChatID     string `json:"chat_id"`
+		ThreadID   int64  `json:"thread_id"`
+		APIBaseURL string `json:"api_base_url"`
+		Silent     bool   `json:"silent"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	override := &notify.Config{
+		BotToken:   body.BotToken,
+		ChatID:     body.ChatID,
+		ThreadID:   body.ThreadID,
+		APIBaseURL: body.APIBaseURL,
+		Silent:     body.Silent,
+	}
+	if err := s.notifier.SendTest(r.Context(), override); err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"detail": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true})
 }
 
 func boolToInt(b bool) int {

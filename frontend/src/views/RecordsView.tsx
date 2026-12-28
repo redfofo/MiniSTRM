@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { RefreshCw, RotateCcw, Search } from 'lucide-react';
+import { RefreshCw, RotateCcw, Search, Upload, Zap } from 'lucide-react';
 import { toast } from 'sonner';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -13,7 +13,7 @@ import { UploadProgressCard, useActivity } from '../components/ActivityCards';
 import { EmptyState, LinesSkeleton, PageHeading, Section } from '../components/common';
 
 type TabKey = 'runs' | 'uploads' | 'playback' | 'media';
-type UploadFilter = 'all' | 'failed' | 'uploading' | 'completed';
+type UploadFilter = 'all' | 'rapid' | 'upload' | 'failed' | 'uploading' | 'completed';
 
 export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabKey }) {
   const [tab, setTab] = useState<TabKey>(defaultTab);
@@ -47,6 +47,8 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
   const filteredUploads = useMemo(() => {
     const q = search.trim().toLowerCase();
     return (uploads.data?.items ?? []).filter((job) => {
+      if (uploadFilter === 'rapid' && (job.state !== 'completed' || job.upload_mode !== 'rapid')) return false;
+      if (uploadFilter === 'upload' && (job.state !== 'completed' || job.upload_mode !== 'upload')) return false;
       if (uploadFilter === 'failed' && job.state !== 'failed') return false;
       if (uploadFilter === 'completed' && job.state !== 'completed') return false;
       if (uploadFilter === 'uploading' && (job.state === 'failed' || job.state === 'completed')) return false;
@@ -54,6 +56,8 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
       return `${job.remote_path} ${job.local_path} ${job.last_error || ''}`.toLowerCase().includes(q);
     });
   }, [uploads.data?.items, uploadFilter, search]);
+
+  const uploadStats = uploads.data?.stats;
 
   const filteredPlayback = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -193,6 +197,8 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
                   onValueChange={(v) => v && setUploadFilter(v as UploadFilter)}
                 >
                   <ToggleGroupItem value="all">全部</ToggleGroupItem>
+                  <ToggleGroupItem value="rapid">秒传</ToggleGroupItem>
+                  <ToggleGroupItem value="upload">上传</ToggleGroupItem>
                   <ToggleGroupItem value="failed">失败 ({failedUploads.length})</ToggleGroupItem>
                   <ToggleGroupItem value="uploading">进行中</ToggleGroupItem>
                   <ToggleGroupItem value="completed">已完成</ToggleGroupItem>
@@ -206,6 +212,32 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
               </div>
             }
           >
+          {uploadStats && (
+            <div className="mb-3 grid grid-cols-2 gap-2 rounded-lg border bg-muted/30 p-3 sm:grid-cols-4">
+              <div>
+                <div className="text-[11px] text-muted-foreground">今日秒传（{uploadStats.date}）</div>
+                <div className="mt-0.5 flex items-center gap-1 font-mono text-sm font-semibold tabular-nums">
+                  <Zap className="size-3.5 text-amber-500" />
+                  {uploadStats.today_rapid}
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-muted-foreground">今日上传（{uploadStats.date}）</div>
+                <div className="mt-0.5 flex items-center gap-1 font-mono text-sm font-semibold tabular-nums">
+                  <Upload className="size-3.5 text-sky-500" />
+                  {uploadStats.today_upload}
+                </div>
+              </div>
+              <div>
+                <div className="text-[11px] text-muted-foreground">累计秒传</div>
+                <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums">{uploadStats.total_rapid}</div>
+              </div>
+              <div>
+                <div className="text-[11px] text-muted-foreground">累计上传</div>
+                <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums">{uploadStats.total_upload}</div>
+              </div>
+            </div>
+          )}
           {uploads.isLoading ? (
             <LinesSkeleton />
           ) : !filteredUploads.length ? (
@@ -219,6 +251,18 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
                       <Badge variant={job.state === 'failed' ? 'destructive' : job.state === 'completed' ? 'secondary' : 'outline'}>
                         {job.state}
                       </Badge>
+                      {job.state === 'completed' && job.upload_mode === 'rapid' && (
+                        <Badge variant="secondary" className="gap-1">
+                          <Zap className="size-3 text-amber-500" />
+                          秒传
+                        </Badge>
+                      )}
+                      {job.state === 'completed' && job.upload_mode === 'upload' && (
+                        <Badge variant="outline" className="gap-1">
+                          <Upload className="size-3 text-sky-500" />
+                          上传
+                        </Badge>
+                      )}
                       {job.target_type === 'cd2' && <Badge variant="secondary">CD2</Badge>}
                       <span className="truncate">{job.remote_path}</span>
                     </div>

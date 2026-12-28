@@ -168,6 +168,12 @@ func (s *Server) handleSystemStats(w http.ResponseWriter, r *http.Request) {
 	if s.embyClient != nil {
 		embyCache = s.embyClient.CacheStats()
 	}
+	var uploadStats upload.UploadStats
+	if s.upload != nil {
+		if st, err := s.upload.Stats(r.Context()); err == nil {
+			uploadStats = st
+		}
+	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"uptime_seconds": int64(time.Since(processStartedAt).Seconds()),
@@ -199,5 +205,6 @@ func (s *Server) handleSystemStats(w http.ResponseWriter, r *http.Request) {
 			"pickcode_entries":    embyCache.PickCodeEntries,
 			"device_user_entries": embyCache.DeviceUserEntries,
 		},
+		"upload_stats": uploadStats,
 	})
 }

@@ -134,6 +134,8 @@ func (db *DB) Initialize(ctx context.Context) error {
 		`ALTER TABLE accounts ADD COLUMN token_expires_at INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE upload_watch_rules ADD COLUMN target_type TEXT NOT NULL DEFAULT '115'`,
 		`ALTER TABLE upload_jobs ADD COLUMN target_type TEXT NOT NULL DEFAULT '115'`,
+		`ALTER TABLE upload_jobs ADD COLUMN upload_mode TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE upload_jobs ADD COLUMN completed_at TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE playback_records ADD COLUMN resolve_ms INTEGER NOT NULL DEFAULT 0`,
 	} {
 		_, _ = db.sqlDB.ExecContext(ctx, ddl)

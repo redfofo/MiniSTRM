@@ -19,6 +19,7 @@ import (
 	"ministrm/internal/database"
 	"ministrm/internal/emby"
 	"ministrm/internal/lifecycle"
+	"ministrm/internal/notify"
 	"ministrm/internal/observability"
 	"ministrm/internal/outbound"
 	"ministrm/internal/pan115"
@@ -51,6 +52,7 @@ type Server struct {
 	upload        *upload.Service
 	lifecycle      *lifecycle.Service
 	embyClient     *emby.Client
+	notifier       *notify.Notifier
 	clientFactory  func(cookieOrRef string) *pan115.Client
 	qr            *pan115.QRLoginManager
 	openAuth   *pan115.OpenAuthManager
@@ -147,6 +149,11 @@ func (s *Server) applyEmbyUpstream(raw string) error {
 // SetAuth enables admin session protection for control-plane /api/* routes.
 func (s *Server) SetAuth(mgr *auth.Manager) {
 	s.auth = mgr
+}
+
+// SetNotifier attaches the Telegram notifier for hot-reloading settings and test sends.
+func (s *Server) SetNotifier(n *notify.Notifier) {
+	s.notifier = n
 }
 
 // ServeHTTP satisfies http.Handler.
@@ -1023,7 +1030,8 @@ func (s *Server) handleUploadJobs(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": jobs})
+	stats, _ := s.upload.Stats(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{"items": jobs, "stats": stats})
 }
 
 func (s *Server) handlePlaybackRecords(w http.ResponseWriter, r *http.Request) {

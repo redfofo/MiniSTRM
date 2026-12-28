@@ -19,6 +19,7 @@ import (
 	"ministrm/internal/database"
 	"ministrm/internal/emby"
 	"ministrm/internal/lifecycle"
+	"ministrm/internal/notify"
 	"ministrm/internal/observability"
 	"ministrm/internal/outbound"
 	"ministrm/internal/pan115"
@@ -208,6 +209,28 @@ func main() {
 					}
 				case "cd2_upload_immediately":
 					cfg.CD2UploadImmediately = v == "true" || v == "1"
+				case "telegram_enabled":
+					cfg.TelegramEnabled = v == "true" || v == "1"
+				case "telegram_bot_token":
+					if strings.TrimSpace(v) != "" {
+						cfg.TelegramBotToken = strings.TrimSpace(v)
+					}
+				case "telegram_chat_id":
+					cfg.TelegramChatID = strings.TrimSpace(v)
+				case "telegram_thread_id":
+					if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && n >= 0 {
+						cfg.TelegramThreadID = n
+					}
+				case "telegram_api_base_url":
+					if norm, err := notify.NormalizeAPIBase(v); err == nil {
+						cfg.TelegramAPIBaseURL = norm
+					}
+				case "telegram_batch_seconds":
+					if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+						cfg.TelegramBatchSeconds = notify.ClampBatchSeconds(n)
+					}
+				case "telegram_silent":
+					cfg.TelegramSilent = v == "true" || v == "1"
 				case "pan115_auth_strategy":
 					if norm, err := pan115.NormalizeAuthStrategy(v); err == nil {
 						cfg.Pan115AuthStrategy = norm
@@ -252,8 +275,23 @@ func main() {
 	if savedVideoExts != "" || savedMinVideoMB > 0 {
 		sy.SetVideoFilter(savedVideoExts, savedMinVideoMB)
 	}
+	notifyHTTP, err := outbound.NewClient(cfg, true)
+	if err != nil {
+		logger.Warn("Telegram 代理客户端初始化失败，降级为直连", "error", err)
+		notifyHTTP = httpClient
+	}
+	notifier := notify.New(notify.Config{
+		Enabled:      cfg.TelegramEnabled,
+		BotToken:     cfg.TelegramBotToken,
+		ChatID:       cfg.TelegramChatID,
+		ThreadID:     cfg.TelegramThreadID,
+		APIBaseURL:   cfg.TelegramAPIBaseURL,
+		BatchSeconds: cfg.TelegramBatchSeconds,
+		Silent:       cfg.TelegramSilent,
+	}, notifyHTTP, logger)
 	up := upload.NewService(cfg, db, lc, clientFactory, logger)
 	up.SetEmbyClient(embyCli)
+	up.SetNotifier(notifier)
 	if err := up.SeedEnvRules(ctx); err != nil {
 		logger.Warn("初始化默认上传监控规则失败", "error", err)
 	}
@@ -269,6 +307,7 @@ func main() {
 	apiSrv.SetOpenAuth(openAuth)
 	apiSrv.SetLifecycle(lc)
 	apiSrv.SetEmbyClient(embyCli)
+	apiSrv.SetNotifier(notifier)
 	apiSrv.SetClientFactory(clientFactory)
 	if cfg.StaticDir != "" {
 		apiSrv.SetStaticDir(cfg.StaticDir)
@@ -279,6 +318,7 @@ func main() {
 	// Start background workers.
 	go sy.RunLoop(ctx)
 	go pb.RunCopyCleanup(ctx)
+	go notifier.Run(ctx)
 	go func() {
 		if err := up.Run(ctx); err != nil {
 			logger.Error("本地上传监控服务退出", "error", err)

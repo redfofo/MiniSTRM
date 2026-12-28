@@ -20,7 +20,9 @@ import (
 	"ministrm/internal/database"
 	"ministrm/internal/emby"
 	"ministrm/internal/lifecycle"
+	"ministrm/internal/notify"
 	"ministrm/internal/pan115"
+	"ministrm/internal/strm"
 )
 
 // Job represents one row in the upload_jobs table.
@@ -34,13 +36,27 @@ type Job struct {
 	Size       int64  `json:"size"`
 	SHA1       string `json:"sha1"`
 	MTime      int64  `json:"mtime"`
-	State      string `json:"state"`
-	Attempt    int    `json:"attempt"`
-	FileID     string `json:"file_id"`
-	PickCode   string `json:"pick_code"`
-	LastError  string `json:"last_error"`
-	CreatedAt  string `json:"created_at"`
-	UpdatedAt  string `json:"updated_at"`
+	State       string `json:"state"`
+	UploadMode  string `json:"upload_mode"` // "" | "rapid" | "upload"
+	Attempt     int    `json:"attempt"`
+	FileID      string `json:"file_id"`
+	PickCode    string `json:"pick_code"`
+	LastError   string `json:"last_error"`
+	CompletedAt string `json:"completed_at"`
+	CreatedAt   string `json:"created_at"`
+	UpdatedAt   string `json:"updated_at"`
+}
+
+// UploadStats aggregates daily (server local timezone) and cumulative upload vs rapid-hit counts.
+type UploadStats struct {
+	Date           string `json:"date"`
+	TodayTotal     int    `json:"today_total"`
+	TodayRapid     int    `json:"today_rapid"`
+	TodayUpload    int    `json:"today_upload"`
+	TotalCompleted int    `json:"total_completed"`
+	TotalRapid     int    `json:"total_rapid"`
+	TotalUpload    int    `json:"total_upload"`
+	TotalFailed    int    `json:"total_failed"`
 }
 
 type pendingCandidate struct {
@@ -88,6 +104,7 @@ type Service struct {
 	lifecycle     *lifecycle.Service
 	clientFactory func(cookiePath string) *pan115.Client
 	embyClient    *emby.Client
+	notifier      *notify.Notifier
 	logger        *slog.Logger
 
 	mu                   sync.Mutex
@@ -312,6 +329,11 @@ func (s *Service) SetEmbyClient(c *emby.Client) {
 	s.embyClient = c
 }
 
+// SetNotifier attaches the Telegram notifier for merged upload+STRM completion notifications.
+func (s *Service) SetNotifier(n *notify.Notifier) {
+	s.notifier = n
+}
+
 // SeedEnvRules imports env-configured UPLOAD_WATCH_DIR into upload_watch_rules only when the table is empty.
 func (s *Service) SeedEnvRules(ctx context.Context) error {
 	var count int
@@ -525,7 +547,7 @@ func (s *Service) ListJobs(ctx context.Context, limit int) ([]Job, error) {
 	}
 	rows, err := s.db.Query(ctx, `
 SELECT id, account_id, target_type, local_path, remote_root, remote_path, size, sha1, mtime,
-       state, attempt, file_id, pick_code, last_error, created_at, updated_at
+       state, upload_mode, attempt, file_id, pick_code, last_error, completed_at, created_at, updated_at
 FROM upload_jobs ORDER BY updated_at DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
@@ -536,13 +558,79 @@ FROM upload_jobs ORDER BY updated_at DESC LIMIT ?`, limit)
 		var j Job
 		if err := rows.Scan(
 			&j.ID, &j.AccountID, &j.TargetType, &j.LocalPath, &j.RemoteRoot, &j.RemotePath, &j.Size, &j.SHA1, &j.MTime,
-			&j.State, &j.Attempt, &j.FileID, &j.PickCode, &j.LastError, &j.CreatedAt, &j.UpdatedAt,
+			&j.State, &j.UploadMode, &j.Attempt, &j.FileID, &j.PickCode, &j.LastError, &j.CompletedAt, &j.CreatedAt, &j.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
 		jobs = append(jobs, j)
 	}
 	return jobs, rows.Err()
+}
+
+// Stats computes today's (server local timezone) and cumulative upload / rapid-hit counts.
+func (s *Service) Stats(ctx context.Context) (UploadStats, error) {
+	return s.StatsAt(ctx, time.Now())
+}
+
+// StatsAt computes daily (in now's timezone) and cumulative upload / rapid-hit counts.
+func (s *Service) StatsAt(ctx context.Context, now time.Time) (UploadStats, error) {
+	loc := now.Location()
+	if loc == nil {
+		loc = time.Local
+	}
+	localNow := now.In(loc)
+	startOfDay := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, loc)
+	nextDay := time.Date(localNow.Year(), localNow.Month(), localNow.Day()+1, 0, 0, 0, 0, loc)
+
+	stats := UploadStats{Date: startOfDay.Format("2006-01-02")}
+	if err := s.db.QueryRow(ctx, `
+SELECT
+    COALESCE(SUM(CASE WHEN state='completed' THEN 1 ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN state='completed' AND upload_mode='rapid' THEN 1 ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN state='completed' AND upload_mode='upload' THEN 1 ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN state='failed' THEN 1 ELSE 0 END), 0)
+FROM upload_jobs`).Scan(&stats.TotalCompleted, &stats.TotalRapid, &stats.TotalUpload, &stats.TotalFailed); err != nil {
+		return stats, err
+	}
+
+	// Query completed jobs from just before UTC startOfDay to avoid RFC3339 fractional-second ordering quirks.
+	lowerBound := startOfDay.UTC().Add(-time.Second).Format(time.RFC3339)
+	rows, err := s.db.Query(ctx, `
+SELECT upload_mode, COALESCE(NULLIF(completed_at,''), updated_at)
+FROM upload_jobs
+WHERE state='completed' AND COALESCE(NULLIF(completed_at,''), updated_at) >= ?`, lowerBound)
+	if err != nil {
+		return stats, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var mode, tsRaw string
+		if err := rows.Scan(&mode, &tsRaw); err != nil {
+			continue
+		}
+		ts, perr := parseTimestamp(tsRaw)
+		if perr != nil {
+			continue
+		}
+		if ts.Before(startOfDay) || !ts.Before(nextDay) {
+			continue
+		}
+		stats.TodayTotal++
+		switch mode {
+		case "rapid":
+			stats.TodayRapid++
+		case "upload":
+			stats.TodayUpload++
+		}
+	}
+	return stats, rows.Err()
+}
+
+func parseTimestamp(raw string) (time.Time, error) {
+	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
+		return t, nil
+	}
+	return time.Parse(time.RFC3339, raw)
 }
 
 // FindRuleForRemote locates the first active watch rule configured for remoteRoot.
@@ -619,6 +707,8 @@ ON CONFLICT(local_path, remote_path) DO UPDATE SET
     size=excluded.size,
     mtime=excluded.mtime,
     state='uploading',
+    upload_mode='',
+    completed_at='',
     attempt=upload_jobs.attempt+1,
     last_error='',
     updated_at=excluded.updated_at`,
@@ -699,11 +789,15 @@ ON CONFLICT(local_path, remote_path) DO UPDATE SET
 	}
 
 	doneAt := database.UTCNow()
+	uploadMode := "upload"
+	if res.InstantHit {
+		uploadMode = "rapid"
+	}
 	_, _ = s.db.Exec(ctx, `DELETE FROM upload_parts WHERE job_id=?`, jobID)
 	_, _ = s.db.Exec(ctx, `
-UPDATE upload_jobs SET state='completed', sha1=?, file_id=?, pick_code=?, oss_upload_id='', oss_bucket='', oss_object='', last_error='', updated_at=?
+UPDATE upload_jobs SET state='completed', upload_mode=?, completed_at=?, sha1=?, file_id=?, pick_code=?, oss_upload_id='', oss_bucket='', oss_object='', last_error='', updated_at=?
 WHERE id=?`,
-		res.SHA1, res.FileID, res.PickCode, doneAt, jobID,
+		uploadMode, doneAt, res.SHA1, res.FileID, res.PickCode, doneAt, jobID,
 	)
 
 	if rule.GenerateSTRM && s.lifecycle != nil && res.PickCode != "" && isVideoFile(localPath) {
@@ -725,14 +819,38 @@ WHERE id=?`,
 		}
 		if _, _, serr := s.lifecycle.UpsertMediaAndSTRMTo(ctx, accountID, panItem, "upload", rule.STRMDir, "overwrite", stripPrefix); serr != nil {
 			s.logger.Warn("上传成功但生成 STRM 失败", "path", remotePath, "error", serr)
-		} else if s.embyClient != nil {
+		} else {
 			targetDir := rule.STRMDir
 			if strings.TrimSpace(targetDir) == "" {
 				_, targetDir, _ = s.lifecycle.RuntimeConfig()
 			}
-			go func() {
-				s.embyClient.RefreshDirectories(context.Background(), []string{targetDir})
-			}()
+			if s.embyClient != nil {
+				go func() {
+					s.embyClient.RefreshDirectories(context.Background(), []string{targetDir})
+				}()
+			}
+			if s.notifier != nil {
+				localRel := remotePath
+				if stripPrefix != "" && stripPrefix != "/" {
+					prefix := strings.TrimRight(config.NormalizeCloudPath(stripPrefix), "/")
+					if strings.HasPrefix(localRel, prefix+"/") {
+						localRel = strings.TrimPrefix(localRel, prefix+"/")
+					}
+				}
+				strmPath, _ := strm.TargetSTRMPath(targetDir, localRel)
+				s.notifier.EnqueueUploadSTRM(notify.UploadSTRMEvent{
+					FileName:    res.Name,
+					LocalPath:   localPath,
+					RemotePath:  remotePath,
+					STRMPath:    strmPath,
+					RuleName:    rule.Name,
+					Size:        res.Size,
+					InstantHit:  res.InstantHit,
+					FileID:      res.FileID,
+					PickCode:    res.PickCode,
+					CompletedAt: time.Now(),
+				})
+			}
 		}
 	}
 	if rule.DeleteLocal {
@@ -776,6 +894,8 @@ ON CONFLICT(local_path, remote_path) DO UPDATE SET
     size=excluded.size,
     mtime=excluded.mtime,
     state='uploading',
+    upload_mode='',
+    completed_at='',
     attempt=upload_jobs.attempt+1,
     oss_upload_id='',
     oss_bucket='',
@@ -827,9 +947,9 @@ ON CONFLICT(local_path, remote_path) DO UPDATE SET
 
 	doneAt := database.UTCNow()
 	_, _ = s.db.Exec(ctx, `
-UPDATE upload_jobs SET state='completed', target_type='cd2', file_id=?, pick_code='', last_error='', updated_at=?
+UPDATE upload_jobs SET state='completed', target_type='cd2', upload_mode='upload', completed_at=?, file_id=?, pick_code='', last_error='', updated_at=?
 WHERE id=?`,
-		fmt.Sprintf("cd2:%d", cd2Res.FileHandle), doneAt, jobID,
+		doneAt, fmt.Sprintf("cd2:%d", cd2Res.FileHandle), doneAt, jobID,
 	)
 
 	if rule.GenerateSTRM && isVideoFile(localPath) {

@@ -26,6 +26,7 @@ var spaRoutes = []string{
 	"/settings/emby",
 	"/settings/strm",
 	"/settings/pan115",
+	"/settings/notify",
 	"/settings/network",
 	"/settings/accounts",
 	"/settings/system",
@@ -53,7 +54,7 @@ func (s *Server) handlePythonHealth(w http.ResponseWriter, _ *http.Request) {
 	running, _ := s.sync.Status()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":       "ok",
-		"version":      "0.1.1",
+		"version":      "0.1.2",
 		"sync_running": running,
 	})
 }

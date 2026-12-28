@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"ministrm/internal/notify"
 	"ministrm/internal/pan115"
 	"ministrm/internal/strm"
 )
@@ -151,7 +152,7 @@ FROM media_files ORDER BY updated_at DESC LIMIT 100`); err == nil {
 
 	running, last := s.sync.Status()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version":                        "0.1.1",
+		"version":                        "0.1.2",
 		"accounts":                       accounts,
 		"emby_bindings":                  bindings,
 		"qr_clients":                     qrClients,
@@ -180,6 +181,17 @@ FROM media_files ORDER BY updated_at DESC LIMIT 100`); err == nil {
 			"upload_chunk_size_mb":            intSetting("upload_chunk_size_mb", int(s.cfg.UploadChunkSize/(1024*1024))),
 			"cd2_api_url":                     s.cfg.CD2APIURL,
 			"cd2_upload_immediately":          s.cfg.CD2UploadImmediately,
+			"telegram_enabled":                boolSetting("telegram_enabled", s.cfg.TelegramEnabled),
+			"telegram_chat_id":                settingOr("telegram_chat_id", s.cfg.TelegramChatID),
+			"telegram_thread_id":              intSetting("telegram_thread_id", int(s.cfg.TelegramThreadID)),
+			"telegram_api_base_url": func() string {
+				if v := settingOr("telegram_api_base_url", s.cfg.TelegramAPIBaseURL); v != "" {
+					return v
+				}
+				return notify.DefaultTelegramAPIBase
+			}(),
+			"telegram_batch_seconds":          notify.ClampBatchSeconds(intSetting("telegram_batch_seconds", s.cfg.TelegramBatchSeconds)),
+			"telegram_silent":                 boolSetting("telegram_silent", s.cfg.TelegramSilent),
 			"trusted_proxy_ips":               settingOr("trusted_proxy_ips", s.cfg.TrustedProxyIPs),
 			"system_proxy_enabled":            boolSetting("system_proxy_enabled", s.cfg.SystemProxyEnabled),
 			"system_proxy":                    settingOr("system_proxy", s.cfg.SystemProxy),
@@ -193,6 +205,7 @@ FROM media_files ORDER BY updated_at DESC LIMIT 100`); err == nil {
 			"emby_api_key":        s.cfg.EmbyAPIKey != "",
 			"emby_webhook_secret": hasWebhookSecret,
 			"cd2_api_token":       s.cfg.CD2APIToken != "",
+			"telegram_bot_token":  s.cfg.TelegramBotToken != "",
 		},
 		"status": map[string]any{"running": running, "last_run": last},
 		"runs":   runs,
@@ -300,7 +313,7 @@ func (s *Server) handleLogsDownload(w http.ResponseWriter, _ *http.Request) {
 	mw, err := zw.Create("meta.json")
 	if err == nil {
 		meta, _ := json.Marshal(map[string]any{
-			"version":      "0.1.1",
+			"version":      "0.1.2",
 			"exported_at":  time.Now().UTC().Format(time.RFC3339),
 			"runtime":      "go",
 		})

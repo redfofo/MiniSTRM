@@ -162,6 +162,12 @@ export interface BootstrapSettings {
   upload_chunk_size_mb?: number;
   cd2_api_url?: string;
   cd2_upload_immediately?: boolean;
+  telegram_enabled?: boolean;
+  telegram_chat_id?: string;
+  telegram_thread_id?: number;
+  telegram_api_base_url?: string;
+  telegram_batch_seconds?: number;
+  telegram_silent?: boolean;
   trusted_proxy_ips: string;
   system_proxy_enabled: boolean;
   system_proxy: string;
@@ -179,7 +185,12 @@ export interface BootstrapData {
   qr_clients: QRClientOption[];
   strm_template_presets?: STRMTemplatePreset[];
   settings: BootstrapSettings;
-  configured_secrets: { emby_api_key: boolean; emby_webhook_secret?: boolean; cd2_api_token?: boolean };
+  configured_secrets: {
+    emby_api_key: boolean;
+    emby_webhook_secret?: boolean;
+    cd2_api_token?: boolean;
+    telegram_bot_token?: boolean;
+  };
   status: { running: boolean; last_run: SyncRunResult };
   runs: SyncRunResult[];
   media: MediaFileItem[];
@@ -234,6 +245,18 @@ export interface SystemStats {
     pickcode_entries: number;
     device_user_entries: number;
   };
+  upload_stats?: UploadStats;
+}
+
+export interface UploadStats {
+  date: string;
+  today_total: number;
+  today_rapid: number;
+  today_upload: number;
+  total_completed: number;
+  total_rapid: number;
+  total_upload: number;
+  total_failed: number;
 }
 
 export interface UploadJob {
@@ -247,10 +270,12 @@ export interface UploadJob {
   sha1: string;
   mtime: number;
   state: string;
+  upload_mode?: 'rapid' | 'upload' | '' | string;
   attempt: number;
   file_id: string;
   pick_code: string;
   last_error: string;
+  completed_at?: string;
   created_at: string;
   updated_at: string;
 }
@@ -459,7 +484,8 @@ export const api = {
     return `/api/emby/items/${encodeURIComponent(itemId)}/poster${qs ? `?${qs}` : ''}`;
   },
 
-  uploadJobs: (limit = 100) => request<{ items: UploadJob[] }>(`/api/upload/jobs?limit=${limit}`),
+  uploadJobs: (limit = 100) =>
+    request<{ items: UploadJob[]; stats?: UploadStats }>(`/api/upload/jobs?limit=${limit}`),
   retryUploadJob: (id: number) =>
     request<Record<string, unknown>>(`/api/upload/jobs/${id}/retry`, { method: 'POST' }),
 
@@ -525,6 +551,17 @@ export const api = {
     request<{ success: boolean; deleted: number; failed: number }>('/api/playback/cleanup', { method: 'POST' }),
   refreshEmbyLibrary: () =>
     request<{ success: boolean; mode: string }>('/api/emby/refresh', { method: 'POST' }),
+  testTelegramNotify: (body?: {
+    bot_token?: string;
+    chat_id?: string;
+    thread_id?: number;
+    api_base_url?: string;
+    silent?: boolean;
+  }) =>
+    request<{ success: boolean }>('/api/notify/telegram/test', {
+      method: 'POST',
+      body: JSON.stringify(body ?? {}),
+    }),
 };
 
 export function formatBytes(bytes: number): string {

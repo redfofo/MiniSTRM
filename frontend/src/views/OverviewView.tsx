@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Link } from 'react-router';
 import { useQuery } from '@tanstack/react-query';
-import { ArrowRight, Cloud, Cpu, Database, Film, HardDrive, Play, RefreshCw, Server, Trash2 } from 'lucide-react';
+import { ArrowRight, Cloud, Cpu, Database, Film, HardDrive, Play, RefreshCw, Server, Trash2, Upload, Zap } from 'lucide-react';
 import { toast } from 'sonner';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -353,6 +353,32 @@ export default function OverviewView() {
             <div className="rounded-lg border p-3">
               <div className="text-xs text-muted-foreground">启用账号</div>
               <div className="mt-1 text-lg font-semibold tabular-nums">{st?.counts.accounts ?? data.accounts.length}</div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2 rounded-lg border bg-muted/30 p-3 text-center">
+            <div>
+              <div className="flex items-center justify-center gap-1 text-[11px] text-muted-foreground">
+                <Zap className="size-3 text-amber-500" />
+                今日秒传
+              </div>
+              <div className="font-mono text-sm font-semibold tabular-nums">{st?.upload_stats?.today_rapid ?? 0}</div>
+              <div className="text-[10px] text-muted-foreground tabular-nums">累计 {st?.upload_stats?.total_rapid ?? 0}</div>
+            </div>
+            <div>
+              <div className="flex items-center justify-center gap-1 text-[11px] text-muted-foreground">
+                <Upload className="size-3 text-sky-500" />
+                今日上传
+              </div>
+              <div className="font-mono text-sm font-semibold tabular-nums">{st?.upload_stats?.today_upload ?? 0}</div>
+              <div className="text-[10px] text-muted-foreground tabular-nums">累计 {st?.upload_stats?.total_upload ?? 0}</div>
+            </div>
+            <div>
+              <div className="text-[11px] text-muted-foreground">
+                今日合计{st?.upload_stats?.date ? ` (${st.upload_stats.date.slice(5)})` : ''}
+              </div>
+              <div className="font-mono text-sm font-semibold tabular-nums">{st?.upload_stats?.today_total ?? 0}</div>
+              <div className="text-[10px] text-muted-foreground tabular-nums">累计 {st?.upload_stats?.total_completed ?? 0}</div>
             </div>
           </div>
 

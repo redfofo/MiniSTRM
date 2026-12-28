@@ -7,6 +7,7 @@ import RecordsView from './views/RecordsView';
 import RulesView from './views/RulesView';
 import EmbySettingsPage from './views/settings/EmbySettingsPage';
 import NetworkSettingsPage from './views/settings/NetworkSettingsPage';
+import NotifySettingsPage from './views/settings/NotifySettingsPage';
 import Pan115SettingsPage from './views/settings/Pan115SettingsPage';
 import SettingsLayout from './views/settings/SettingsLayout';
 import StrmSettingsPage from './views/settings/StrmSettingsPage';
@@ -41,6 +42,7 @@ export const router = createBrowserRouter([
           { path: 'emby', element: <EmbySettingsPage />, handle: { title: 'Emby 与播放' } satisfies RouteHandle },
           { path: 'strm', element: <StrmSettingsPage />, handle: { title: 'STRM 与直链' } satisfies RouteHandle },
           { path: 'pan115', element: <Pan115SettingsPage />, handle: { title: '115 与上传' } satisfies RouteHandle },
+          { path: 'notify', element: <NotifySettingsPage />, handle: { title: '消息通知' } satisfies RouteHandle },
           { path: 'network', element: <NetworkSettingsPage />, handle: { title: '网络与代理' } satisfies RouteHandle },
           { path: 'accounts', element: <Navigate to="/accounts" replace /> },
           { path: 'system', element: <SystemSettingsPage />, handle: { title: '外观与安全' } satisfies RouteHandle },

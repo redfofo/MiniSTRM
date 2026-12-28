@@ -16,6 +16,7 @@ import (
 	"ministrm/internal/config"
 	"ministrm/internal/database"
 	"ministrm/internal/lifecycle"
+	"ministrm/internal/notify"
 	"ministrm/internal/observability"
 	"ministrm/internal/pan115"
 	"ministrm/internal/playback"
@@ -151,5 +152,83 @@ func TestUploadSTRMRulesAndFolderPickers(t *testing.T) {
 	want := "http://192.168.1.10:3005/redirect/p/pc_dune/Dune.mkv"
 	if string(data) != want {
 		t.Fatalf("STRM mismatch:\n got: %s\nwant: %s", string(data), want)
+	}
+}
+
+func TestTelegramSettingsAndTestEndpoint(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	db, err := database.Open(filepath.Join(tmp, "ministrm.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Initialize(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotPath, gotParseMode, gotChatID, gotText string
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		var payload map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&payload)
+		gotParseMode, _ = payload["parse_mode"].(string)
+		gotChatID, _ = payload["chat_id"].(string)
+		gotText, _ = payload["text"].(string)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+	}))
+	defer tgSrv.Close()
+
+	cfg := config.Config{Port: 3005, PublicURL: "http://127.0.0.1:3005", RequestTimeout: 5 * time.Second}
+	lc := lifecycle.NewService(cfg, db)
+	pb := playback.NewService(cfg, db, nil, nil)
+	sy := syncsvc.NewService(cfg, db, lc, nil, nil)
+	up := upload.NewService(cfg, db, lc, nil, nil)
+	notifier := notify.New(notify.Config{}, tgSrv.Client(), nil)
+	srv, err := NewServer(cfg, db, observability.NewLiveLogBuffer(50), nil, pb, sy, up, pan115.NewQRLoginManager(nil, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.SetLifecycle(lc)
+	srv.SetNotifier(notifier)
+
+	// Save settings with Telegram config.
+	payload := fmt.Sprintf(`{"values":{"telegram_enabled":true,"telegram_bot_token":"123:ABC","telegram_chat_id":"-100555","telegram_thread_id":7,"telegram_api_base_url":%q,"telegram_batch_seconds":20,"telegram_silent":true}}`, tgSrv.URL)
+	recSave := httptest.NewRecorder()
+	srv.ServeHTTP(recSave, httptest.NewRequest(http.MethodPut, "/api/settings", bytes.NewBufferString(payload)))
+	if recSave.Code != http.StatusOK {
+		t.Fatalf("save telegram settings failed: %d %s", recSave.Code, recSave.Body.String())
+	}
+	if !notifier.Enabled() {
+		t.Fatal("expected notifier to be hot-reloaded as enabled")
+	}
+
+	// Bootstrap must report configured_secrets without leaking raw token.
+	recBoot := httptest.NewRecorder()
+	srv.ServeHTTP(recBoot, httptest.NewRequest(http.MethodGet, "/api/bootstrap", nil))
+	if recBoot.Code != http.StatusOK {
+		t.Fatalf("bootstrap failed: %d %s", recBoot.Code, recBoot.Body.String())
+	}
+	if strings.Contains(recBoot.Body.String(), "123:ABC") {
+		t.Fatalf("bootstrap leaked telegram_bot_token: %s", recBoot.Body.String())
+	}
+	var boot map[string]any
+	_ = json.Unmarshal(recBoot.Body.Bytes(), &boot)
+	secrets, _ := boot["configured_secrets"].(map[string]any)
+	if secrets["telegram_bot_token"] != true {
+		t.Fatalf("expected configured_secrets.telegram_bot_token=true, got %v", secrets)
+	}
+
+	// Test endpoint falls back to saved bot token when omitted.
+	recTest := httptest.NewRecorder()
+	srv.ServeHTTP(recTest, httptest.NewRequest(http.MethodPost, "/api/notify/telegram/test", bytes.NewBufferString(`{"chat_id":"-100555"}`)))
+	if recTest.Code != http.StatusOK {
+		t.Fatalf("test endpoint failed: %d %s", recTest.Code, recTest.Body.String())
+	}
+	if gotPath != "/bot123:ABC/sendMessage" || gotParseMode != "HTML" || gotChatID != "-100555" {
+		t.Fatalf("unexpected telegram call: path=%q mode=%q chat=%q", gotPath, gotParseMode, gotChatID)
+	}
+	if !strings.Contains(gotText, "<b>") || !strings.Contains(gotText, "Demo Show") {
+		t.Fatalf("expected rich HTML test text, got:\n%s", gotText)
 	}
 }

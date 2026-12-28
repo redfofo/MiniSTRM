@@ -73,6 +73,13 @@ type Config struct {
 	CD2APIURL                    string
 	CD2APIToken                  string
 	CD2UploadImmediately         bool
+	TelegramEnabled              bool
+	TelegramBotToken             string
+	TelegramChatID               string
+	TelegramThreadID             int64
+	TelegramAPIBaseURL           string
+	TelegramBatchSeconds         int
+	TelegramSilent               bool
 	UploadWatchRules             []WatchRule
 }
 
@@ -159,6 +166,13 @@ func Load() (Config, error) {
 		CD2APIURL:                    strings.TrimRight(strings.TrimSpace(os.Getenv("CD2_API_URL")), "/"),
 		CD2APIToken:                  strings.TrimSpace(os.Getenv("CD2_API_TOKEN")),
 		CD2UploadImmediately:         envBool("CD2_UPLOAD_IMMEDIATELY", false),
+		TelegramEnabled:              envBool("TELEGRAM_ENABLED", false),
+		TelegramBotToken:             strings.TrimSpace(os.Getenv("TELEGRAM_BOT_TOKEN")),
+		TelegramChatID:               strings.TrimSpace(os.Getenv("TELEGRAM_CHAT_ID")),
+		TelegramThreadID:             int64(envInt("TELEGRAM_THREAD_ID", 0)),
+		TelegramAPIBaseURL:           strings.TrimRight(envOr("TELEGRAM_API_BASE_URL", "https://api.telegram.org"), "/"),
+		TelegramBatchSeconds:         envInt("TELEGRAM_BATCH_SECONDS", 15),
+		TelegramSilent:               envBool("TELEGRAM_SILENT", false),
 	}
 	if localWatch := strings.TrimSpace(os.Getenv("UPLOAD_WATCH_DIR")); localWatch != "" {
 		remote := NormalizeCloudPath(envOr("UPLOAD_REMOTE_PATH", "/"))
