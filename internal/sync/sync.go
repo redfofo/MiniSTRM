@@ -1,0 +1,1089 @@
+package syncsvc
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"ministrm/internal/config"
+	"ministrm/internal/database"
+	"ministrm/internal/emby"
+	"ministrm/internal/lifecycle"
+	"ministrm/internal/pan115"
+)
+
+// ClientFactory constructs a pan115 client from an account cookie path/value.
+type ClientFactory func(cookiePath string) *pan115.Client
+
+// Account represents a row from the accounts table.
+type Account struct {
+	ID             int64
+	Name           string
+	ClientType     string
+	CookiePath     string
+	AuthMode       string
+	HasOpen        bool
+	Role           string
+	TempFolderPath string
+	Enabled        bool
+}
+
+// Cursor stores the persisted 115 life-event watermark bound to a specific UID.
+type Cursor struct {
+	AccountID     int64
+	Pan115UID     string
+	LastEventID   int64
+	LastEventTime int64
+	LastFullAt    string
+}
+
+// RunResult summarizes a completed or in-progress sync / STRM generation run.
+type RunResult struct {
+	RunID          string  `json:"run_id"`
+	Mode           string  `json:"mode"`
+	Status         string  `json:"status"`
+	Phase          string  `json:"phase"`
+	RuleID         int64   `json:"rule_id,omitempty"`
+	RuleName       string  `json:"rule_name,omitempty"`
+	RemotePath     string  `json:"remote_path,omitempty"`
+	LocalDir       string  `json:"local_dir,omitempty"`
+	CurrentFile    string  `json:"current_file,omitempty"`
+	CurrentPath    string  `json:"current_path,omitempty"`
+	Scanned        int     `json:"scanned"`
+	Created        int     `json:"created"`
+	Updated        int     `json:"updated"`
+	Skipped        int     `json:"skipped"`
+	Deleted        int     `json:"deleted"`
+	Failed         int     `json:"failed"`
+	StartedAt      string  `json:"started_at,omitempty"`
+	ElapsedSeconds float64 `json:"elapsed_seconds,omitempty"`
+	RatePerMin     float64 `json:"rate_per_min,omitempty"`
+	LastUpdatedAt  string  `json:"last_updated_at,omitempty"`
+	Message        string  `json:"message"`
+}
+
+// Service owns full scans and 115 life-event incremental syncs for the enabled main account.
+type Service struct {
+	cfg           config.Config
+	db            *database.DB
+	lifecycle     *lifecycle.Service
+	clientFactory ClientFactory
+	embyClient    *emby.Client
+	logger        *slog.Logger
+	videoExts     map[string]struct{}
+
+	mu          sync.Mutex
+	running     bool
+	status      RunResult
+	startedTime time.Time
+	minVideoMB  int64
+}
+
+// NewService constructs a SyncService.
+func NewService(cfg config.Config, db *database.DB, lc *lifecycle.Service, factory ClientFactory, logger *slog.Logger) *Service {
+	if factory == nil {
+		factory = func(cookiePath string) *pan115.Client {
+			return pan115.NewClient(cookiePath)
+		}
+	}
+	if logger == nil {
+		logger = slog.Default()
+	}
+	exts := make(map[string]struct{}, len(config.DefaultVideoExts))
+	for _, e := range config.DefaultVideoExts {
+		exts[strings.ToLower(e)] = struct{}{}
+	}
+	return &Service{
+		cfg:           cfg,
+		db:            db,
+		lifecycle:     lc,
+		clientFactory: factory,
+		logger:        logger.With("logger", "ministrm.sync"),
+		videoExts:     exts,
+	}
+}
+
+// SetEmbyClient attaches the Emby client for automatic library refresh after STRM updates.
+func (s *Service) SetEmbyClient(c *emby.Client) {
+	s.embyClient = c
+}
+
+// SetVideoFilter updates video extension allowlist and minimum file size threshold (in MB).
+func (s *Service) SetVideoFilter(rawExts string, minSizeMB int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if strings.TrimSpace(rawExts) != "" {
+		next := make(map[string]struct{})
+		for _, part := range strings.Split(rawExts, ",") {
+			ext := strings.ToLower(strings.TrimSpace(part))
+			if ext == "" {
+				continue
+			}
+			if !strings.HasPrefix(ext, ".") {
+				ext = "." + ext
+			}
+			next[ext] = struct{}{}
+		}
+		if len(next) > 0 {
+			s.videoExts = next
+		}
+	}
+	if minSizeMB < 0 {
+		minSizeMB = 0
+	}
+	s.minVideoMB = minSizeMB
+}
+
+// Status returns a snapshot of the most recent or active sync run.
+func (s *Service) Status() (bool, RunResult) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	res := s.status
+	if s.running && !s.startedTime.IsZero() {
+		elapsed := time.Since(s.startedTime).Seconds()
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		res.ElapsedSeconds = elapsed
+		if elapsed >= 0.5 && res.Scanned > 0 {
+			res.RatePerMin = float64(res.Scanned) / elapsed * 60.0
+		}
+	}
+	return s.running, res
+}
+
+// Run executes "auto", "full", or "incremental" sync for the enabled main account.
+func (s *Service) Run(ctx context.Context, mode string) (RunResult, error) {
+	s.mu.Lock()
+	if s.running {
+		s.mu.Unlock()
+		return RunResult{}, fmt.Errorf("sync already running")
+	}
+	s.running = true
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.running = false
+		s.mu.Unlock()
+	}()
+
+	account, err := s.MainAccount(ctx)
+	if err != nil {
+		return RunResult{}, err
+	}
+	if account == nil {
+		return RunResult{}, fmt.Errorf("no enabled main 115 account configured")
+	}
+	if account.AuthMode != pan115.StrategyCookie || account.HasOpen || s.cfg.EffectivePan115Strategy(pan115.OpFile) != pan115.StrategyAuto {
+		account.CookiePath = pan115.FormatAccountRef(account.ID, pan115.OpFile)
+	}
+	client := s.clientFactory(account.CookiePath)
+	uid := client.UserID()
+	if uid == "" {
+		if sum, serr := client.AccountSummary(ctx); serr == nil && sum.UID != "" {
+			uid = sum.UID
+		}
+	}
+	cursor, err := s.LoadCursor(ctx, account.ID)
+	if err != nil {
+		return RunResult{}, err
+	}
+	resolvedMode := mode
+	if resolvedMode == "" || resolvedMode == "auto" {
+		if !client.SupportsLifeEvents() || cursor == nil || cursor.LastFullAt == "" || (uid != "" && cursor.Pan115UID != "" && cursor.Pan115UID != uid) {
+			resolvedMode = "full"
+		} else {
+			resolvedMode = "incremental"
+		}
+	}
+
+	runID := newRunID()
+	startedAt := database.UTCNow()
+	s.setStarted()
+	res := RunResult{
+		RunID:      runID,
+		Mode:       resolvedMode,
+		Status:     "running",
+		Phase:      "scanning",
+		RemotePath: "/",
+		LocalDir:   s.cfg.STRMDir,
+		StartedAt:  startedAt,
+	}
+	s.setStatus(res)
+	_, _ = s.db.Exec(ctx,
+		`INSERT INTO sync_runs(id, mode, status, started_at) VALUES(?,?,'running',?)`,
+		runID, resolvedMode, startedAt,
+	)
+
+	var runErr error
+	switch resolvedMode {
+	case "full":
+		runErr = s.runFull(ctx, client, *account, uid, &res)
+	case "incremental":
+		if cursor == nil {
+			cursor = &Cursor{AccountID: account.ID, Pan115UID: uid}
+		}
+		runErr = s.runIncremental(ctx, client, *account, *cursor, &res)
+	default:
+		runErr = fmt.Errorf("unsupported sync mode: %s", mode)
+	}
+
+	if runErr != nil {
+		res.Status = "failed"
+		res.Phase = "failed"
+		res.Message = runErr.Error()
+	} else {
+		res.Status = "completed"
+		res.Phase = "completed"
+		res.Message = ""
+	}
+	res.ElapsedSeconds = s.elapsedSinceStart()
+	res.LastUpdatedAt = database.UTCNow()
+	finishedAt := database.UTCNow()
+	_, _ = s.db.Exec(ctx, `
+UPDATE sync_runs SET status=?, scanned=?, created=?, updated=?, skipped=?, failed=?, finished_at=?, message=?
+WHERE id=?`,
+		res.Status, res.Scanned, res.Created, res.Updated, res.Skipped, res.Failed, finishedAt, res.Message, runID,
+	)
+	s.setStatus(res)
+	return res, runErr
+}
+
+// RunLoop periodically runs auto sync (full first, then incremental life events).
+func (s *Service) RunLoop(ctx context.Context) {
+	if !s.cfg.SyncEnabled {
+		return
+	}
+	interval := s.cfg.SyncInterval
+	if interval <= 0 {
+		interval = 60 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if _, err := s.Run(ctx, "auto"); err != nil {
+				s.logger.Warn("定时同步跳过或失败", "error", err)
+			}
+		}
+	}
+}
+
+func (s *Service) runFull(ctx context.Context, client *pan115.Client, account Account, uid string, res *RunResult) error {
+	baselineTime := time.Now().Unix()
+	seen := make(map[string]struct{})
+	lastLogAt := time.Now()
+	s.logger.Info("全量扫描开始", "run", shortID(res.RunID), "account", account.Name, "root_id", s.cfg.LibraryRootID)
+
+	err := s.walkTree(ctx, client, account.ID, s.cfg.LibraryRootID, res, func(item pan115.PanFile) error {
+		if _, dup := seen[item.FileID]; dup {
+			return nil
+		}
+		seen[item.FileID] = struct{}{}
+		if !s.isEligibleVideo(item.Name, item.Size) {
+			if lifecycle.IsSubtitleFile(item.Name) && item.Size <= maxSubtitleBytes {
+				s.syncSubtitle(ctx, account.ID, item, res.RunID, s.cfg.STRMDir, "overwrite", "")
+			}
+			return nil
+		}
+		res.Scanned++
+		res.Phase = "processing"
+		res.Message = ""
+		res.CurrentFile = item.Name
+		res.CurrentPath = item.Path
+		res.LastUpdatedAt = database.UTCNow()
+		created, updated, err := s.lifecycle.UpsertMediaAndSTRM(ctx, account.ID, item, res.RunID)
+		if err != nil {
+			res.Failed++
+			s.logger.Warn("全量文件写入失败", "file_id", item.FileID, "name", item.Name, "error", err)
+			s.setStatus(*res)
+			return nil
+		}
+		switch {
+		case created:
+			res.Created++
+		case updated:
+			res.Updated++
+		default:
+			res.Skipped++
+		}
+		s.setStatus(*res)
+		if res.Scanned == 1 || res.Scanned%10 == 0 || time.Since(lastLogAt) >= 2*time.Second {
+			lastLogAt = time.Now()
+			s.logger.Info("STRM 生成进度",
+				"run", shortID(res.RunID),
+				"scanned", res.Scanned,
+				"created", res.Created,
+				"updated", res.Updated,
+				"skipped", res.Skipped,
+				"failed", res.Failed,
+				"current", item.Name,
+			)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if res.Failed > 0 {
+		return fmt.Errorf("全量扫描有 %d 个文件处理失败，已保留旧游标", res.Failed)
+	}
+	return s.SaveCursor(ctx, Cursor{
+		AccountID:     account.ID,
+		Pan115UID:     uid,
+		LastEventID:   0,
+		LastEventTime: baselineTime,
+		LastFullAt:    database.UTCNow(),
+	})
+}
+
+// STRMRule describes a configured cloud-to-local STRM generation mapping.
+type STRMRule struct {
+	ID              int64  `json:"id"`
+	Name            string `json:"name"`
+	RemotePath      string `json:"remote_path"`
+	RemoteFolderID  string `json:"remote_folder_id"`
+	LocalDir        string `json:"local_dir"`
+	OverwritePolicy string `json:"overwrite_policy"`
+	Enabled         bool   `json:"enabled"`
+}
+
+// RunSTRMRule scans rule.RemotePath / rule.RemoteFolderID and writes .strm files under rule.LocalDir.
+func (s *Service) RunSTRMRule(ctx context.Context, rule STRMRule) (RunResult, error) {
+	s.mu.Lock()
+	if s.running {
+		s.mu.Unlock()
+		return RunResult{}, fmt.Errorf("sync already running")
+	}
+	s.running = true
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.running = false
+		s.mu.Unlock()
+	}()
+
+	account, err := s.MainAccount(ctx)
+	if err != nil {
+		return RunResult{}, err
+	}
+	if account == nil {
+		return RunResult{}, fmt.Errorf("no enabled main 115 account configured")
+	}
+	if account.AuthMode != pan115.StrategyCookie || account.HasOpen || s.cfg.EffectivePan115Strategy(pan115.OpFile) != pan115.StrategyAuto {
+		account.CookiePath = pan115.FormatAccountRef(account.ID, pan115.OpFile)
+	}
+	client := s.clientFactory(account.CookiePath)
+
+	remoteBase := config.NormalizeCloudPath(rule.RemotePath)
+	rootID := strings.TrimSpace(rule.RemoteFolderID)
+	if rootID == "" {
+		if remoteBase == "/" {
+			rootID = "0"
+		} else {
+			resolved, rerr := client.ResolvePath(ctx, remoteBase)
+			if rerr != nil {
+				return RunResult{}, fmt.Errorf("解析云盘目录 %s 失败: %w", remoteBase, rerr)
+			}
+			rootID = resolved
+		}
+	}
+	policy := rule.OverwritePolicy
+	if policy != "skip" {
+		policy = "overwrite"
+	}
+
+	runID := newRunID()
+	startedAt := database.UTCNow()
+	s.setStarted()
+	modeLabel := "strm:" + remoteBase
+	res := RunResult{
+		RunID:      runID,
+		Mode:       modeLabel,
+		Status:     "running",
+		Phase:      "scanning",
+		RuleID:     rule.ID,
+		RuleName:   rule.Name,
+		RemotePath: remoteBase,
+		LocalDir:   rule.LocalDir,
+		StartedAt:  startedAt,
+	}
+	s.setStatus(res)
+	_, _ = s.db.Exec(ctx,
+		`INSERT INTO sync_runs(id, mode, status, started_at) VALUES(?,?,'running',?)`,
+		runID, modeLabel, startedAt,
+	)
+
+	seen := make(map[string]struct{})
+	lastLogAt := time.Now()
+	s.logger.Info("STRM 规则扫描开始", "run", shortID(runID), "rule", rule.Name, "remote", remoteBase, "cid", rootID, "local", rule.LocalDir, "policy", policy)
+	runErr := s.walkTree(ctx, client, account.ID, rootID, &res, func(item pan115.PanFile) error {
+		if _, dup := seen[item.FileID]; dup {
+			return nil
+		}
+		seen[item.FileID] = struct{}{}
+		if !s.isEligibleVideo(item.Name, item.Size) {
+			if lifecycle.IsSubtitleFile(item.Name) && item.Size <= maxSubtitleBytes {
+				relPath := strings.TrimLeft(strings.ReplaceAll(item.Path, "\\", "/"), "/")
+				if relPath == "" {
+					relPath = item.Name
+				}
+				if remoteBase != "/" {
+					item.Path = remoteBase + "/" + relPath
+				} else {
+					item.Path = "/" + relPath
+				}
+				s.syncSubtitle(ctx, account.ID, item, runID, rule.LocalDir, policy, remoteBase)
+			}
+			return nil
+		}
+		relPath := strings.TrimLeft(strings.ReplaceAll(item.Path, "\\", "/"), "/")
+		if relPath == "" {
+			relPath = item.Name
+		}
+		if remoteBase != "/" {
+			item.Path = remoteBase + "/" + relPath
+		} else {
+			item.Path = "/" + relPath
+		}
+		res.Scanned++
+		res.Phase = "processing"
+		res.Message = ""
+		res.CurrentFile = item.Name
+		res.CurrentPath = item.Path
+		res.LastUpdatedAt = database.UTCNow()
+		created, updated, uerr := s.lifecycle.UpsertMediaAndSTRMTo(ctx, account.ID, item, runID, rule.LocalDir, policy, remoteBase)
+		if uerr != nil {
+			res.Failed++
+			s.logger.Warn("STRM 写入失败", "file_id", item.FileID, "name", item.Name, "error", uerr)
+			s.setStatus(res)
+			return nil
+		}
+		switch {
+		case created:
+			res.Created++
+		case updated:
+			res.Updated++
+		default:
+			res.Skipped++
+		}
+		s.setStatus(res)
+		if res.Scanned == 1 || res.Scanned%10 == 0 || time.Since(lastLogAt) >= 2*time.Second {
+			lastLogAt = time.Now()
+			s.logger.Info("STRM 生成进度",
+				"run", shortID(runID),
+				"rule", rule.Name,
+				"scanned", res.Scanned,
+				"created", res.Created,
+				"updated", res.Updated,
+				"skipped", res.Skipped,
+				"failed", res.Failed,
+				"current", item.Name,
+			)
+		}
+		return nil
+	})
+
+	if runErr != nil {
+		res.Status = "failed"
+		res.Phase = "failed"
+		res.Message = runErr.Error()
+		s.logger.Error("STRM 规则扫描失败", "run", shortID(runID), "remote", remoteBase, "scanned", res.Scanned, "created", res.Created, "error", runErr)
+	} else if res.Failed > 0 {
+		res.Status = "failed"
+		res.Phase = "failed"
+		res.Message = fmt.Sprintf("有 %d 个文件生成 STRM 失败", res.Failed)
+		runErr = fmt.Errorf("%s", res.Message)
+		s.logger.Warn("STRM 规则扫描部分失败", "run", shortID(runID), "remote", remoteBase, "scanned", res.Scanned, "created", res.Created, "failed", res.Failed)
+	} else {
+		res.Status = "completed"
+		res.Phase = "completed"
+		res.Message = ""
+		s.logger.Info("STRM 规则扫描完成", "run", shortID(runID), "remote", remoteBase, "scanned", res.Scanned, "created", res.Created, "updated", res.Updated, "skipped", res.Skipped)
+	}
+	res.ElapsedSeconds = s.elapsedSinceStart()
+	res.LastUpdatedAt = database.UTCNow()
+	if s.embyClient != nil && (res.Created > 0 || res.Updated > 0) {
+		targetDir := rule.LocalDir
+		go func() {
+			s.embyClient.RefreshDirectories(context.Background(), []string{targetDir})
+		}()
+	}
+	finishedAt := database.UTCNow()
+	_, _ = s.db.Exec(ctx, `
+UPDATE sync_runs SET status=?, scanned=?, created=?, updated=?, skipped=?, failed=?, finished_at=?, message=?
+WHERE id=?`,
+		res.Status, res.Scanned, res.Created, res.Updated, res.Skipped, res.Failed, finishedAt, res.Message, runID,
+	)
+	s.setStatus(res)
+	return res, runErr
+}
+
+func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, account Account, cursor Cursor, res *RunResult) error {
+	events, err := client.LifeEvents(ctx, cursor.LastEventID, cursor.LastEventTime, time.Second)
+	if err != nil {
+		return err
+	}
+	// Apply deletes first so replaced files at the same path clear before successors write.
+	sort.SliceStable(events, func(i, j int) bool {
+		return events[i].IsDelete() && !events[j].IsDelete()
+	})
+	rules, _ := s.loadEnabledSTRMRules(ctx)
+	roots := map[string]struct{}{s.cfg.LibraryRootID: {}}
+	changedDirs := make(map[string]struct{})
+	newestID := cursor.LastEventID
+	newestTime := cursor.LastEventTime
+	handled := make(map[string]struct{})
+
+	for _, ev := range events {
+		if ev.ID > newestID {
+			newestID = ev.ID
+		}
+		if ev.UpdateTime > newestTime {
+			newestTime = ev.UpdateTime
+		}
+		if ev.FileID == "" {
+			continue
+		}
+		res.Scanned++
+		if ev.IsDelete() {
+			s.dirCache(account.ID).InvalidateFolder(ctx, ev.FileID)
+			n, derr := s.lifecycle.DeleteMediaTree(ctx, account.ID, ev.FileID)
+			if derr != nil {
+				res.Failed++
+				s.logger.Warn("事件删除失败", "file_id", ev.FileID, "event", ev.EventName, "error", derr)
+				continue
+			}
+			if n > 0 {
+				res.Deleted += n
+				s.logger.Info("生活事件同步删除本地文件", "event", ev.EventName, "file_id", ev.FileID, "removed", n)
+				changedDirs[s.cfg.STRMDir] = struct{}{}
+			}
+			continue
+		}
+		if ev.Type == 20 {
+			s.dirCache(account.ID).InvalidateFolder(ctx, ev.FileID)
+		}
+		item, gerr := client.GetFile(ctx, ev.FileID)
+		if gerr != nil {
+			if errors.Is(gerr, pan115.ErrNotFound) {
+				s.logger.Info("事件文件不可查询，保留现有 STRM", "file_id", ev.FileID, "event", ev.EventName)
+				continue
+			}
+			res.Failed++
+			s.logger.Warn("事件查询文件失败", "file_id", ev.FileID, "event", ev.EventName, "error", gerr)
+			continue
+		}
+		if item.IsDir {
+			s.dirCache(account.ID).InvalidateFolder(ctx, item.FileID)
+		}
+
+		// When STRM rules are configured, route rename/move/add events using matching rules;
+		// items moved outside all rules are deleted from local STRM storage and SQLite.
+		if len(rules) > 0 {
+			rule, matched := matchSTRMRule(*item, rules)
+			if !matched {
+				n, derr := s.lifecycle.DeleteMediaTree(ctx, account.ID, item.FileID)
+				if derr != nil {
+					res.Failed++
+					s.logger.Warn("移出媒体目录清理失败", "file_id", item.FileID, "path", item.Path, "error", derr)
+					continue
+				}
+				if n > 0 {
+					res.Deleted += n
+					s.logger.Info("生活事件移出媒体目录，已清理本地文件", "event", ev.EventName, "file_id", item.FileID, "path", item.Path, "removed", n)
+					for _, r := range rules {
+						changedDirs[r.LocalDir] = struct{}{}
+					}
+				}
+				continue
+			}
+			if item.IsDir {
+				prefix := strings.TrimRight(item.Path, "/")
+				err := client.WalkTree(ctx, item.FileID, func(child pan115.PanFile) error {
+					if _, dup := handled[child.FileID]; dup {
+						return nil
+					}
+					if prefix != "" {
+						child.Path = prefix + "/" + strings.TrimLeft(child.Path, "/")
+					}
+					child.AncestorIDs = append(append([]string{}, item.AncestorIDs...), child.AncestorIDs...)
+					if lifecycle.IsSubtitleFile(child.Name) && child.Size <= maxSubtitleBytes {
+						handled[child.FileID] = struct{}{}
+						s.syncSubtitle(ctx, account.ID, child, res.RunID, rule.LocalDir, "overwrite", rule.RemotePath)
+						return nil
+					}
+					if !s.isEligibleVideo(child.Name, child.Size) {
+						return nil
+					}
+					handled[child.FileID] = struct{}{}
+					s.applyUpsertTo(ctx, account.ID, child, rule.LocalDir, "overwrite", rule.RemotePath, res)
+					changedDirs[rule.LocalDir] = struct{}{}
+					return nil
+				})
+				if err != nil {
+					res.Failed++
+					s.logger.Warn("事件目录展开失败", "file_id", item.FileID, "error", err)
+				}
+				continue
+			}
+			if _, dup := handled[item.FileID]; dup {
+				continue
+			}
+			if lifecycle.IsSubtitleFile(item.Name) && item.Size <= maxSubtitleBytes {
+				handled[item.FileID] = struct{}{}
+				s.syncSubtitle(ctx, account.ID, *item, res.RunID, rule.LocalDir, "overwrite", rule.RemotePath)
+				changedDirs[rule.LocalDir] = struct{}{}
+				continue
+			}
+			if !s.isEligibleVideo(item.Name, item.Size) {
+				res.Skipped++
+				continue
+			}
+			handled[item.FileID] = struct{}{}
+			s.applyUpsertTo(ctx, account.ID, *item, rule.LocalDir, "overwrite", rule.RemotePath, res)
+			changedDirs[rule.LocalDir] = struct{}{}
+			continue
+		}
+
+		// Legacy single-root mode (no strm_rules configured).
+		if !pan115.IsBelow(*item, roots) {
+			n, derr := s.lifecycle.DeleteMediaTree(ctx, account.ID, item.FileID)
+			if derr != nil {
+				res.Failed++
+				continue
+			}
+			res.Deleted += n
+			continue
+		}
+		if item.IsDir {
+			prefix := strings.TrimRight(item.Path, "/")
+			err := client.WalkTree(ctx, item.FileID, func(child pan115.PanFile) error {
+				if _, dup := handled[child.FileID]; dup {
+					return nil
+				}
+				if prefix != "" {
+					child.Path = prefix + "/" + strings.TrimLeft(child.Path, "/")
+				}
+				child.AncestorIDs = append(append([]string{}, item.AncestorIDs...), child.AncestorIDs...)
+				if lifecycle.IsSubtitleFile(child.Name) && child.Size <= maxSubtitleBytes {
+					handled[child.FileID] = struct{}{}
+					s.syncSubtitle(ctx, account.ID, child, res.RunID, s.cfg.STRMDir, "overwrite", "")
+					return nil
+				}
+				if !s.isEligibleVideo(child.Name, child.Size) {
+					return nil
+				}
+				handled[child.FileID] = struct{}{}
+				s.applyUpsert(ctx, account.ID, child, res)
+				changedDirs[s.cfg.STRMDir] = struct{}{}
+				return nil
+			})
+			if err != nil {
+				res.Failed++
+				s.logger.Warn("事件目录展开失败", "file_id", item.FileID, "error", err)
+			}
+			continue
+		}
+		if lifecycle.IsSubtitleFile(item.Name) && item.Size <= maxSubtitleBytes {
+			if _, dup := handled[item.FileID]; dup {
+				continue
+			}
+			handled[item.FileID] = struct{}{}
+			s.syncSubtitle(ctx, account.ID, *item, res.RunID, s.cfg.STRMDir, "overwrite", "")
+			changedDirs[s.cfg.STRMDir] = struct{}{}
+			continue
+		}
+		if !s.isEligibleVideo(*itemName(item), item.Size) {
+			res.Skipped++
+			continue
+		}
+		if _, dup := handled[item.FileID]; dup {
+			continue
+		}
+		handled[item.FileID] = struct{}{}
+		s.applyUpsert(ctx, account.ID, *item, res)
+		changedDirs[s.cfg.STRMDir] = struct{}{}
+	}
+
+	if s.embyClient != nil && len(changedDirs) > 0 && (res.Created > 0 || res.Updated > 0 || res.Deleted > 0) {
+		dirs := make([]string, 0, len(changedDirs))
+		for d := range changedDirs {
+			dirs = append(dirs, d)
+		}
+		go func() {
+			s.embyClient.RefreshDirectories(context.Background(), dirs)
+		}()
+	}
+
+	// Preserve previous cursor if any event failed so it is retried next cycle.
+	if res.Failed > 0 {
+		return fmt.Errorf("增量事件有 %d 条处理失败，游标未推进", res.Failed)
+	}
+	cursor.LastEventID = newestID
+	cursor.LastEventTime = newestTime
+	return s.SaveCursor(ctx, cursor)
+}
+
+const maxSubtitleBytes = 50 * 1024 * 1024
+
+func (s *Service) syncSubtitle(ctx context.Context, accountID int64, item pan115.PanFile, runID, targetDir, policy, stripPrefix string) {
+	if item.PickCode == "" {
+		return
+	}
+	dlFn := func(dctx context.Context) ([]byte, error) {
+		dlClient := s.clientFactory(pan115.FormatAccountRef(accountID, pan115.OpDownload))
+		link, err := dlClient.DownloadLink(dctx, item.PickCode, "")
+		if err != nil {
+			return nil, err
+		}
+		if link.URL == "" {
+			return nil, fmt.Errorf("empty subtitle download URL")
+		}
+		req, err := http.NewRequestWithContext(dctx, http.MethodGet, link.URL, nil)
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range link.Headers {
+			if v != "" {
+				req.Header.Set(k, v)
+			}
+		}
+		hc := &http.Client{Timeout: 30 * time.Second}
+		resp, err := hc.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode >= 400 {
+			return nil, fmt.Errorf("subtitle HTTP %d", resp.StatusCode)
+		}
+		data, err := io.ReadAll(io.LimitReader(resp.Body, maxSubtitleBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(data) > maxSubtitleBytes {
+			return nil, fmt.Errorf("subtitle exceeds %d bytes", maxSubtitleBytes)
+		}
+		return data, nil
+	}
+	created, updated, err := s.lifecycle.UpsertSubtitleFile(ctx, accountID, item, runID, targetDir, policy, dlFn, stripPrefix)
+	if err != nil {
+		s.logger.Warn("字幕同步失败", "file_id", item.FileID, "name", item.Name, "error", err)
+		return
+	}
+	if created || updated {
+		s.logger.Info("字幕已同步到本地 STRM 目录", "name", item.Name, "created", created, "updated", updated)
+	}
+}
+
+func (s *Service) loadEnabledSTRMRules(ctx context.Context) ([]STRMRule, error) {
+	rows, err := s.db.Query(ctx,
+		`SELECT id, name, remote_path, remote_folder_id, local_dir, overwrite_policy, enabled FROM strm_rules WHERE enabled=1`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []STRMRule
+	for rows.Next() {
+		var r STRMRule
+		var en int
+		if err := rows.Scan(&r.ID, &r.Name, &r.RemotePath, &r.RemoteFolderID, &r.LocalDir, &r.OverwritePolicy, &en); err == nil {
+			r.Enabled = en != 0
+			out = append(out, r)
+		}
+	}
+	return out, rows.Err()
+}
+
+func matchSTRMRule(item pan115.PanFile, rules []STRMRule) (STRMRule, bool) {
+	normPath := config.NormalizeCloudPath(item.Path)
+	var best STRMRule
+	bestLen := -1
+	for _, r := range rules {
+		rp := config.NormalizeCloudPath(r.RemotePath)
+		pathMatched := rp == "/" || normPath == rp || strings.HasPrefix(normPath, rp+"/")
+		idMatched := false
+		if r.RemoteFolderID != "" && r.RemoteFolderID != "0" {
+			if item.FileID == r.RemoteFolderID {
+				idMatched = true
+			} else {
+				for _, anc := range item.AncestorIDs {
+					if anc == r.RemoteFolderID {
+						idMatched = true
+						break
+					}
+				}
+			}
+		}
+		if pathMatched || idMatched {
+			if len(rp) > bestLen {
+				best = r
+				bestLen = len(rp)
+			}
+		}
+	}
+	return best, bestLen >= 0
+}
+
+func itemName(item *pan115.PanFile) *string { return &item.Name }
+
+func (s *Service) applyUpsert(ctx context.Context, accountID int64, item pan115.PanFile, res *RunResult) {
+	created, updated, err := s.lifecycle.UpsertMediaAndSTRM(ctx, accountID, item, res.RunID)
+	if err != nil {
+		res.Failed++
+		s.logger.Warn("事件写入 STRM 失败", "file_id", item.FileID, "error", err)
+		return
+	}
+	switch {
+	case created:
+		res.Created++
+	case updated:
+		res.Updated++
+	default:
+		res.Skipped++
+	}
+}
+
+func (s *Service) applyUpsertTo(ctx context.Context, accountID int64, item pan115.PanFile, targetDir, policy, stripPrefix string, res *RunResult) {
+	created, updated, err := s.lifecycle.UpsertMediaAndSTRMTo(ctx, accountID, item, res.RunID, targetDir, policy, stripPrefix)
+	if err != nil {
+		res.Failed++
+		s.logger.Warn("事件写入 STRM 失败", "file_id", item.FileID, "path", item.Path, "error", err)
+		return
+	}
+	switch {
+	case created:
+		res.Created++
+	case updated:
+		res.Updated++
+	default:
+		res.Skipped++
+	}
+}
+
+// MainAccount loads the singleton enabled main 115 account.
+func (s *Service) MainAccount(ctx context.Context) (*Account, error) {
+	var a Account
+	var enabled, hasOpen int
+	err := s.db.QueryRow(ctx, `
+SELECT id, name, client_type, cookie_path, auth_mode, (access_token<>'' OR refresh_token<>''), role, temp_folder_path, enabled
+FROM accounts WHERE role='main' AND enabled=1 LIMIT 1`,
+	).Scan(&a.ID, &a.Name, &a.ClientType, &a.CookiePath, &a.AuthMode, &hasOpen, &a.Role, &a.TempFolderPath, &enabled)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	a.HasOpen = hasOpen != 0
+	a.Enabled = enabled != 0
+	return &a, nil
+}
+
+// LoadCursor fetches the saved event cursor for accountID.
+func (s *Service) LoadCursor(ctx context.Context, accountID int64) (*Cursor, error) {
+	var c Cursor
+	var lastFull sql.NullString
+	err := s.db.QueryRow(ctx, `
+SELECT account_id, pan115_uid, last_event_id, last_event_time, last_full_at
+FROM event_cursors WHERE account_id=?`, accountID,
+	).Scan(&c.AccountID, &c.Pan115UID, &c.LastEventID, &c.LastEventTime, &lastFull)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	c.LastFullAt = lastFull.String
+	return &c, nil
+}
+
+// SaveCursor persists the event cursor watermark.
+func (s *Service) SaveCursor(ctx context.Context, c Cursor) error {
+	now := database.UTCNow()
+	_, err := s.db.Exec(ctx, `
+INSERT INTO event_cursors(account_id, pan115_uid, last_event_id, last_event_time, last_full_at, updated_at)
+VALUES(?,?,?,?,?,?)
+ON CONFLICT(account_id) DO UPDATE SET
+    pan115_uid=excluded.pan115_uid,
+    last_event_id=excluded.last_event_id,
+    last_event_time=excluded.last_event_time,
+    last_full_at=COALESCE(NULLIF(excluded.last_full_at,''), event_cursors.last_full_at),
+    updated_at=excluded.updated_at`,
+		c.AccountID, c.Pan115UID, c.LastEventID, c.LastEventTime, c.LastFullAt, now,
+	)
+	return err
+}
+
+func (s *Service) isEligibleVideo(name string, sizeBytes int64) bool {
+	ext := strings.ToLower(filepath.Ext(name))
+	s.mu.Lock()
+	_, ok := s.videoExts[ext]
+	minBytes := s.minVideoMB * 1024 * 1024
+	s.mu.Unlock()
+	if !ok {
+		return false
+	}
+	if minBytes > 0 && sizeBytes > 0 && sizeBytes < minBytes {
+		return false
+	}
+	return true
+}
+
+func (s *Service) setStarted() {
+	s.mu.Lock()
+	s.startedTime = time.Now()
+	s.mu.Unlock()
+}
+
+func (s *Service) elapsedSinceStart() float64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.startedTime.IsZero() {
+		return 0
+	}
+	d := time.Since(s.startedTime).Seconds()
+	if d < 0 {
+		return 0
+	}
+	return d
+}
+
+func (s *Service) setStatus(res RunResult) {
+	s.mu.Lock()
+	s.status = res
+	s.mu.Unlock()
+}
+
+func newRunID() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func (s *Service) walkTree(ctx context.Context, client *pan115.Client, accountID int64, rootID string, res *RunResult, fn func(pan115.PanFile) error) error {
+	if !client.IsOpenMode() {
+		return client.WalkTree(ctx, rootID, fn)
+	}
+	s.logger.Info("启用 OpenAPI 穿透扫描模式", "run", shortID(res.RunID), "root_id", rootID)
+	lastLogAt := time.Now()
+	opts := pan115.FlatScanOptions{
+		DirCache: s.dirCache(accountID),
+		ShouldInclude: func(item pan115.PanFile) bool {
+			if s.isEligibleVideo(item.Name, item.Size) {
+				return true
+			}
+			return lifecycle.IsSubtitleFile(item.Name) && item.Size <= maxSubtitleBytes
+		},
+		OnProgress: func(phase string, done, total, cached int) {
+			if phase == "listing" {
+				res.Phase = "scanning"
+				res.Message = fmt.Sprintf("穿透拉取文件列表：%d / %d", done, total)
+			} else {
+				res.Phase = "resolving"
+				res.Message = fmt.Sprintf("解析目录路径：%d / %d（缓存命中 %d）", done, total, cached)
+			}
+			res.LastUpdatedAt = database.UTCNow()
+			s.setStatus(*res)
+			if done == total || time.Since(lastLogAt) >= 3*time.Second {
+				lastLogAt = time.Now()
+				s.logger.Info("穿透扫描进度",
+					"run", shortID(res.RunID),
+					"phase", phase,
+					"done", done,
+					"total", total,
+					"cached", cached,
+				)
+			}
+		},
+	}
+	return client.WalkTreeFlat(ctx, rootID, opts, fn)
+}
+
+type sqlDirCache struct {
+	db        *database.DB
+	accountID int64
+}
+
+func (s *Service) dirCache(accountID int64) sqlDirCache {
+	return sqlDirCache{db: s.db, accountID: accountID}
+}
+
+func (c sqlDirCache) GetDir(ctx context.Context, folderID string) (pan115.DirMeta, bool) {
+	var dm pan115.DirMeta
+	var ancRaw string
+	err := c.db.QueryRow(ctx,
+		`SELECT folder_id, parent_id, name, full_path, ancestor_ids FROM pan115_dir_cache WHERE account_id=? AND folder_id=?`,
+		c.accountID, folderID,
+	).Scan(&dm.FolderID, &dm.ParentID, &dm.Name, &dm.FullPath, &ancRaw)
+	if err != nil {
+		return pan115.DirMeta{}, false
+	}
+	if ancRaw != "" {
+		dm.AncestorIDs = strings.Split(ancRaw, ",")
+	}
+	return dm, true
+}
+
+func (c sqlDirCache) PutDirs(ctx context.Context, dirs []pan115.DirMeta) error {
+	if len(dirs) == 0 {
+		return nil
+	}
+	now := database.UTCNow()
+	return c.db.WithWrite(ctx, func(tx *sql.Tx) error {
+		for _, dm := range dirs {
+			if dm.FolderID == "" || dm.FolderID == "0" {
+				continue
+			}
+			_, err := tx.ExecContext(ctx, `
+INSERT INTO pan115_dir_cache(account_id, folder_id, parent_id, name, full_path, ancestor_ids, updated_at)
+VALUES(?,?,?,?,?,?,?)
+ON CONFLICT(account_id, folder_id) DO UPDATE SET
+    parent_id=excluded.parent_id,
+    name=excluded.name,
+    full_path=excluded.full_path,
+    ancestor_ids=excluded.ancestor_ids,
+    updated_at=excluded.updated_at`,
+				c.accountID, dm.FolderID, dm.ParentID, dm.Name, dm.FullPath, strings.Join(dm.AncestorIDs, ","), now,
+			)
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (c sqlDirCache) InvalidateFolder(ctx context.Context, folderID string) {
+	if folderID == "" || folderID == "0" {
+		return
+	}
+	pattern := "%," + folderID + ",%"
+	_, _ = c.db.Exec(ctx,
+		`DELETE FROM pan115_dir_cache WHERE account_id=? AND (folder_id=? OR (',' || ancestor_ids || ',') LIKE ?)`,
+		c.accountID, folderID, pattern,
+	)
+}
+
+func shortID(id string) string {
+	if len(id) > 8 {
+		return id[:8]
+	}
+	return id
+}

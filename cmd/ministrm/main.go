@@ -1,0 +1,329 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"ministrm/internal/api"
+	"ministrm/internal/auth"
+	"ministrm/internal/config"
+	"ministrm/internal/database"
+	"ministrm/internal/emby"
+	"ministrm/internal/lifecycle"
+	"ministrm/internal/observability"
+	"ministrm/internal/outbound"
+	"ministrm/internal/pan115"
+	"ministrm/internal/playback"
+	"ministrm/internal/proxy"
+	syncsvc "ministrm/internal/sync"
+	"ministrm/internal/upload"
+)
+
+func main() {
+	logBuf := observability.NewLiveLogBuffer(2000)
+	logger := observability.NewLogger(os.Stdout, logBuf, slog.LevelInfo)
+
+	cfg, err := config.Load()
+	if err != nil {
+		logger.Error("配置加载失败", "error", err)
+		os.Exit(1)
+	}
+	if err := cfg.EnsureDirectories(); err != nil {
+		logger.Error("目录初始化失败", "error", err)
+		os.Exit(1)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	db, err := database.Open(cfg.DBPath)
+	if err != nil {
+		logger.Error("数据库打开失败", "error", err)
+		os.Exit(1)
+	}
+	defer db.Close()
+	if err := db.Initialize(ctx); err != nil {
+		logger.Error("数据库初始化失败", "error", err)
+		os.Exit(1)
+	}
+	authMgr := auth.NewManager(db)
+	if bootstrapPW, err := authMgr.Initialize(ctx); err != nil {
+		logger.Error("管理员认证初始化失败", "error", err)
+		os.Exit(1)
+	} else if bootstrapPW != "" {
+		pwPath, werr := auth.WriteInitialPassword(cfg.ConfigDir, bootstrapPW)
+		if werr != nil {
+			logger.Error("写入初始密码文件失败", "error", werr)
+			os.Exit(1)
+		}
+		logger.Warn("初始管理员密码已生成，请登录后立即修改", "path", pwPath)
+	}
+
+	httpClient, err := outbound.NewClient(cfg, false)
+	if err != nil {
+		logger.Error("HTTP 客户端初始化失败", "error", err)
+		os.Exit(1)
+	}
+	buildAccountClient := func(id int64, op string) *pan115.Client {
+		var cookiePath, authMode, appID, accessTok, refreshTok string
+		var expiresAt int64
+		if qerr := db.QueryRow(ctx,
+			`SELECT cookie_path, auth_mode, app_id, access_token, refresh_token, token_expires_at FROM accounts WHERE id=?`, id,
+		).Scan(&cookiePath, &authMode, &appID, &accessTok, &refreshTok, &expiresAt); qerr != nil {
+			logger.Warn("加载 115 账号凭据失败", "account_id", id, "op", op, "error", qerr)
+			return pan115.NewClient("", pan115.WithHTTPClient(httpClient))
+		}
+		var cookieClient, openClient *pan115.Client
+		if strings.TrimSpace(cookiePath) != "" {
+			cookieClient = pan115.NewClient(cookiePath, pan115.WithHTTPClient(httpClient))
+		}
+		if strings.TrimSpace(accessTok) != "" || strings.TrimSpace(refreshTok) != "" {
+			openClient = pan115.NewOpenClient(
+				appID, accessTok, refreshTok, expiresAt,
+				pan115.WithHTTPClient(httpClient),
+				pan115.WithOpenToken(appID, accessTok, refreshTok, expiresAt, func(newAccess, newRefresh string, newExp int64) {
+					_, _ = db.Exec(context.Background(),
+						`UPDATE accounts SET access_token=?, refresh_token=?, token_expires_at=?, updated_at=? WHERE id=?`,
+						newAccess, newRefresh, newExp, database.UTCNow(), id,
+					)
+				}),
+			)
+		}
+		opOverride := cfg.EffectivePan115Strategy(op)
+		liveGlobal := ""
+		liveOp := ""
+		if rows, rerr := db.Query(ctx, `SELECT key, value FROM app_settings WHERE key IN (?, ?)`, "pan115_auth_strategy", "pan115_"+strings.ToLower(strings.TrimSpace(op))+"_auth"); rerr == nil {
+			for rows.Next() {
+				var k, v string
+				if rows.Scan(&k, &v) == nil {
+					if k == "pan115_auth_strategy" {
+						liveGlobal = v
+					} else {
+						liveOp = v
+					}
+				}
+			}
+			_ = rows.Close()
+		}
+		if norm, err := pan115.NormalizeAuthStrategy(liveOp); err == nil && norm != pan115.StrategyAuto {
+			opOverride = norm
+		} else if norm, err := pan115.NormalizeAuthStrategy(liveGlobal); err == nil && norm != pan115.StrategyAuto {
+			opOverride = norm
+		}
+		strategy := pan115.ResolveEffectiveStrategy(opOverride, authMode)
+		cli := pan115.NewStrategyClient(strategy, cookieClient, openClient)
+		if cli == nil {
+			logger.Warn("账号缺少当前策略所需的 115 凭据", "account_id", id, "op", op, "strategy", strategy)
+			return pan115.NewClient("", pan115.WithHTTPClient(httpClient))
+		}
+		return cli
+	}
+	clientFactory := func(cookieOrRef string) *pan115.Client {
+		if id, op, ok := pan115.ParseAccountRef(cookieOrRef); ok {
+			return buildAccountClient(id, op)
+		}
+		return pan115.NewClient(cookieOrRef, pan115.WithHTTPClient(httpClient))
+	}
+
+	// Apply persisted app_settings overrides (if set via Web UI).
+	savedSTRMTemplate := ""
+	savedEmbyMappings := ""
+	savedVideoExts := ""
+	var savedMinVideoMB int64
+	if rows, rerr := db.Query(ctx, `SELECT key, value FROM app_settings`); rerr == nil {
+		for rows.Next() {
+			var k, v string
+			if rows.Scan(&k, &v) == nil {
+				switch k {
+				case "strm_base_url":
+					if strings.TrimSpace(v) != "" {
+						cfg.STRMBaseURL = strings.TrimRight(strings.TrimSpace(v), "/")
+					}
+				case "strm_dir":
+					if strings.TrimSpace(v) != "" {
+						cfg.STRMDir = strings.TrimSpace(v)
+					}
+				case "strm_content_encoded":
+					cfg.STRMContentEncoded = v == "true" || v == "1"
+				case "strm_url_template":
+					savedSTRMTemplate = strings.TrimSpace(v)
+				case "video_extensions":
+					savedVideoExts = strings.TrimSpace(v)
+				case "min_video_size_mb":
+					if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && n >= 0 {
+						savedMinVideoMB = n
+					}
+				case "emby_url":
+					cfg.EmbyUpstream = strings.TrimRight(strings.TrimSpace(v), "/")
+				case "emby_api_key":
+					if strings.TrimSpace(v) != "" {
+						cfg.EmbyAPIKey = strings.TrimSpace(v)
+					}
+				case "emby_delete_mappings":
+					savedEmbyMappings = strings.TrimSpace(v)
+				case "temp_folder_path":
+					if strings.TrimSpace(v) != "" {
+						cfg.TempFolderPath = config.NormalizeCloudPath(v)
+					}
+				case "direct_link_cache_ttl_seconds":
+					if n, err := strconv.Atoi(v); err == nil && n > 0 {
+						cfg.DirectLinkCacheTTL = time.Duration(n) * time.Second
+					}
+				case "playback_copy_retention_minutes":
+					if n, err := strconv.Atoi(v); err == nil && n > 0 {
+						cfg.PlaybackCopyRetentionMinutes = n
+					}
+				case "sync_enabled":
+					cfg.SyncEnabled = v == "true" || v == "1"
+				case "sync_interval_seconds":
+					if n, err := strconv.Atoi(v); err == nil && n > 0 {
+						cfg.SyncInterval = time.Duration(n) * time.Second
+					}
+				case "upload_stable_seconds":
+					if n, err := strconv.Atoi(v); err == nil && n > 0 {
+						cfg.UploadStableDuration = time.Duration(n) * time.Second
+					}
+				case "upload_poll_seconds":
+					if n, err := strconv.Atoi(v); err == nil && n > 0 {
+						cfg.UploadPollInterval = time.Duration(n) * time.Second
+					}
+				case "upload_chunk_size_mb":
+					if n, err := strconv.Atoi(v); err == nil && n >= 1 {
+						cfg.UploadChunkSize = int64(n) * 1024 * 1024
+					}
+				case "cd2_api_url":
+					cfg.CD2APIURL = strings.TrimRight(strings.TrimSpace(v), "/")
+				case "cd2_api_token":
+					if strings.TrimSpace(v) != "" {
+						cfg.CD2APIToken = strings.TrimSpace(v)
+					}
+				case "cd2_upload_immediately":
+					cfg.CD2UploadImmediately = v == "true" || v == "1"
+				case "pan115_auth_strategy":
+					if norm, err := pan115.NormalizeAuthStrategy(v); err == nil {
+						cfg.Pan115AuthStrategy = norm
+					}
+				case "pan115_upload_auth":
+					if norm, err := pan115.NormalizeAuthStrategy(v); err == nil {
+						cfg.Pan115UploadAuth = norm
+					}
+				case "pan115_download_auth":
+					if norm, err := pan115.NormalizeAuthStrategy(v); err == nil {
+						cfg.Pan115DownloadAuth = norm
+					}
+				case "pan115_file_auth":
+					if norm, err := pan115.NormalizeAuthStrategy(v); err == nil {
+						cfg.Pan115FileAuth = norm
+					}
+				case "system_proxy_enabled":
+					cfg.SystemProxyEnabled = v == "true" || v == "1"
+				case "system_proxy":
+					cfg.SystemProxy = strings.TrimSpace(v)
+				case "trusted_proxy_ips":
+					cfg.TrustedProxyIPs = strings.TrimSpace(v)
+				case "request_timeout_seconds":
+					if n, err := strconv.Atoi(v); err == nil && n > 0 {
+						cfg.RequestTimeout = time.Duration(n) * time.Second
+					}
+				}
+			}
+		}
+		_ = rows.Close()
+	}
+
+	lc := lifecycle.NewService(cfg, db)
+	if savedSTRMTemplate != "" {
+		lc.SetSTRMTemplate(savedSTRMTemplate)
+	}
+	embyCli := emby.NewClient(cfg.EmbyUpstream, cfg.EmbyAPIKey, savedEmbyMappings, logger)
+	pb := playback.NewService(cfg, db, clientFactory, logger)
+	pb.SetEmbyClient(embyCli)
+	sy := syncsvc.NewService(cfg, db, lc, clientFactory, logger)
+	sy.SetEmbyClient(embyCli)
+	if savedVideoExts != "" || savedMinVideoMB > 0 {
+		sy.SetVideoFilter(savedVideoExts, savedMinVideoMB)
+	}
+	up := upload.NewService(cfg, db, lc, clientFactory, logger)
+	up.SetEmbyClient(embyCli)
+	if err := up.SeedEnvRules(ctx); err != nil {
+		logger.Warn("初始化默认上传监控规则失败", "error", err)
+	}
+	qr := pan115.NewQRLoginManager(httpClient, "")
+	openAuth := pan115.NewOpenAuthManager(httpClient, "")
+
+	apiSrv, err := api.NewServer(cfg, db, logBuf, logger, pb, sy, up, qr)
+	if err != nil {
+		logger.Error("API 服务初始化失败", "error", err)
+		os.Exit(1)
+	}
+	apiSrv.SetAuth(authMgr)
+	apiSrv.SetOpenAuth(openAuth)
+	apiSrv.SetLifecycle(lc)
+	apiSrv.SetEmbyClient(embyCli)
+	apiSrv.SetClientFactory(clientFactory)
+	if cfg.StaticDir != "" {
+		apiSrv.SetStaticDir(cfg.StaticDir)
+	} else if _, err := os.Stat("static/react-app/index.html"); err == nil {
+		apiSrv.SetStaticDir("static")
+	}
+
+	// Start background workers.
+	go sy.RunLoop(ctx)
+	go pb.RunCopyCleanup(ctx)
+	go func() {
+		if err := up.Run(ctx); err != nil {
+			logger.Error("本地上传监控服务退出", "error", err)
+		}
+	}()
+
+	mainHTTP := &http.Server{
+		Addr:    fmt.Sprintf("%s:%d", cfg.Host, cfg.Port),
+		Handler: apiSrv,
+	}
+	go func() {
+		logger.Info("MiniSTRM Go 主服务已启动", "addr", mainHTTP.Addr)
+		if err := mainHTTP.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			logger.Error("主服务异常退出", "error", err)
+			stop()
+		}
+	}()
+
+	var proxyHTTP *http.Server
+	if cfg.ProxyPort > 0 {
+		gw, err := proxy.NewEmbyGateway(cfg.EmbyUpstream, cfg.TrustedProxyIPs, apiSrv, logger)
+		if err != nil {
+			logger.Error("Emby 反向代理初始化失败", "error", err)
+			os.Exit(1)
+		}
+		apiSrv.SetEmbyUpstreamHook(gw.SetUpstream)
+		proxyHTTP = &http.Server{
+			Addr:    fmt.Sprintf("%s:%d", cfg.Host, cfg.ProxyPort),
+			Handler: gw,
+		}
+		go func() {
+			logger.Info("MiniSTRM 内嵌 Emby 代理已启动", "addr", proxyHTTP.Addr, "upstream", cfg.EmbyUpstream)
+			if err := proxyHTTP.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logger.Error("Emby 代理异常退出", "error", err)
+				stop()
+			}
+		}()
+	}
+
+	<-ctx.Done()
+	logger.Info("正在优雅停止 MiniSTRM Go 服务")
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = mainHTTP.Shutdown(shutdownCtx)
+	if proxyHTTP != nil {
+		_ = proxyHTTP.Shutdown(shutdownCtx)
+	}
+}

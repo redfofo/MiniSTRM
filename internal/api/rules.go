@@ -1,0 +1,757 @@
+package api
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+
+	"ministrm/internal/cd2"
+	"ministrm/internal/config"
+	"ministrm/internal/database"
+	"ministrm/internal/lifecycle"
+	"ministrm/internal/pan115"
+	"ministrm/internal/strm"
+	syncsvc "ministrm/internal/sync"
+)
+
+// SetLifecycle attaches the lifecycle service for runtime STRM settings updates.
+func (s *Server) SetLifecycle(lc *lifecycle.Service) {
+	s.lifecycle = lc
+}
+
+// SetClientFactory attaches the dual-mode 115 client factory for cloud folder browsing.
+func (s *Server) SetClientFactory(factory func(cookieOrRef string) *pan115.Client) {
+	s.clientFactory = factory
+}
+
+func (s *Server) registerRuleRoutes() {
+	// Cloud & local folder pickers
+	s.mux.HandleFunc("GET /api/cloud/folders", s.requireAdmin(s.handleListCloudFolders))
+	s.mux.HandleFunc("GET /api/cd2/folders", s.requireAdmin(s.handleListCD2Folders))
+	s.mux.HandleFunc("POST /api/cd2/test", s.requireAdmin(s.handleTestCD2))
+	s.mux.HandleFunc("GET /api/local/folders", s.requireAdmin(s.handleListLocalFolders))
+
+	// Configurable local -> cloud upload watch rules
+	s.mux.HandleFunc("GET /api/upload/rules", s.requireAdmin(s.handleListUploadRules))
+	s.mux.HandleFunc("POST /api/upload/rules", s.requireAdmin(s.handleCreateUploadRule))
+	s.mux.HandleFunc("PUT /api/upload/rules/{id}", s.requireAdmin(s.handleUpdateUploadRule))
+	s.mux.HandleFunc("DELETE /api/upload/rules/{id}", s.requireAdmin(s.handleDeleteUploadRule))
+
+	// Configurable cloud -> local STRM generation rules
+	s.mux.HandleFunc("GET /api/strm/rules", s.requireAdmin(s.handleListSTRMRules))
+	s.mux.HandleFunc("POST /api/strm/rules", s.requireAdmin(s.handleCreateSTRMRule))
+	s.mux.HandleFunc("PUT /api/strm/rules/{id}", s.requireAdmin(s.handleUpdateSTRMRule))
+	s.mux.HandleFunc("DELETE /api/strm/rules/{id}", s.requireAdmin(s.handleDeleteSTRMRule))
+	s.mux.HandleFunc("POST /api/strm/rules/{id}/run", s.requireAdmin(s.handleRunSTRMRule))
+
+	// Runtime settings persistence (STRM base URL, default STRM dir, encoding)
+	s.mux.HandleFunc("PUT /api/settings", s.requireAdmin(s.handleSaveSettings))
+}
+
+func (s *Server) handleListCloudFolders(w http.ResponseWriter, r *http.Request) {
+	if s.clientFactory == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"detail": "115 client unavailable"})
+		return
+	}
+	cid := strings.TrimSpace(r.URL.Query().Get("cid"))
+	if cid == "" {
+		cid = "0"
+	}
+	var accountID int64
+	if rawID := strings.TrimSpace(r.URL.Query().Get("account_id")); rawID != "" {
+		if n, err := strconv.ParseInt(rawID, 10, 64); err == nil && n > 0 {
+			accountID = n
+		}
+	}
+	if accountID == 0 {
+		if acc, err := s.sync.MainAccount(r.Context()); err == nil && acc != nil {
+			accountID = acc.ID
+		}
+	}
+	if accountID == 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "请先配置并启用 115 主账号"})
+		return
+	}
+	cli := s.clientFactory(pan115.FormatAccountRef(accountID, pan115.OpFile))
+	items, err := cli.ListAllFolder(r.Context(), cid)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"detail": err.Error()})
+		return
+	}
+	dirs := make([]map[string]any, 0)
+	for _, it := range items {
+		if it.IsDir {
+			dirs = append(dirs, map[string]any{
+				"id":   it.FileID,
+				"name": it.Name,
+			})
+		}
+	}
+	sort.Slice(dirs, func(i, j int) bool {
+		return strings.ToLower(dirs[i]["name"].(string)) < strings.ToLower(dirs[j]["name"].(string))
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"account_id": accountID,
+		"cid":        cid,
+		"items":      dirs,
+	})
+}
+
+func (s *Server) handleListLocalFolders(w http.ResponseWriter, r *http.Request) {
+	reqPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	if reqPath == "" {
+		// Provide friendly shortcuts (existing mount roots + "/").
+		shortcuts := make([]map[string]string, 0)
+		seen := make(map[string]struct{})
+		for _, candidate := range []string{"/watch", "/media", s.cfg.STRMDir, "/"} {
+			candidate = strings.TrimSpace(candidate)
+			if candidate == "" {
+				continue
+			}
+			abs, err := filepath.Abs(candidate)
+			if err != nil {
+				continue
+			}
+			if _, ok := seen[abs]; ok {
+				continue
+			}
+			if info, err := os.Stat(abs); err == nil && info.IsDir() {
+				seen[abs] = struct{}{}
+				name := filepath.Base(abs)
+				if abs == "/" {
+					name = "/"
+				}
+				shortcuts = append(shortcuts, map[string]string{"name": name, "path": abs})
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"path": "", "parent": "", "items": shortcuts})
+		return
+	}
+	absPath, err := filepath.Abs(reqPath)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "无效的本地路径"})
+		return
+	}
+	entries, err := os.ReadDir(absPath)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": err.Error()})
+		return
+	}
+	items := make([]map[string]string, 0)
+	for _, entry := range entries {
+		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+			continue
+		}
+		items = append(items, map[string]string{
+			"name": entry.Name(),
+			"path": filepath.Join(absPath, entry.Name()),
+		})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return strings.ToLower(items[i]["name"]) < strings.ToLower(items[j]["name"])
+	})
+	parent := filepath.Dir(absPath)
+	if parent == absPath {
+		parent = ""
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"path": absPath, "parent": parent, "items": items})
+}
+
+func (s *Server) handleListCD2Folders(w http.ResponseWriter, r *http.Request) {
+	apiURL := strings.TrimRight(strings.TrimSpace(s.cfg.CD2APIURL), "/")
+	if apiURL == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "请先在系统设置中配置 CloudDrive2 API 地址"})
+		return
+	}
+	targetPath := config.NormalizeCloudPath(r.URL.Query().Get("path"))
+	cli, err := cd2.NewClient(apiURL, s.cfg.CD2APIToken)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": err.Error()})
+		return
+	}
+	dirs, err := cli.ListFolders(r.Context(), targetPath, r.URL.Query().Get("refresh") == "1")
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"detail": err.Error()})
+		return
+	}
+	items := make([]map[string]any, 0, len(dirs))
+	for _, d := range dirs {
+		items = append(items, map[string]any{
+			"id":   d.FullPath,
+			"name": d.Name,
+			"path": d.FullPath,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"path":  targetPath,
+		"items": items,
+	})
+}
+
+func (s *Server) handleTestCD2(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		APIURL   string `json:"api_url"`
+		APIToken string `json:"api_token"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	apiURL := strings.TrimSpace(body.APIURL)
+	if apiURL == "" {
+		apiURL = s.cfg.CD2APIURL
+	}
+	apiToken := strings.TrimSpace(body.APIToken)
+	if apiToken == "" {
+		apiToken = s.cfg.CD2APIToken
+	}
+	cli, err := cd2.NewClient(apiURL, apiToken)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": err.Error()})
+		return
+	}
+	info, err := cli.GetSystemInfo(r.Context())
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"detail": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"success":        true,
+		"is_login":       info.IsLogin,
+		"system_ready":   info.SystemReady,
+		"user_name":      info.UserName,
+		"full_user_name": info.FullUserName,
+		"system_message": info.SystemMessage,
+		"has_error":      info.HasError,
+	})
+}
+
+type uploadRulePayload struct {
+	Name           string `json:"name"`
+	LocalDir       string `json:"local_dir"`
+	TargetType     string `json:"target_type"`
+	RemotePath     string `json:"remote_path"`
+	STRMDir        string `json:"strm_dir"`
+	DeleteLocal    bool   `json:"delete_local"`
+	GenerateSTRM   bool   `json:"generate_strm"`
+	IncludeExts    string `json:"include_exts"`
+	IgnorePatterns string `json:"ignore_patterns"`
+	Enabled        *bool  `json:"enabled"`
+}
+
+func (s *Server) handleListUploadRules(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.db.Query(r.Context(), `
+SELECT id, name, local_dir, target_type, remote_path, strm_dir, delete_local, generate_strm, include_exts, ignore_patterns, enabled, created_at, updated_at
+FROM upload_watch_rules ORDER BY id`)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
+		return
+	}
+	defer rows.Close()
+	items := make([]map[string]any, 0)
+	for rows.Next() {
+		var id int64
+		var name, localDir, targetType, remotePath, strmDir, exts, ignores, createdAt, updatedAt string
+		var del, gen, enabled int
+		if err := rows.Scan(&id, &name, &localDir, &targetType, &remotePath, &strmDir, &del, &gen, &exts, &ignores, &enabled, &createdAt, &updatedAt); err != nil {
+			continue
+		}
+		items = append(items, map[string]any{
+			"id": id, "name": name, "local_dir": localDir,
+			"target_type": config.NormalizeUploadTargetType(targetType),
+			"remote_path": remotePath,
+			"strm_dir": strmDir, "delete_local": del != 0, "generate_strm": gen != 0,
+			"include_exts": exts, "ignore_patterns": ignores, "enabled": enabled != 0,
+			"created_at": createdAt, "updated_at": updatedAt,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleCreateUploadRule(w http.ResponseWriter, r *http.Request) {
+	var body uploadRulePayload
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "invalid json"})
+		return
+	}
+	localDir := strings.TrimSpace(body.LocalDir)
+	if localDir == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "监控本地目录不能为空"})
+		return
+	}
+	targetType := config.NormalizeUploadTargetType(body.TargetType)
+	remotePath := config.NormalizeCloudPath(body.RemotePath)
+	exts := strings.TrimSpace(body.IncludeExts)
+	if exts == "" {
+		exts = strings.Join(config.DefaultVideoExts, ",")
+	}
+	enabled := 1
+	if body.Enabled != nil && !*body.Enabled {
+		enabled = 0
+	}
+	now := database.UTCNow()
+	res, err := s.db.Exec(r.Context(), `
+INSERT INTO upload_watch_rules(name, local_dir, target_type, remote_path, strm_dir, delete_local, generate_strm, include_exts, ignore_patterns, enabled, created_at, updated_at)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+		strings.TrimSpace(body.Name), localDir, targetType, remotePath, strings.TrimSpace(body.STRMDir),
+		boolToInt(body.DeleteLocal), boolToInt(body.GenerateSTRM), exts, strings.TrimSpace(body.IgnorePatterns),
+		enabled, now, now,
+	)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
+		return
+	}
+	id, _ := res.LastInsertId()
+	if s.upload != nil {
+		s.upload.ReloadRules()
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"id": id, "local_dir": localDir, "target_type": targetType, "remote_path": remotePath})
+}
+
+func (s *Server) handleUpdateUploadRule(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "invalid rule id"})
+		return
+	}
+	var body uploadRulePayload
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "invalid json"})
+		return
+	}
+	localDir := strings.TrimSpace(body.LocalDir)
+	if localDir == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "监控本地目录不能为空"})
+		return
+	}
+	targetType := config.NormalizeUploadTargetType(body.TargetType)
+	remotePath := config.NormalizeCloudPath(body.RemotePath)
+	exts := strings.TrimSpace(body.IncludeExts)
+	if exts == "" {
+		exts = strings.Join(config.DefaultVideoExts, ",")
+	}
+	enabled := 1
+	if body.Enabled != nil && !*body.Enabled {
+		enabled = 0
+	}
+	res, err := s.db.Exec(r.Context(), `
+UPDATE upload_watch_rules
+SET name=?, local_dir=?, target_type=?, remote_path=?, strm_dir=?, delete_local=?, generate_strm=?, include_exts=?, ignore_patterns=?, enabled=?, updated_at=?
+WHERE id=?`,
+		strings.TrimSpace(body.Name), localDir, targetType, remotePath, strings.TrimSpace(body.STRMDir),
+		boolToInt(body.DeleteLocal), boolToInt(body.GenerateSTRM), exts, strings.TrimSpace(body.IgnorePatterns),
+		enabled, database.UTCNow(), id,
+	)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		writeJSON(w, http.StatusNotFound, map[string]any{"detail": "rule not found"})
+		return
+	}
+	if s.upload != nil {
+		s.upload.ReloadRules()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "id": id})
+}
+
+func (s *Server) handleDeleteUploadRule(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "invalid rule id"})
+		return
+	}
+	if _, err := s.db.Exec(r.Context(), `DELETE FROM upload_watch_rules WHERE id=?`, id); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
+		return
+	}
+	if s.upload != nil {
+		s.upload.ReloadRules()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true})
+}
+
+type strmRulePayload struct {
+	Name            string `json:"name"`
+	RemotePath      string `json:"remote_path"`
+	RemoteFolderID  string `json:"remote_folder_id"`
+	LocalDir        string `json:"local_dir"`
+	OverwritePolicy string `json:"overwrite_policy"`
+	Enabled         *bool  `json:"enabled"`
+}
+
+func (s *Server) handleListSTRMRules(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.db.Query(r.Context(), `
+SELECT id, name, remote_path, remote_folder_id, local_dir, overwrite_policy, enabled, created_at, updated_at
+FROM strm_rules ORDER BY id`)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
+		return
+	}
+	defer rows.Close()
+	items := make([]map[string]any, 0)
+	for rows.Next() {
+		var id int64
+		var name, remotePath, folderID, localDir, policy, createdAt, updatedAt string
+		var enabled int
+		if err := rows.Scan(&id, &name, &remotePath, &folderID, &localDir, &policy, &enabled, &createdAt, &updatedAt); err != nil {
+			continue
+		}
+		items = append(items, map[string]any{
+			"id": id, "name": name, "remote_path": remotePath, "remote_folder_id": folderID,
+			"local_dir": localDir, "overwrite_policy": policy, "enabled": enabled != 0,
+			"created_at": createdAt, "updated_at": updatedAt,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleCreateSTRMRule(w http.ResponseWriter, r *http.Request) {
+	var body strmRulePayload
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "invalid json"})
+		return
+	}
+	localDir := strings.TrimSpace(body.LocalDir)
+	if localDir == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "目标本地目录不能为空"})
+		return
+	}
+	remotePath := config.NormalizeCloudPath(body.RemotePath)
+	policy := body.OverwritePolicy
+	if policy != "skip" {
+		policy = "overwrite"
+	}
+	enabled := 1
+	if body.Enabled != nil && !*body.Enabled {
+		enabled = 0
+	}
+	now := database.UTCNow()
+	res, err := s.db.Exec(r.Context(), `
+INSERT INTO strm_rules(name, remote_path, remote_folder_id, local_dir, overwrite_policy, enabled, created_at, updated_at)
+VALUES(?,?,?,?,?,?,?,?)`,
+		strings.TrimSpace(body.Name), remotePath, strings.TrimSpace(body.RemoteFolderID),
+		localDir, policy, enabled, now, now,
+	)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
+		return
+	}
+	id, _ := res.LastInsertId()
+	writeJSON(w, http.StatusCreated, map[string]any{"id": id, "remote_path": remotePath, "local_dir": localDir})
+}
+
+func (s *Server) handleUpdateSTRMRule(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "invalid rule id"})
+		return
+	}
+	var body strmRulePayload
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "invalid json"})
+		return
+	}
+	localDir := strings.TrimSpace(body.LocalDir)
+	if localDir == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "目标本地目录不能为空"})
+		return
+	}
+	remotePath := config.NormalizeCloudPath(body.RemotePath)
+	policy := body.OverwritePolicy
+	if policy != "skip" {
+		policy = "overwrite"
+	}
+	enabled := 1
+	if body.Enabled != nil && !*body.Enabled {
+		enabled = 0
+	}
+	res, err := s.db.Exec(r.Context(), `
+UPDATE strm_rules
+SET name=?, remote_path=?, remote_folder_id=?, local_dir=?, overwrite_policy=?, enabled=?, updated_at=?
+WHERE id=?`,
+		strings.TrimSpace(body.Name), remotePath, strings.TrimSpace(body.RemoteFolderID),
+		localDir, policy, enabled, database.UTCNow(), id,
+	)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		writeJSON(w, http.StatusNotFound, map[string]any{"detail": "rule not found"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "id": id})
+}
+
+func (s *Server) handleDeleteSTRMRule(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "invalid rule id"})
+		return
+	}
+	if _, err := s.db.Exec(r.Context(), `DELETE FROM strm_rules WHERE id=?`, id); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true})
+}
+
+func (s *Server) handleRunSTRMRule(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "invalid rule id"})
+		return
+	}
+	var rule syncsvc.STRMRule
+	var enabled int
+	err = s.db.QueryRow(r.Context(), `
+SELECT id, name, remote_path, remote_folder_id, local_dir, overwrite_policy, enabled
+FROM strm_rules WHERE id=?`, id,
+	).Scan(&rule.ID, &rule.Name, &rule.RemotePath, &rule.RemoteFolderID, &rule.LocalDir, &rule.OverwritePolicy, &enabled)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"detail": "STRM 规则不存在"})
+		return
+	}
+	rule.Enabled = enabled != 0
+	res, err := s.sync.RunSTRMRule(r.Context(), rule)
+	if err != nil {
+		writeJSON(w, http.StatusConflict, map[string]any{"detail": err.Error(), "result": res})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Values map[string]any `json:"values"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Values == nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "invalid json"})
+		return
+	}
+	now := database.UTCNow()
+	allowed := map[string]bool{
+		"strm_base_url":                   true,
+		"strm_dir":                        true,
+		"strm_content_encoded":            true,
+		"strm_url_template":               true,
+		"min_video_size_mb":               true,
+		"video_extensions":                true,
+		"emby_url":                        true,
+		"emby_api_key":                    true,
+		"emby_delete_mappings":            true,
+		"emby_delete_mode":                true,
+		"emby_webhook_secret":             true,
+		"direct_link_cache_ttl_seconds":   true,
+		"playback_copy_retention_minutes": true,
+		"temp_folder_path":                true,
+		"sync_enabled":                    true,
+		"sync_interval_seconds":           true,
+		"upload_stable_seconds":           true,
+		"upload_poll_seconds":             true,
+		"upload_chunk_size_mb":            true,
+		"cd2_api_url":                     true,
+		"cd2_api_token":                   true,
+		"cd2_upload_immediately":          true,
+		"pan115_auth_strategy":            true,
+		"pan115_upload_auth":              true,
+		"pan115_download_auth":            true,
+		"pan115_file_auth":                true,
+		"system_proxy_enabled":            true,
+		"system_proxy":                    true,
+		"trusted_proxy_ips":               true,
+		"request_timeout_seconds":         true,
+	}
+	for _, k := range []string{"pan115_auth_strategy", "pan115_upload_auth", "pan115_download_auth", "pan115_file_auth"} {
+		if raw, ok := body.Values[k].(string); ok {
+			if _, err := pan115.NormalizeAuthStrategy(raw); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"detail": err.Error()})
+				return
+			}
+		}
+	}
+	if rawProxy, ok := body.Values["system_proxy"].(string); ok && strings.TrimSpace(rawProxy) != "" {
+		if _, err := config.NormalizeProxyURL(rawProxy); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"detail": err.Error()})
+			return
+		}
+	}
+	if rawTrusted, ok := body.Values["trusted_proxy_ips"].(string); ok && strings.TrimSpace(rawTrusted) != "" {
+		if _, err := config.ParseTrustedProxyPrefixes(rawTrusted); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"detail": err.Error()})
+			return
+		}
+	}
+	if rawMode, ok := body.Values["emby_delete_mode"].(string); ok {
+		m := strings.TrimSpace(rawMode)
+		if m != "" && m != DeleteModeOff && m != DeleteModeCloud {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "emby_delete_mode 必须是 off / cloud"})
+			return
+		}
+	}
+	if rawTpl, ok := body.Values["strm_url_template"].(string); ok {
+		if err := strm.ValidateURLTemplate(rawTpl); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"detail": err.Error()})
+			return
+		}
+	}
+	if rawEmby, ok := body.Values["emby_url"].(string); ok {
+		trimmed := strings.TrimRight(strings.TrimSpace(rawEmby), "/")
+		if trimmed != "" {
+			u, err := url.Parse(trimmed)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "Emby 地址必须是合法的 http:// 或 https:// URL"})
+				return
+			}
+		}
+	}
+	if rawCD2, ok := body.Values["cd2_api_url"].(string); ok && strings.TrimSpace(rawCD2) != "" {
+		if _, err := cd2.NormalizeBaseURL(rawCD2); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"detail": err.Error()})
+			return
+		}
+	}
+	if clearCD2, ok := body.Values["clear_cd2_api_token"].(bool); ok && clearCD2 {
+		if _, err := s.db.Exec(r.Context(), `DELETE FROM app_settings WHERE key='cd2_api_token'`); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
+			return
+		}
+		s.cfg.CD2APIToken = ""
+	}
+	if clearKey, ok := body.Values["clear_emby_api_key"].(bool); ok && clearKey {
+		if _, err := s.db.Exec(r.Context(), `DELETE FROM app_settings WHERE key='emby_api_key'`); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
+			return
+		}
+		s.cfg.EmbyAPIKey = ""
+	}
+	if clearSecret, ok := body.Values["clear_emby_webhook_secret"].(bool); ok && clearSecret {
+		if _, err := s.db.Exec(r.Context(), `DELETE FROM app_settings WHERE key='emby_webhook_secret'`); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
+			return
+		}
+	}
+	for k, v := range body.Values {
+		if !allowed[k] {
+			continue
+		}
+		var strVal string
+		switch val := v.(type) {
+		case bool:
+			if val {
+				strVal = "true"
+			} else {
+				strVal = "false"
+			}
+		case float64:
+			strVal = strconv.FormatInt(int64(val), 10)
+		case string:
+			strVal = strings.TrimSpace(val)
+		default:
+			continue
+		}
+		if (k == "emby_api_key" || k == "emby_webhook_secret" || k == "cd2_api_token") && strVal == "" {
+			// Blank secret leaves existing saved value untouched.
+			continue
+		}
+		if k == "strm_base_url" || k == "emby_url" || k == "cd2_api_url" {
+			strVal = strings.TrimRight(strVal, "/")
+		}
+		if k == "temp_folder_path" && strVal != "" {
+			strVal = config.NormalizeCloudPath(strVal)
+		}
+		if _, err := s.db.Exec(r.Context(), `
+INSERT INTO app_settings(key, value, updated_at) VALUES(?,?,?)
+ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`,
+			k, strVal, now,
+		); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
+			return
+		}
+	}
+	// Apply updated values to runtime config + lifecycle + Emby proxy/client immediately.
+	baseURL := s.cfg.EffectiveSTRMBaseURL()
+	strmDir := s.cfg.STRMDir
+	encoded := s.cfg.STRMContentEncoded
+	if s.lifecycle != nil {
+		baseURL, strmDir, encoded = s.lifecycle.RuntimeConfig()
+	}
+	if v, ok := body.Values["strm_base_url"].(string); ok && strings.TrimSpace(v) != "" {
+		baseURL = strings.TrimRight(strings.TrimSpace(v), "/")
+		s.cfg.STRMBaseURL = baseURL
+	}
+	if v, ok := body.Values["strm_dir"].(string); ok && strings.TrimSpace(v) != "" {
+		strmDir = strings.TrimSpace(v)
+		s.cfg.STRMDir = strmDir
+	}
+	if v, ok := body.Values["strm_content_encoded"].(bool); ok {
+		encoded = v
+		s.cfg.STRMContentEncoded = v
+	}
+	if v, ok := body.Values["emby_url"].(string); ok {
+		if err := s.applyEmbyUpstream(v); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"detail": err.Error()})
+			return
+		}
+	}
+	if v, ok := body.Values["emby_api_key"].(string); ok && strings.TrimSpace(v) != "" {
+		s.cfg.EmbyAPIKey = strings.TrimSpace(v)
+	}
+	if v, ok := body.Values["cd2_api_url"].(string); ok {
+		s.cfg.CD2APIURL = strings.TrimRight(strings.TrimSpace(v), "/")
+	}
+	if v, ok := body.Values["cd2_api_token"].(string); ok && strings.TrimSpace(v) != "" {
+		s.cfg.CD2APIToken = strings.TrimSpace(v)
+	}
+	if v, ok := body.Values["cd2_upload_immediately"].(bool); ok {
+		s.cfg.CD2UploadImmediately = v
+	}
+	if s.upload != nil {
+		s.upload.SetCD2Config(s.cfg.CD2APIURL, s.cfg.CD2APIToken, s.cfg.CD2UploadImmediately)
+	}
+	if s.embyClient != nil {
+		mappings := s.loadSetting(r, "emby_delete_mappings")
+		s.embyClient.SetConfig(s.cfg.EmbyUpstream, s.cfg.EmbyAPIKey, mappings)
+	}
+	if s.sync != nil {
+		rawExts := s.loadSetting(r, "video_extensions")
+		var minMB int64
+		if n, err := strconv.ParseInt(s.loadSetting(r, "min_video_size_mb"), 10, 64); err == nil && n >= 0 {
+			minMB = n
+		}
+		s.sync.SetVideoFilter(rawExts, minMB)
+	}
+	if s.lifecycle != nil {
+		s.lifecycle.SetRuntimeConfig(baseURL, strmDir, encoded)
+		if v, ok := body.Values["strm_url_template"].(string); ok {
+			s.lifecycle.SetSTRMTemplate(v)
+		}
+	}
+	tpl := ""
+	if s.lifecycle != nil {
+		tpl = s.lifecycle.STRMTemplate()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"success":                 true,
+		"strm_base_url":           baseURL,
+		"strm_dir":                strmDir,
+		"strm_content_encoded":    encoded,
+		"strm_url_template":       tpl,
+		"emby_url":                 s.cfg.EmbyUpstream,
+		"emby_api_key_configured":  s.cfg.EmbyAPIKey != "",
+		"cd2_api_url":              s.cfg.CD2APIURL,
+		"cd2_api_token_configured": s.cfg.CD2APIToken != "",
+		"cd2_upload_immediately":   s.cfg.CD2UploadImmediately,
+	})
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}

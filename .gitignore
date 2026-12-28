@@ -1,0 +1,38 @@
+# Local runtime data & secrets
+/config/
+/media/
+/watch/
+/logs/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.bak
+*.log
+*.cookie
+*.key
+*.pem
+initial_admin_password
+.env
+.env.*
+!.env.example
+
+# Build artifacts & dependencies
+/dist/
+/static/
+/frontend/dist/
+/frontend/node_modules/
+node_modules/
+/ministrm
+*.exe
+*.out
+*.test
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.vscode/
+.idea/

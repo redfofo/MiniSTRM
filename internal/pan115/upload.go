@@ -1,0 +1,648 @@
+package pan115
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha1"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/xml"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// UploadInitResult mirrors the response of 115 initupload.php.
+type UploadInitResult struct {
+	Status       int    `json:"status"` // 1=upload required, 2=instant hit, 7=secondary sha1 check
+	FileID       string `json:"file_id"`
+	PickCode     string `json:"pick_code"`
+	Bucket       string `json:"bucket"`
+	Object       string `json:"object"`
+	Callback     string `json:"callback"`
+	CallbackVar  string `json:"callback_var"`
+	SignKey      string `json:"sign_key"`
+	SignCheck    string `json:"sign_check"`
+	RequestError string `json:"statusmsg"`
+}
+
+// OSSCredentials holds temporary STS credentials from uplb.115.com/3.0/gettoken.php.
+type OSSCredentials struct {
+	Endpoint        string
+	AccessKeyID     string
+	AccessKeySecret string
+	SecurityToken   string
+}
+
+// UploadResumeState carries persisted OSS multipart state so interrupted uploads resume safely.
+type UploadResumeState struct {
+	UploadID       string
+	Bucket         string
+	Object         string
+	CompletedParts map[int]string // partNumber -> ETag
+}
+
+// UploadOptions tunes local-to-115 uploading.
+type UploadOptions struct {
+	ChunkSize       int64
+	Resume          *UploadResumeState
+	OnMultipartInit func(uploadID, bucket, object string)
+	OnPartDone      func(partNumber int, etag string, size int64)
+	OnProgress      func(uploaded, total int64)
+	OnPhase         func(phase string, done, total int64)
+}
+
+type progressReader struct {
+	r          io.Reader
+	total      int64
+	base       int64
+	read       int64
+	lastEmit   time.Time
+	onProgress func(done, total int64)
+}
+
+func (p *progressReader) Read(buf []byte) (int, error) {
+	n, err := p.r.Read(buf)
+	if n > 0 {
+		p.read += int64(n)
+		if p.onProgress != nil {
+			now := time.Now()
+			if err == io.EOF || now.Sub(p.lastEmit) >= 150*time.Millisecond {
+				p.lastEmit = now
+				done := p.base + p.read
+				if p.total > 0 && done > p.total {
+					done = p.total
+				}
+				p.onProgress(done, p.total)
+			}
+		}
+	}
+	return n, err
+}
+
+// ComputeFileSHA1 streams a local file and returns its uppercase hex SHA1 and total size.
+func ComputeFileSHA1(localPath string) (string, int64, error) {
+	return computeFileSHA1WithProgress(localPath, nil)
+}
+
+func computeFileSHA1WithProgress(localPath string, onProgress func(done, total int64)) (string, int64, error) {
+	fileSHA1, _, size, err := computeFileSHA1AndPreIDWithProgress(localPath, onProgress)
+	return fileSHA1, size, err
+}
+
+const preIDMaxBytes = 128 * 1024
+
+// preIDWriter hashes at most the first 128 KiB written to it (115 upload preid).
+type preIDWriter struct {
+	h         io.Writer
+	remaining int64
+}
+
+func (w *preIDWriter) Write(p []byte) (int, error) {
+	if w.remaining <= 0 {
+		return len(p), nil
+	}
+	chunk := p
+	if int64(len(chunk)) > w.remaining {
+		chunk = chunk[:w.remaining]
+	}
+	if _, err := w.h.Write(chunk); err != nil {
+		return 0, err
+	}
+	w.remaining -= int64(len(chunk))
+	return len(p), nil
+}
+
+func computeFileSHA1AndPreIDWithProgress(localPath string, onProgress func(done, total int64)) (string, string, int64, error) {
+	f, err := os.Open(localPath)
+	if err != nil {
+		return "", "", 0, err
+	}
+	defer f.Close()
+	var total int64
+	if st, serr := f.Stat(); serr == nil {
+		total = st.Size()
+	}
+	if onProgress != nil {
+		onProgress(0, total)
+	}
+	h := sha1.New()
+	preH := sha1.New()
+	mw := io.MultiWriter(h, &preIDWriter{h: preH, remaining: preIDMaxBytes})
+	pr := &progressReader{r: f, total: total, onProgress: onProgress}
+	n, err := io.Copy(mw, pr)
+	if err != nil {
+		return "", "", 0, err
+	}
+	if onProgress != nil {
+		onProgress(n, n)
+	}
+	preID := ""
+	if n > 0 {
+		preID = strings.ToUpper(hex.EncodeToString(preH.Sum(nil)))
+	}
+	return strings.ToUpper(hex.EncodeToString(h.Sum(nil))), preID, n, nil
+}
+
+// computeLocalRangeSHA1 hashes an inclusive byte range [start, end] of a local file.
+func computeLocalRangeSHA1(localPath, signCheck string) (string, error) {
+	parts := strings.Split(signCheck, "-")
+	if len(parts) != 2 {
+		return "", fmt.Errorf("invalid sign_check: %q", signCheck)
+	}
+	start, err := strconv.ParseInt(strings.TrimSpace(parts[0]), 10, 64)
+	if err != nil || start < 0 {
+		return "", fmt.Errorf("invalid sign_check start: %q", parts[0])
+	}
+	end, err := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
+	if err != nil || end < start {
+		return "", fmt.Errorf("invalid sign_check end: %q", parts[1])
+	}
+	f, err := os.Open(localPath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	if _, err := f.Seek(start, io.SeekStart); err != nil {
+		return "", err
+	}
+	h := sha1.New()
+	if _, err := io.CopyN(h, f, end-start+1); err != nil {
+		return "", err
+	}
+	return strings.ToUpper(hex.EncodeToString(h.Sum(nil))), nil
+}
+
+func (c *Client) uploadInit(ctx context.Context, filename string, size int64, fileSHA1, parentID, signKey, signVal string) (UploadInitResult, error) {
+	return c.uploadInitWithPreID(ctx, filename, size, fileSHA1, "", parentID, signKey, signVal)
+}
+
+func (c *Client) uploadInitWithPreID(ctx context.Context, filename string, size int64, fileSHA1, preID, parentID, signKey, signVal string) (UploadInitResult, error) {
+	form := url.Values{}
+	endpoint := c.endpoints.UplbAPI + "/4.0/initupload.php"
+	if c.authMode == "open" {
+		endpoint = c.endpoints.ProAPI + "/open/upload/init"
+		form.Set("file_name", filename)
+		form.Set("file_size", strconv.FormatInt(size, 10))
+		form.Set("fileid", strings.ToUpper(fileSHA1))
+		if preID != "" {
+			form.Set("preid", strings.ToUpper(preID))
+		}
+		form.Set("target", fmt.Sprintf("U_1_%s", parentID))
+		form.Set("topupload", "0")
+		if signKey != "" {
+			form.Set("sign_key", signKey)
+		}
+		if signVal != "" {
+			form.Set("sign_val", signVal)
+		}
+	} else {
+		form.Set("appid", "0")
+		form.Set("appversion", "36.2.28")
+		form.Set("userid", c.userID)
+		form.Set("filename", filename)
+		form.Set("filesize", strconv.FormatInt(size, 10))
+		form.Set("fileid", strings.ToUpper(fileSHA1))
+		if preID != "" {
+			form.Set("preid", strings.ToUpper(preID))
+		}
+		form.Set("target", fmt.Sprintf("U_1_%s", parentID))
+		form.Set("sign_key", signKey)
+		form.Set("sign_val", signVal)
+		form.Set("topupload", "true")
+	}
+
+	raw, err := c.doJSON(ctx, http.MethodPost, endpoint, form, nil)
+	if err != nil {
+		return UploadInitResult{}, err
+	}
+	payload := raw
+	if c.authMode == "open" {
+		if _, hasState := raw["state"]; hasState {
+			if err := CheckResponse(raw); err != nil {
+				return UploadInitResult{}, err
+			}
+		}
+		if data := asMap(raw["data"]); data != nil {
+			payload = data
+		}
+	}
+	cb := ""
+	cbVar := ""
+	if cbm := asMap(payload["callback"]); cbm != nil {
+		cb = asString(cbm["callback"])
+		cbVar = asString(cbm["callback_var"])
+	}
+	res := UploadInitResult{
+		Status:       int(asInt64(payload["status"])),
+		FileID:       asString(firstNonNil(payload["fileid"], payload["file_id"])),
+		PickCode:     asString(firstNonNil(payload["pickcode"], payload["pick_code"])),
+		Bucket:       asString(payload["bucket"]),
+		Object:       asString(payload["object"]),
+		Callback:     cb,
+		CallbackVar:  cbVar,
+		SignKey:      asString(payload["sign_key"]),
+		SignCheck:    asString(payload["sign_check"]),
+		RequestError: asString(firstNonNil(payload["statusmsg"], payload["error"], payload["message"], raw["message"], raw["error"])),
+	}
+	return res, nil
+}
+
+func (c *Client) fetchOSSCredentials(ctx context.Context) (OSSCredentials, error) {
+	if c.authMode == "open" {
+		tok, err := c.doJSON(ctx, http.MethodGet, c.endpoints.ProAPI+"/open/upload/get_token", nil, nil)
+		if err != nil {
+			return OSSCredentials{}, err
+		}
+		if err := CheckResponse(tok); err != nil {
+			return OSSCredentials{}, err
+		}
+		data := asMap(tok["data"])
+		if data == nil {
+			data = tok
+		}
+		creds := OSSCredentials{
+			Endpoint:        strings.TrimRight(asString(data["endpoint"]), "/"),
+			AccessKeyID:     asString(data["AccessKeyId"]),
+			AccessKeySecret: asString(data["AccessKeySecret"]),
+			SecurityToken:   asString(data["SecurityToken"]),
+		}
+		if creds.Endpoint == "" || creds.AccessKeyID == "" || creds.AccessKeySecret == "" {
+			return OSSCredentials{}, fmt.Errorf("115 open OSS credentials incomplete")
+		}
+		return creds, nil
+	}
+	info, err := c.doJSON(ctx, http.MethodGet, c.endpoints.UplbAPI+"/3.0/getuploadinfo.php", nil, nil)
+	if err != nil {
+		return OSSCredentials{}, err
+	}
+	endpoint := asString(info["endpoint"])
+	getTokenURL := asString(info["gettokenurl"])
+	if getTokenURL == "" {
+		getTokenURL = c.endpoints.UplbAPI + "/3.0/gettoken.php"
+	}
+	tok, err := c.doJSON(ctx, http.MethodGet, getTokenURL, nil, nil)
+	if err != nil {
+		return OSSCredentials{}, err
+	}
+	creds := OSSCredentials{
+		Endpoint:        strings.TrimRight(endpoint, "/"),
+		AccessKeyID:     asString(tok["AccessKeyId"]),
+		AccessKeySecret: asString(tok["AccessKeySecret"]),
+		SecurityToken:   asString(tok["SecurityToken"]),
+	}
+	if creds.Endpoint == "" || creds.AccessKeyID == "" || creds.AccessKeySecret == "" {
+		return OSSCredentials{}, fmt.Errorf("115 OSS credentials incomplete")
+	}
+	return creds, nil
+}
+
+// UploadFile uploads a local file into 115 parentID using rapid upload (秒传) first
+// and falling back to Aliyun OSS multipart upload when the file is not yet on 115.
+func (c *Client) UploadFile(ctx context.Context, localPath, parentID, remoteName string, opts UploadOptions) (UploadResult, error) {
+	res, err := c.uploadFileOnce(ctx, localPath, parentID, remoteName, opts)
+	if err != nil && c.shouldFallback(ctx) {
+		fbRes, fbErr := c.fallback.UploadFile(ctx, localPath, parentID, remoteName, opts)
+		if fbErr == nil {
+			return fbRes, nil
+		}
+		return UploadResult{}, fmt.Errorf("%w (fallback failed: %v)", err, fbErr)
+	}
+	return res, err
+}
+
+func (c *Client) uploadFileOnce(ctx context.Context, localPath, parentID, remoteName string, opts UploadOptions) (UploadResult, error) {
+	if remoteName == "" {
+		remoteName = filepath.Base(localPath)
+	}
+	if parentID == "" {
+		parentID = "0"
+	}
+	var hashProgress func(done, total int64)
+	if opts.OnPhase != nil {
+		hashProgress = func(done, total int64) {
+			opts.OnPhase("hashing", done, total)
+		}
+	}
+	fileSHA1, preID, size, err := computeFileSHA1AndPreIDWithProgress(localPath, hashProgress)
+	if err != nil {
+		return UploadResult{}, err
+	}
+	if opts.OnPhase != nil {
+		opts.OnPhase("checking", size, size)
+	}
+	initRes, err := c.uploadInitWithPreID(ctx, remoteName, size, fileSHA1, preID, parentID, "", "")
+	if err != nil {
+		return UploadResult{}, err
+	}
+	if initRes.Status == 7 && initRes.SignKey != "" && initRes.SignCheck != "" {
+		if opts.OnPhase != nil {
+			opts.OnPhase("hashing", size, size)
+		}
+		signVal, err := computeLocalRangeSHA1(localPath, initRes.SignCheck)
+		if err != nil {
+			return UploadResult{}, err
+		}
+		if opts.OnPhase != nil {
+			opts.OnPhase("checking", size, size)
+		}
+		initRes, err = c.uploadInitWithPreID(ctx, remoteName, size, fileSHA1, preID, parentID, initRes.SignKey, signVal)
+		if err != nil {
+			return UploadResult{}, err
+		}
+	}
+	if initRes.Status == 2 {
+		if opts.OnPhase != nil {
+			opts.OnPhase("rapid_hit", size, size)
+		}
+		if opts.OnProgress != nil {
+			opts.OnProgress(size, size)
+		}
+		return UploadResult{
+			FileID:       initRes.FileID,
+			PickCode:     initRes.PickCode,
+			Name:         remoteName,
+			Size:         size,
+			SHA1:         fileSHA1,
+			InstantHit:   true,
+			RemoteParent: parentID,
+		}, nil
+	}
+	if initRes.Status != 1 {
+		return UploadResult{}, fmt.Errorf("115 upload init failed (status=%d msg=%s)", initRes.Status, initRes.RequestError)
+	}
+	creds, err := c.fetchOSSCredentials(ctx)
+	if err != nil {
+		return UploadResult{}, err
+	}
+	chunkSize := opts.ChunkSize
+	if chunkSize <= 0 {
+		chunkSize = 10 * 1024 * 1024
+	}
+	if opts.OnPhase != nil {
+		opts.OnPhase("uploading", 0, size)
+	}
+	cbResp, err := c.uploadOSSMultipart(ctx, creds, initRes, localPath, size, chunkSize, opts)
+	if err != nil {
+		return UploadResult{}, err
+	}
+	data := asMap(cbResp["data"])
+	return UploadResult{
+		FileID:       asString(firstNonNil(data["file_id"], cbResp["file_id"], initRes.FileID)),
+		PickCode:     asString(firstNonNil(data["pick_code"], data["pickcode"], cbResp["pick_code"], initRes.PickCode)),
+		Name:         remoteName,
+		Size:         size,
+		SHA1:         fileSHA1,
+		InstantHit:   false,
+		RemoteParent: parentID,
+	}, nil
+}
+
+type ossInitResult struct {
+	UploadID string `xml:"UploadId"`
+}
+
+type ossCompletePart struct {
+	PartNumber int    `xml:"PartNumber"`
+	ETag       string `xml:"ETag"`
+}
+
+type ossCompleteRequest struct {
+	XMLName xml.Name          `xml:"CompleteMultipartUpload"`
+	Parts   []ossCompletePart `xml:"Part"`
+}
+
+func (c *Client) uploadOSSMultipart(
+	ctx context.Context,
+	creds OSSCredentials,
+	initRes UploadInitResult,
+	localPath string,
+	totalSize int64,
+	chunkSize int64,
+	opts UploadOptions,
+) (map[string]any, error) {
+	bucket := initRes.Bucket
+	object := initRes.Object
+	uploadID := ""
+	completed := map[int]string{}
+	if opts.Resume != nil && opts.Resume.UploadID != "" && opts.Resume.Bucket != "" && opts.Resume.Object != "" {
+		uploadID = opts.Resume.UploadID
+		bucket = opts.Resume.Bucket
+		object = opts.Resume.Object
+		for pn, etag := range opts.Resume.CompletedParts {
+			completed[pn] = etag
+		}
+	}
+	objectBase := ossObjectURL(creds.Endpoint, bucket, object)
+	canonObj := fmt.Sprintf("/%s/%s", bucket, strings.TrimLeft(object, "/"))
+
+	// 1. Initiate multipart upload unless resuming an existing UploadId.
+	if uploadID == "" {
+		initReq, err := http.NewRequestWithContext(ctx, http.MethodPost, objectBase+"?uploads", nil)
+		if err != nil {
+			return nil, err
+		}
+		signOSSRequest(initReq, creds, canonObj+"?uploads", "")
+		initResp, err := c.httpClient.Do(initReq)
+		if err != nil {
+			return nil, err
+		}
+		initBody, err := io.ReadAll(initResp.Body)
+		_ = initResp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		if initResp.StatusCode >= 400 {
+			return nil, &HTTPError{Code: initResp.StatusCode, Message: "OSS init multipart failed"}
+		}
+		var initXML ossInitResult
+		if err := xml.Unmarshal(initBody, &initXML); err != nil || initXML.UploadID == "" {
+			return nil, fmt.Errorf("invalid OSS multipart init response")
+		}
+		uploadID = initXML.UploadID
+		if opts.OnMultipartInit != nil {
+			opts.OnMultipartInit(uploadID, bucket, object)
+		}
+	}
+
+	// 2. Upload parts sequentially (constant memory, skips already-persisted parts on resume).
+	f, err := os.Open(localPath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	var parts []ossCompletePart
+	var uploaded int64
+	buf := make([]byte, chunkSize)
+	for partNum := 1; ; partNum++ {
+		n, readErr := io.ReadFull(f, buf)
+		if readErr == io.EOF && partNum > 1 {
+			break
+		}
+		if readErr != nil && readErr != io.ErrUnexpectedEOF && readErr != io.EOF {
+			return nil, readErr
+		}
+		if n == 0 && totalSize > 0 {
+			break
+		}
+		if prevETag, done := completed[partNum]; done && prevETag != "" {
+			parts = append(parts, ossCompletePart{PartNumber: partNum, ETag: prevETag})
+			uploaded += int64(n)
+			if opts.OnProgress != nil {
+				opts.OnProgress(uploaded, totalSize)
+			}
+			if totalSize == 0 || readErr == io.EOF || readErr == io.ErrUnexpectedEOF {
+				break
+			}
+			continue
+		}
+		subRes := fmt.Sprintf("?partNumber=%d&uploadId=%s", partNum, url.QueryEscape(uploadID))
+		var etag string
+		var partErr error
+		for attempt := range 3 {
+			bodyReader := &progressReader{
+				r:     bytes.NewReader(buf[:n]),
+				total: totalSize,
+				base:  uploaded,
+				onProgress: func(done, total int64) {
+					if opts.OnPhase != nil {
+						opts.OnPhase("uploading", done, total)
+					}
+					if opts.OnProgress != nil {
+						opts.OnProgress(done, total)
+					}
+				},
+			}
+			partReq, err := http.NewRequestWithContext(ctx, http.MethodPut, objectBase+subRes, bodyReader)
+			if err != nil {
+				return nil, err
+			}
+			partReq.ContentLength = int64(n)
+			partReq.Header.Set("Content-Type", "application/octet-stream")
+			signOSSRequest(partReq, creds, canonObj+fmt.Sprintf("?partNumber=%d&uploadId=%s", partNum, uploadID), "application/octet-stream")
+			partResp, err := c.httpClient.Do(partReq)
+			if err != nil {
+				partErr = err
+			} else {
+				etag = partResp.Header.Get("ETag")
+				_, _ = io.Copy(io.Discard, partResp.Body)
+				_ = partResp.Body.Close()
+				if partResp.StatusCode < 400 {
+					partErr = nil
+					break
+				}
+				partErr = &HTTPError{Code: partResp.StatusCode, Message: fmt.Sprintf("OSS upload part %d failed", partNum)}
+				if partResp.StatusCode < 500 && partResp.StatusCode != http.StatusTooManyRequests {
+					return nil, partErr
+				}
+			}
+			if attempt < 2 {
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-time.After(time.Duration(attempt+1) * 500 * time.Millisecond):
+				}
+			}
+		}
+		if partErr != nil {
+			return nil, partErr
+		}
+		if opts.OnPartDone != nil {
+			opts.OnPartDone(partNum, etag, int64(n))
+		}
+		parts = append(parts, ossCompletePart{PartNumber: partNum, ETag: etag})
+		uploaded += int64(n)
+		if opts.OnProgress != nil {
+			opts.OnProgress(uploaded, totalSize)
+		}
+		if totalSize == 0 || readErr == io.EOF || readErr == io.ErrUnexpectedEOF {
+			break
+		}
+	}
+
+	// 3. Complete multipart upload with 115 callback headers.
+	if opts.OnPhase != nil {
+		opts.OnPhase("completing", totalSize, totalSize)
+	}
+	payload, err := xml.Marshal(ossCompleteRequest{Parts: parts})
+	if err != nil {
+		return nil, err
+	}
+	subRes := fmt.Sprintf("?uploadId=%s", url.QueryEscape(uploadID))
+	doneReq, err := http.NewRequestWithContext(ctx, http.MethodPost, objectBase+subRes, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	doneReq.Header.Set("Content-Type", "application/xml")
+	if initRes.Callback != "" {
+		doneReq.Header.Set("x-oss-callback", base64.StdEncoding.EncodeToString([]byte(initRes.Callback)))
+	}
+	if initRes.CallbackVar != "" {
+		doneReq.Header.Set("x-oss-callback-var", base64.StdEncoding.EncodeToString([]byte(initRes.CallbackVar)))
+	}
+	signOSSRequest(doneReq, creds, canonObj+fmt.Sprintf("?uploadId=%s", uploadID), "application/xml")
+	doneResp, err := c.httpClient.Do(doneReq)
+	if err != nil {
+		return nil, err
+	}
+	doneBody, err := io.ReadAll(doneResp.Body)
+	_ = doneResp.Body.Close()
+	if err != nil {
+		return nil, err
+	}
+	if doneResp.StatusCode >= 400 {
+		return nil, &HTTPError{Code: doneResp.StatusCode, Message: "OSS complete multipart failed"}
+	}
+	var cb map[string]any
+	if len(doneBody) > 0 && doneBody[0] == '{' {
+		_ = json.Unmarshal(doneBody, &cb)
+	}
+	return cb, nil
+}
+
+func ossObjectURL(endpoint, bucket, object string) string {
+	ep := strings.TrimRight(endpoint, "/")
+	obj := strings.TrimLeft(object, "/")
+	if u, err := url.Parse(ep); err == nil && bucket != "" && !strings.HasPrefix(u.Host, bucket+".") {
+		if !strings.Contains(u.Host, "127.0.0.1") && !strings.Contains(u.Host, "localhost") {
+			u.Host = bucket + "." + u.Host
+			return strings.TrimRight(u.String(), "/") + "/" + obj
+		}
+	}
+	return ep + "/" + bucket + "/" + obj
+}
+
+func signOSSRequest(req *http.Request, creds OSSCredentials, canonicalResource, contentType string) {
+	date := time.Now().UTC().Format(http.TimeFormat)
+	req.Header.Set("Date", date)
+	if creds.SecurityToken != "" {
+		req.Header.Set("x-oss-security-token", creds.SecurityToken)
+	}
+	var ossHeaders []string
+	for k, vals := range req.Header {
+		lk := strings.ToLower(k)
+		if strings.HasPrefix(lk, "x-oss-") {
+			ossHeaders = append(ossHeaders, lk+":"+strings.TrimSpace(strings.Join(vals, ",")))
+		}
+	}
+	sort.Strings(ossHeaders)
+	canonOSS := ""
+	if len(ossHeaders) > 0 {
+		canonOSS = strings.Join(ossHeaders, "\n") + "\n"
+	}
+	stringToSign := req.Method + "\n\n" + contentType + "\n" + date + "\n" + canonOSS + canonicalResource
+	mac := hmac.New(sha1.New, []byte(creds.AccessKeySecret))
+	_, _ = mac.Write([]byte(stringToSign))
+	sig := base64.StdEncoding.EncodeToString(mac.Sum(nil))
+	req.Header.Set("Authorization", "OSS "+creds.AccessKeyID+":"+sig)
+}

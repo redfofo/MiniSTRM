@@ -1,0 +1,390 @@
+import { useEffect, useState } from 'react';
+import { Link, Outlet, ScrollRestoration, useLocation, useMatches } from 'react-router';
+import { useQuery } from '@tanstack/react-query';
+import * as m from 'motion/react-m';
+import { toast } from 'sonner';
+import {
+  Activity,
+  Cloud,
+  FileText,
+  FolderSync,
+  History,
+  LayoutDashboard,
+  LogOut,
+  Moon,
+  RefreshCw,
+  Settings,
+  Sun,
+  Tag,
+  type LucideIcon,
+} from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
+import { Separator } from '@/components/ui/separator';
+import {
+  Sidebar,
+  SidebarContent,
+  SidebarGroup,
+  SidebarGroupContent,
+  SidebarGroupLabel,
+  SidebarHeader,
+  SidebarInset,
+  SidebarMenu,
+  SidebarMenuButton,
+  SidebarMenuItem,
+  SidebarProvider,
+  SidebarRail,
+  SidebarTrigger,
+  useSidebar,
+} from '@/components/ui/sidebar';
+import { Toaster } from '@/components/ui/sonner';
+import { TooltipProvider } from '@/components/ui/tooltip';
+import { handleDirectionalNavigation } from '@/lib/directional-navigation';
+import { cn } from '@/lib/utils';
+import { api } from '../api';
+import logoUrl from '@/assets/logo.svg';
+import { useAuth } from '../auth';
+import { isDark, usePreferences } from '../preferences';
+import { queryClient } from '../query';
+import type { RouteHandle } from '../router';
+import LoginView from '../views/LoginView';
+import { useActivity } from './ActivityCards';
+import { Notice } from './common';
+
+interface NavigationItem {
+  to: string;
+  title: string;
+  short: string;
+  icon: LucideIcon;
+  ids: string[];
+}
+
+const navigation: NavigationItem[] = [
+  { to: '/', title: '概览', short: '概览', icon: LayoutDashboard, ids: ['overview'] },
+  { to: '/rules', title: '上传与 STRM', short: '规则', icon: FolderSync, ids: ['rules'] },
+  { to: '/accounts', title: '115 账号与策略', short: '账号', icon: Cloud, ids: ['accounts'] },
+  { to: '/records', title: '记录中心', short: '记录', icon: History, ids: ['records'] },
+  { to: '/settings', title: '系统设置', short: '设置', icon: Settings, ids: ['settings'] },
+];
+
+const sidebarOpen = () => typeof document === 'undefined' || !/(?:^|;\s*)sidebar_state=false/.test(document.cookie);
+
+function LogoMark({ className }: { className?: string }) {
+  return <img src={logoUrl} alt="" aria-hidden="true" draggable={false} className={className} />;
+}
+
+function Brand({ className }: { className?: string }) {
+  return (
+    <span className={cn('flex items-center gap-2', className)}>
+      <LogoMark className="size-8 shrink-0" />
+      <span className="grid flex-1 text-left leading-tight">
+        <span className="font-semibold">MiniSTRM</span>
+        <span className="truncate text-xs text-muted-foreground">115 · Emby 直链</span>
+      </span>
+    </span>
+  );
+}
+
+function StandalonePage({ children }: { children: React.ReactNode }) {
+  return (
+    <main
+      id="main-content"
+      tabIndex={-1}
+      className="mx-auto flex min-h-dvh w-full max-w-sm flex-col justify-center gap-6 px-4 py-10 outline-none"
+    >
+      <Brand />
+      {children}
+      <Toaster position="top-center" />
+    </main>
+  );
+}
+
+function AccountMenu() {
+  const username = useAuth((state) => state.username);
+  const theme = usePreferences((state) => state.theme);
+  const setTheme = usePreferences((state) => state.setTheme);
+  const dark = isDark(theme);
+  const [loggingOut, setLoggingOut] = useState(false);
+  const bootstrap = useQuery({
+    queryKey: ['bootstrap'],
+    queryFn: api.bootstrap,
+    staleTime: 60_000,
+  });
+  const version = bootstrap.data?.version || '0.1.0';
+  const initial = (username || 'A').slice(0, 1).toUpperCase();
+
+  async function signOut() {
+    if (loggingOut) return;
+    setLoggingOut(true);
+    try {
+      await useAuth.getState().logout();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '退出失败，请重试');
+      setLoggingOut(false);
+    }
+  }
+
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger asChild>
+        <Button
+          variant="ghost"
+          size="icon"
+          aria-label="账号菜单"
+          className="ml-0.5 size-8 rounded-full p-0"
+        >
+          <span
+            aria-hidden="true"
+            className="flex size-8 items-center justify-center rounded-full bg-accent text-xs font-semibold text-foreground ring-1 ring-border transition-colors hover:bg-accent/80"
+          >
+            {initial}
+          </span>
+        </Button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="w-52">
+        <DropdownMenuLabel className="flex flex-col gap-0.5">
+          <span className="truncate text-sm font-medium">{username || 'admin'}</span>
+          <span className="text-xs font-normal text-muted-foreground">管理员</span>
+        </DropdownMenuLabel>
+        <DropdownMenuSeparator />
+        <div className="flex items-center justify-between px-2 py-1.5 text-sm text-muted-foreground">
+          <span className="flex items-center gap-2">
+            <Tag className="size-4" />
+            版本号
+          </span>
+          <span className="font-mono text-xs tabular-nums text-foreground">v{version}</span>
+        </div>
+        <DropdownMenuItem onSelect={(e) => { e.preventDefault(); setTheme(dark ? 'light' : 'dark'); }}>
+          {dark ? <Sun /> : <Moon />}
+          <span className="flex-1">主题切换</span>
+          <span className="text-xs text-muted-foreground">{dark ? '深色' : '浅色'}</span>
+        </DropdownMenuItem>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem variant="destructive" disabled={loggingOut} onSelect={() => void signOut()}>
+          <LogOut />
+          <span>{loggingOut ? '正在退出…' : '退出登录'}</span>
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+function AppSidebar({ routeIds }: { routeIds: string[] }) {
+  const location = useLocation();
+  const { isMobile, setOpenMobile } = useSidebar();
+
+  useEffect(() => {
+    if (isMobile) setOpenMobile(false);
+  }, [location.pathname, location.search, isMobile, setOpenMobile]);
+
+  return (
+    <Sidebar collapsible="icon">
+      <SidebarHeader>
+        <SidebarMenu>
+          <SidebarMenuItem>
+            <SidebarMenuButton asChild size="lg" tooltip="MiniSTRM 概览">
+              <Link to="/" aria-label="MiniSTRM 概览">
+                <Brand />
+              </Link>
+            </SidebarMenuButton>
+          </SidebarMenuItem>
+        </SidebarMenu>
+      </SidebarHeader>
+      <SidebarContent>
+        <SidebarGroup>
+          <SidebarGroupLabel>导航</SidebarGroupLabel>
+          <SidebarGroupContent>
+            <nav aria-label="主导航">
+              <SidebarMenu>
+                {navigation.map((item) => {
+                  const active = item.ids.some((id) => routeIds.includes(id));
+                  return (
+                    <SidebarMenuItem key={item.to}>
+                      <SidebarMenuButton asChild isActive={active} tooltip={item.title}>
+                        <Link to={item.to} aria-current={active ? 'page' : undefined}>
+                          <item.icon />
+                          <span>{item.title}</span>
+                        </Link>
+                      </SidebarMenuButton>
+                    </SidebarMenuItem>
+                  );
+                })}
+              </SidebarMenu>
+            </nav>
+          </SidebarGroupContent>
+        </SidebarGroup>
+      </SidebarContent>
+      <SidebarRail />
+    </Sidebar>
+  );
+}
+
+export function AppShell() {
+  const matches = useMatches();
+  const leaf = matches[matches.length - 1];
+  const routeIds = matches.map((m) => m.id).filter(Boolean);
+  const title = (leaf?.handle as RouteHandle | undefined)?.title;
+
+  const ready = useAuth((state) => state.ready);
+  const authenticated = useAuth((state) => state.authenticated);
+  const mustChange = useAuth((state) => state.mustChange);
+  const authError = useAuth((state) => state.error);
+  const [syncing, setSyncing] = useState(false);
+  const activity = useActivity(authenticated);
+  const syncActive = syncing || Boolean(activity.data?.sync?.running);
+
+  useEffect(() => {
+    void useAuth.getState().load().catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    document.title = title ? `${title} · MiniSTRM` : 'MiniSTRM · 控制台';
+  }, [title]);
+
+  useEffect(() => {
+    window.addEventListener('keydown', handleDirectionalNavigation);
+    return () => window.removeEventListener('keydown', handleDirectionalNavigation);
+  }, []);
+
+  async function quickSync() {
+    if (syncing) return;
+    setSyncing(true);
+    try {
+      const res = await api.runSync('auto');
+      toast.success(`同步完成（${res.mode}）：新增 ${res.created} / 更新 ${res.updated}`);
+      void queryClient.invalidateQueries({ queryKey: ['bootstrap'] });
+      void queryClient.invalidateQueries({ queryKey: ['sync-status'] });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '同步失败');
+    } finally {
+      setSyncing(false);
+    }
+  }
+
+  if (!ready) {
+    return (
+      <StandalonePage>
+        <p role="status" className="text-sm text-muted-foreground">
+          正在读取登录状态…
+        </p>
+      </StandalonePage>
+    );
+  }
+
+  if (authError && !authenticated) {
+    return (
+      <StandalonePage>
+        <Notice title={authError}>
+          <Button variant="outline" size="sm" onClick={() => void useAuth.getState().load()}>
+            重试
+          </Button>
+        </Notice>
+      </StandalonePage>
+    );
+  }
+
+  if (!authenticated) {
+    return (
+      <StandalonePage>
+        <LoginView />
+      </StandalonePage>
+    );
+  }
+
+  return (
+    <TooltipProvider>
+      <SidebarProvider defaultOpen={sidebarOpen()}>
+        <AppSidebar routeIds={routeIds} />
+        <SidebarInset className="min-w-0">
+          <header className="sticky top-0 z-20 flex h-(--header-height) shrink-0 items-center gap-2 border-b bg-background px-3">
+            <SidebarTrigger />
+            <Separator orientation="vertical" className="mr-1 h-4 data-vertical:self-center" />
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              <span className="truncate text-sm font-medium">{title || '控制台'}</span>
+            </div>
+            <div className="flex items-center gap-1">
+              <Button variant={syncActive ? 'secondary' : 'ghost'} size="sm" disabled={syncing} onClick={quickSync}>
+                <RefreshCw className={cn(syncActive && 'animate-spin')} />
+                <span className="hidden sm:inline">{syncActive ? '同步中' : '同步'}</span>
+              </Button>
+              <Button
+                variant={routeIds.includes('logs') ? 'secondary' : 'ghost'}
+                size="sm"
+                asChild
+              >
+                <Link to="/logs" aria-label="实时日志" aria-current={routeIds.includes('logs') ? 'page' : undefined}>
+                  <FileText />
+                  <span className="hidden sm:inline">日志</span>
+                </Link>
+              </Button>
+              <AccountMenu />
+            </div>
+          </header>
+
+          <main
+            id="main-content"
+            tabIndex={-1}
+            className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-6 px-4 pt-5 pb-[calc(1.5rem+var(--bottom-nav-height))] outline-none sm:px-6"
+          >
+            {mustChange && (
+              <Notice tone="warning" title="你正在使用首次启动生成的随机密码，请尽快前往系统设置修改。">
+                <Link to="/settings" className="text-sm underline underline-offset-4">
+                  前往修改密码
+                </Link>
+              </Notice>
+            )}
+            <Outlet />
+          </main>
+        </SidebarInset>
+      </SidebarProvider>
+
+      <nav
+        aria-label="底部导航"
+        className="fixed inset-x-0 bottom-0 z-30 flex h-(--bottom-nav-height) items-stretch border-t bg-background/95 pb-[env(safe-area-inset-bottom)] backdrop-blur sm:hidden"
+      >
+        {navigation.map((item) => {
+          const active = item.ids.some((id) => routeIds.includes(id));
+          return (
+            <Link
+              key={item.to}
+              to={item.to}
+              aria-current={active ? 'page' : undefined}
+              className={cn(
+                'relative flex flex-1 flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors',
+                active ? 'text-foreground' : 'text-muted-foreground',
+              )}
+            >
+              {active && (
+                <m.span
+                  layoutId="bottom-nav-active"
+                  className="absolute top-0 h-0.5 w-8 rounded-full bg-foreground"
+                  transition={{ type: 'spring', stiffness: 500, damping: 40 }}
+                />
+              )}
+              <item.icon className="size-5" />
+              <span>{item.short}</span>
+            </Link>
+          );
+        })}
+      </nav>
+      <Toaster position="top-center" />
+      <ScrollRestoration />
+    </TooltipProvider>
+  );
+}
+
+export function StatusDot({ ok, className }: { ok: boolean; className?: string }) {
+  return (
+    <Activity
+      className={cn('size-3.5', ok ? 'text-success' : 'text-muted-foreground', className)}
+      aria-hidden="true"
+    />
+  );
+}

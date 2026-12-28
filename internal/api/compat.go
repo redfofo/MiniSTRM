@@ -1,0 +1,340 @@
+package api
+
+import (
+	"archive/zip"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"ministrm/internal/pan115"
+	"ministrm/internal/strm"
+)
+
+func (s *Server) registerCompatRoutes() {
+	// Frontend bootstrap & status endpoints (matching frontend/src/*.ts contracts)
+	s.mux.HandleFunc("GET /api/bootstrap", s.requireAdmin(s.handleBootstrap))
+	s.mux.HandleFunc("GET /api/emby/status", s.requireAdmin(s.handleEmbyStatus))
+	s.mux.HandleFunc("GET /api/accounts/overview", s.requireAdmin(s.handleAccountsOverview))
+	s.mux.HandleFunc("GET /api/license/status", s.handleLicenseStatus)
+
+	// Account Emby bindings
+	s.mux.HandleFunc("GET /api/emby-bindings", s.requireAdmin(s.handleListBindings))
+	s.mux.HandleFunc("POST /api/emby-bindings", s.requireAdmin(s.handleCreateBinding))
+	s.mux.HandleFunc("DELETE /api/emby-bindings/{embyUserID}", s.requireAdmin(s.handleDeleteBinding))
+
+	// Logs management matching frontend/src/logs.ts
+	s.mux.HandleFunc("POST /api/logs/clear", s.requireAdmin(s.handleLogsClear))
+	s.mux.HandleFunc("GET /api/logs/download", s.requireAdmin(s.handleLogsDownload))
+
+	// Upload job retry
+	s.mux.HandleFunc("POST /api/upload/jobs/{id}/retry", s.requireAdmin(s.handleRetryUploadJob))
+}
+
+func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	accounts := make([]map[string]any, 0)
+	if rows, err := s.db.Query(ctx, `
+SELECT id, name, client_type, role, temp_folder_path, enabled, auth_mode, (cookie_path<>''), (access_token<>'' OR refresh_token<>''), created_at, updated_at
+FROM accounts WHERE enabled=1 OR role<>'main' ORDER BY id`); err == nil {
+		for rows.Next() {
+			var id int64
+			var name, clientType, role, tempPath, authMode, createdAt, updatedAt string
+			var enabled, hasCookie, hasOpen int
+			if rows.Scan(&id, &name, &clientType, &role, &tempPath, &enabled, &authMode, &hasCookie, &hasOpen, &createdAt, &updatedAt) == nil {
+				accounts = append(accounts, map[string]any{
+					"id": id, "name": name, "client_type": clientType, "role": role,
+					"temp_folder_path": tempPath, "enabled": enabled != 0,
+					"auth_mode": authMode, "has_cookie": hasCookie != 0, "has_open": hasOpen != 0,
+					"created_at": createdAt, "updated_at": updatedAt,
+				})
+			}
+		}
+		_ = rows.Close()
+	}
+
+	bindings, _ := s.playback.ListBindings(ctx)
+	if bindings == nil {
+		bindings = nil
+	}
+	qrClients := make([]map[string]string, 0, len(pan115.QRClients))
+	for k, v := range pan115.QRClients {
+		qrClients = append(qrClients, map[string]string{"value": k, "label": v})
+	}
+
+	runs := make([]map[string]any, 0)
+	if rows, err := s.db.Query(ctx, `
+SELECT id, mode, status, scanned, created, updated, skipped, failed, started_at, COALESCE(finished_at,''), message
+FROM sync_runs ORDER BY started_at DESC LIMIT 20`); err == nil {
+		for rows.Next() {
+			var id, mode, status, startedAt, finishedAt, msg string
+			var scanned, created, updated, skipped, failed int
+			if rows.Scan(&id, &mode, &status, &scanned, &created, &updated, &skipped, &failed, &startedAt, &finishedAt, &msg) == nil {
+				runs = append(runs, map[string]any{
+					"id": id, "mode": mode, "status": status,
+					"scanned": scanned, "created": created, "updated": updated,
+					"skipped": skipped, "failed": failed,
+					"started_at": startedAt, "finished_at": finishedAt, "message": msg,
+				})
+			}
+		}
+		_ = rows.Close()
+	}
+
+	media := make([]map[string]any, 0)
+	if rows, err := s.db.Query(ctx, `
+SELECT account_id, file_id, pick_code, source_name, remote_path, strm_path, size, status, updated_at
+FROM media_files ORDER BY updated_at DESC LIMIT 100`); err == nil {
+		for rows.Next() {
+			var accountID, size int64
+			var fileID, pickCode, name, remotePath, strmPath, status, updatedAt string
+			if rows.Scan(&accountID, &fileID, &pickCode, &name, &remotePath, &strmPath, &size, &status, &updatedAt) == nil {
+				media = append(media, map[string]any{
+					"account_id": accountID, "file_id": fileID, "pick_code": pickCode,
+					"source_name": name, "remote_path": remotePath, "strm_path": strmPath,
+					"size": size, "status": status, "updated_at": updatedAt,
+				})
+			}
+		}
+		_ = rows.Close()
+	}
+
+	strmBaseURL := s.cfg.STRMBaseURL
+	strmDir := s.cfg.STRMDir
+	strmEncoded := s.cfg.STRMContentEncoded
+	strmTemplate := ""
+	if s.lifecycle != nil {
+		strmBaseURL, strmDir, strmEncoded = s.lifecycle.RuntimeConfig()
+		strmTemplate = s.lifecycle.STRMTemplate()
+	}
+
+	embyMappings := s.loadSetting(r, "emby_delete_mappings")
+	embyDeleteMode := s.loadSetting(r, "emby_delete_mode")
+	if embyDeleteMode != DeleteModeCloud {
+		embyDeleteMode = DeleteModeOff
+	}
+	hasWebhookSecret := s.loadSetting(r, "emby_webhook_secret") != ""
+	minVideoMB := s.loadSetting(r, "min_video_size_mb")
+	if minVideoMB == "" {
+		minVideoMB = "0"
+	}
+	videoExts := s.loadSetting(r, "video_extensions")
+	if videoExts == "" {
+		videoExts = ".mkv,.mp4,.avi,.mov,.wmv,.flv,.m4v,.ts,.m2ts,.mpg,.mpeg,.webm,.iso,.rmvb"
+	}
+	settingOr := func(key, fallback string) string {
+		if v := s.loadSetting(r, key); v != "" {
+			return v
+		}
+		return fallback
+	}
+	boolSetting := func(key string, fallback bool) bool {
+		switch strings.ToLower(s.loadSetting(r, key)) {
+		case "true", "1":
+			return true
+		case "false", "0":
+			return false
+		default:
+			return fallback
+		}
+	}
+	intSetting := func(key string, fallback int) int {
+		if n, err := strconv.Atoi(s.loadSetting(r, key)); err == nil {
+			return n
+		}
+		return fallback
+	}
+
+	running, last := s.sync.Status()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"version":                        "0.1.0",
+		"accounts":                       accounts,
+		"emby_bindings":                  bindings,
+		"qr_clients":                     qrClients,
+		"strm_template_presets":          strm.STRMTemplatePresets,
+		"automatic_organization_enabled": false,
+		"settings": map[string]any{
+			"strm_dir":                        strmDir,
+			"public_url":                      s.cfg.PublicURL,
+			"strm_base_url":                   strmBaseURL,
+			"strm_content_encoded":            strmEncoded,
+			"strm_url_template":               strmTemplate,
+			"min_video_size_mb":               minVideoMB,
+			"video_extensions":                videoExts,
+			"emby_url":                        s.cfg.EmbyUpstream,
+			"emby_delete_mappings":            embyMappings,
+			"emby_delete_mode":                embyDeleteMode,
+			"library_root_id":                 s.cfg.LibraryRootID,
+			"temp_folder_path":                settingOr("temp_folder_path", s.cfg.TempFolderPath),
+			"playback_copy_retention_minutes": intSetting("playback_copy_retention_minutes", s.cfg.PlaybackCopyRetentionMinutes),
+			"direct_link_cache_ttl_seconds":   intSetting("direct_link_cache_ttl_seconds", int(s.cfg.DirectLinkCacheTTL.Seconds())),
+			"sync_enabled":                    boolSetting("sync_enabled", s.cfg.SyncEnabled),
+			"sync_interval_seconds":           intSetting("sync_interval_seconds", int(s.cfg.SyncInterval.Seconds())),
+			"upload_stable_seconds":           intSetting("upload_stable_seconds", int(s.cfg.UploadStableDuration.Seconds())),
+			"upload_poll_seconds":             intSetting("upload_poll_seconds", int(s.cfg.UploadPollInterval.Seconds())),
+			"upload_chunk_size_mb":            intSetting("upload_chunk_size_mb", int(s.cfg.UploadChunkSize/(1024*1024))),
+			"cd2_api_url":                     s.cfg.CD2APIURL,
+			"cd2_upload_immediately":          s.cfg.CD2UploadImmediately,
+			"trusted_proxy_ips":               settingOr("trusted_proxy_ips", s.cfg.TrustedProxyIPs),
+			"system_proxy_enabled":            boolSetting("system_proxy_enabled", s.cfg.SystemProxyEnabled),
+			"system_proxy":                    settingOr("system_proxy", s.cfg.SystemProxy),
+			"request_timeout_seconds":         intSetting("request_timeout_seconds", int(s.cfg.RequestTimeout.Seconds())),
+			"pan115_auth_strategy":            settingOr("pan115_auth_strategy", s.cfg.Pan115AuthStrategy),
+			"pan115_upload_auth":              settingOr("pan115_upload_auth", s.cfg.Pan115UploadAuth),
+			"pan115_download_auth":            settingOr("pan115_download_auth", s.cfg.Pan115DownloadAuth),
+			"pan115_file_auth":                settingOr("pan115_file_auth", s.cfg.Pan115FileAuth),
+		},
+		"configured_secrets": map[string]bool{
+			"emby_api_key":        s.cfg.EmbyAPIKey != "",
+			"emby_webhook_secret": hasWebhookSecret,
+			"cd2_api_token":       s.cfg.CD2APIToken != "",
+		},
+		"status": map[string]any{"running": running, "last_run": last},
+		"runs":   runs,
+		"media":  media,
+	})
+}
+
+func (s *Server) handleEmbyStatus(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.EmbyUpstream == "" {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"configured": false, "available": false, "version": "", "api_key_valid": nil, "item_counts": nil,
+		})
+		return
+	}
+	cli := &http.Client{Timeout: 5 * time.Second}
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, s.cfg.EmbyUpstream+"/System/Info/Public", nil)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"configured": true, "available": false, "version": "", "api_key_valid": nil})
+		return
+	}
+	resp, err := cli.Do(req)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"configured": true, "available": false, "version": "", "api_key_valid": nil})
+		return
+	}
+	defer resp.Body.Close()
+	var info map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&info)
+	ver, _ := info["Version"].(string)
+
+	var apiKeyValid any
+	var itemCounts any
+	if s.cfg.EmbyAPIKey != "" && resp.StatusCode < 400 {
+		creq, cerr := http.NewRequestWithContext(r.Context(), http.MethodGet, s.cfg.EmbyUpstream+"/Items/Counts", nil)
+		if cerr == nil {
+			creq.Header.Set("X-Emby-Token", s.cfg.EmbyAPIKey)
+			if cresp, cerr := cli.Do(creq); cerr == nil {
+				defer cresp.Body.Close()
+				if cresp.StatusCode < 400 {
+					apiKeyValid = true
+					var counts map[string]any
+					if json.NewDecoder(cresp.Body).Decode(&counts) == nil {
+						itemCounts = counts
+					}
+				} else {
+					apiKeyValid = false
+				}
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"configured": true, "available": resp.StatusCode < 400, "version": ver, "api_key_valid": apiKeyValid, "item_counts": itemCounts,
+	})
+}
+
+func (s *Server) handleAccountsOverview(w http.ResponseWriter, r *http.Request) {
+	items := make([]map[string]any, 0)
+	if rows, err := s.db.Query(r.Context(), `
+SELECT id, name, client_type, role, temp_folder_path, enabled, auth_mode, (cookie_path<>''), (access_token<>'' OR refresh_token<>'') FROM accounts ORDER BY role DESC, id`); err == nil {
+		for rows.Next() {
+			var id int64
+			var name, clientType, role, tempPath, authMode string
+			var enabled, hasCookie, hasOpen int
+			if rows.Scan(&id, &name, &clientType, &role, &tempPath, &enabled, &authMode, &hasCookie, &hasOpen) == nil {
+				items = append(items, map[string]any{
+					"id": id, "name": name, "client_type": clientType, "role": role,
+					"temp_folder_path": tempPath, "enabled": enabled != 0,
+					"auth_mode": authMode, "has_cookie": hasCookie != 0, "has_open": hasOpen != 0,
+				})
+			}
+		}
+		_ = rows.Close()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleLicenseStatus(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"configured": false,
+		"active":     true,
+		"status":     "unrestricted",
+		"message":    "Go self-hosted build",
+	})
+}
+
+func (s *Server) handleLogsClear(w http.ResponseWriter, _ *http.Request) {
+	if s.logs != nil {
+		s.logs.Clear()
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"success": true})
+}
+
+func (s *Server) handleLogsDownload(w http.ResponseWriter, _ *http.Request) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	if s.logs != nil {
+		fw, err := zw.Create("live-logs.jsonl")
+		if err == nil {
+			for _, e := range s.logs.After(0) {
+				b, _ := json.Marshal(e)
+				_, _ = fw.Write(append(b, '\n'))
+			}
+		}
+	}
+	mw, err := zw.Create("meta.json")
+	if err == nil {
+		meta, _ := json.Marshal(map[string]any{
+			"version":      "0.1.0",
+			"exported_at":  time.Now().UTC().Format(time.RFC3339),
+			"runtime":      "go",
+		})
+		_, _ = mw.Write(meta)
+	}
+	_ = zw.Close()
+	filename := fmt.Sprintf("ministrm-diagnostics-%s.zip", time.Now().UTC().Format("20060102-150405"))
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	_, _ = w.Write(buf.Bytes())
+}
+
+func (s *Server) handleRetryUploadJob(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "invalid job id"})
+		return
+	}
+	var localPath, remoteRoot, targetType string
+	err = s.db.QueryRow(r.Context(),
+		`SELECT local_path, remote_root, target_type FROM upload_jobs WHERE id=?`, id,
+	).Scan(&localPath, &remoteRoot, &targetType)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"detail": "upload job not found"})
+		return
+	}
+	rule, ok := s.upload.FindRuleForTarget(remoteRoot, targetType)
+	if !ok {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "no matching watch rule for remote_root"})
+		return
+	}
+	res, err := s.upload.ProcessFile(r.Context(), rule, localPath)
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"detail": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}

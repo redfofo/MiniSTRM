@@ -1,0 +1,13 @@
+config/
+media/
+watch/
+static/
+dist/
+ministrm
+frontend/node_modules/
+*.db
+*.db-wal
+*.db-shm
+*.bak
+.env
+.git
