@@ -86,7 +86,7 @@ func Load() (Config, error) {
 	configDir := envOr("CONFIG_DIR", "./config")
 	logDir := envOr("LOG_DIR", filepath.Join(configDir, "logs"))
 	dbPath := envOr("DB_PATH", filepath.Join(configDir, "ministrm.db"))
-	strmDir := envOr("STRM_DIR", "/media")
+	strmDir := envOr("STRM_DIR", "/strm")
 	port := envInt("PORT", 3005)
 	proxyPort := envInt("EMBY_PROXY_PORT", 8090)
 	publicURL := strings.TrimRight(envOr("PUBLIC_URL", fmt.Sprintf("http://127.0.0.1:%d", port)), "/")
@@ -145,7 +145,7 @@ func Load() (Config, error) {
 		DirectLinkCacheMaxSize:       envInt("DIRECT_LINK_CACHE_MAX_SIZE", 512),
 		RequestTimeout:               time.Duration(envInt("REQUEST_TIMEOUT_SECONDS", 30)) * time.Second,
 		SyncInterval:                 time.Duration(envInt("SYNC_INTERVAL_SECONDS", 60)) * time.Second,
-		SyncEnabled:                  envBool("SYNC_ENABLED", true),
+		SyncEnabled:                  envBool("SYNC_ENABLED", false),
 		SystemProxyEnabled:           systemProxyEnabled,
 		SystemProxy:                  systemProxy,
 		Pan115AuthStrategy:           authStrategy,

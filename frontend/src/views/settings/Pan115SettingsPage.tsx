@@ -170,7 +170,7 @@ export default function Pan115SettingsPage() {
         </Section>
 
         <Section id="p115-sync" title="同步与上传参数" tip="定时同步与上传参数修改后重启容器生效。">
-          <SettingRow label="后台定时同步" tip="关闭后仅支持手动触发或规则生成。">
+          <SettingRow label="后台生活事件监控" tip="开启后仅按间隔拉取 115 生活事件（新增/移动/重命名/删除），不会自动触发全量扫描；监控目录在「上传与 STRM → 生活事件」中配置。">
             <Switch checked={syncEnabled} onCheckedChange={setSyncEnabled} />
           </SettingRow>
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">

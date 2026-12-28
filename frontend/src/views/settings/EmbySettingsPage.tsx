@@ -38,7 +38,11 @@ export default function EmbySettingsPage() {
     }
   }, [bootstrap.data?.settings]);
 
-  const webhookURL = `${typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:3005'}/api/webhooks/emby`;
+  const savedWebhookSecret = bootstrap.data?.settings?.emby_webhook_secret || '';
+  const webhookBaseURL = `${typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:3005'}/api/webhooks/emby`;
+  const webhookURL = savedWebhookSecret
+    ? `${webhookBaseURL}?secret=${encodeURIComponent(savedWebhookSecret)}`
+    : webhookBaseURL;
 
   async function save(e: FormEvent) {
     e.preventDefault();
@@ -176,11 +180,11 @@ export default function EmbySettingsPage() {
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="emby-del-map" className="flex items-center gap-1.5">
                 删除路径映射
-                <InfoTip content="格式：Emby路径=115网盘路径（多条用逗号/分号/换行分隔），如 /media=/CloudMedia/媒体库。" />
+                <InfoTip content="格式：Emby路径=115网盘路径（多条用逗号/分号/换行分隔），如 /strm=/CloudMedia/媒体库。" />
               </Label>
               <Input
                 id="emby-del-map"
-                placeholder="/media=/CloudMedia/媒体库"
+                placeholder="/strm=/CloudMedia/媒体库"
                 value={embyMappings}
                 onChange={(e) => setEmbyMappings(e.target.value)}
                 className="font-mono text-xs"

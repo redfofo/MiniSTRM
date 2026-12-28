@@ -10,17 +10,7 @@ services:
     environment:
       TZ: Asia/Shanghai
       CONFIG_DIR: /config
-      STRM_DIR: /media
-      UPLOAD_WATCH_DIR: /watch
-      UPLOAD_REMOTE_PATH: /CloudMedia
-      UPLOAD_GENERATE_STRM: "true"
-      UPLOAD_DELETE_LOCAL: "false"
-      UPLOAD_STABLE_SECONDS: "10"
-      UPLOAD_POLL_SECONDS: "30"
-      EMBY_UPSTREAM: http://172.17.0.1:8096
-      STRM_BASE_URL: http://127.0.0.1:3005
-      SYNC_ENABLED: "false"
     volumes:
       - ./config:/config
-      - ./media:/media
-      - ./watch:/watch
+      - ./strm:/strm
+      - ./link:/link

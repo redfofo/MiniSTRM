@@ -7,8 +7,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"ministrm/internal/config"
 	"ministrm/internal/database"
@@ -411,5 +413,258 @@ func TestRunSTRMRuleOpenAPIFlatScanWithPersistentDirCache(t *testing.T) {
 	}
 	if _, ok := svc.dirCache(1).GetDir(ctx, "100"); !ok {
 		t.Fatalf("expected root 100 kept intact after invalidating child 101")
+	}
+}
+
+func TestRunScheduledSkipsWithoutWatchDirs(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	db, err := database.Open(filepath.Join(tmp, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Initialize(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := database.UTCNow()
+	if _, err := db.Exec(ctx,
+		`INSERT INTO accounts(name, client_type, cookie_path, role, enabled, created_at, updated_at) VALUES('main','web','UID=100_A1_1; CID=c; SEID=s','main',1,?,?)`,
+		now, now,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	var apiCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case strings.Contains(r.URL.Path, "/behavior/detail"):
+			_, _ = w.Write([]byte(`{"state":true,"data":{"count":0,"list":[]}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.Config{
+		STRMDir:       filepath.Join(tmp, "strm"),
+		STRMBaseURL:   "http://127.0.0.1:8090",
+		LibraryRootID: "0",
+		SyncEnabled:   true,
+	}
+	lc := lifecycle.NewService(cfg, db)
+	svc := NewService(cfg, db, lc, func(cookie string) *pan115.Client {
+		return pan115.NewClient(cookie, pan115.WithEndpoints(pan115.Endpoints{WebAPI: srv.URL, ProAPI: srv.URL}))
+	}, nil)
+
+	// Without any life_event_rules, strm_rules, or non-root LibraryRootID, scheduled sync must skip without API calls.
+	res, err := svc.runScheduled(ctx)
+	if err != nil {
+		t.Fatalf("runScheduled without watch dirs returned error: %v", err)
+	}
+	if res.Mode != "" || apiCalls.Load() != 0 {
+		t.Fatalf("expected scheduled sync to skip without watch dirs, got res=%+v calls=%d", res, apiCalls.Load())
+	}
+}
+
+func TestLifeEventWatchDirsWithoutFullSync(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	strmDir := filepath.Join(tmp, "media")
+	db, err := database.Open(filepath.Join(tmp, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Initialize(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := database.UTCNow()
+	if _, err := db.Exec(ctx,
+		`INSERT INTO accounts(name, client_type, cookie_path, role, enabled, created_at, updated_at) VALUES('main','web','UID=100_A1_1; CID=c; SEID=s','main',1,?,?)`,
+		now, now,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// Configure a life-event watch directory (/Watched) AND an unrelated STRM rule (/OtherStrm).
+	// Neither has ever had a full sync!
+	if _, err := db.Exec(ctx, `
+INSERT INTO life_event_rules(name, remote_path, remote_folder_id, local_dir, enabled, created_at, updated_at)
+VALUES ('Watched', '/Watched', '100', ?, 1, ?, ?)`,
+		filepath.Join(strmDir, "Watched"), now, now,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(ctx, `
+INSERT INTO strm_rules(name, remote_path, remote_folder_id, local_dir, overwrite_policy, enabled, created_at, updated_at)
+VALUES ('OtherStrm', '/OtherStrm', '200', ?, 'overwrite', 1, ?, ?)`,
+		filepath.Join(strmDir, "OtherStrm"), now, now,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	// Seed an indexed file OUTSIDE /Watched to verify delete events outside watch dir are ignored.
+	otherSTRM := filepath.Join(strmDir, "OtherStrm", "KeepMe.strm")
+	if err := os.MkdirAll(filepath.Dir(otherSTRM), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(otherSTRM, []byte("http://127.0.0.1:8090/redirect/p/pc_keep/KeepMe.mkv"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(ctx, `
+INSERT INTO media_files(account_id, file_id, parent_id, pick_code, source_name, original_source_name, source_path, remote_path, size, sha1, modified_at, target_path, strm_path, status, error, fingerprint, last_seen_run, created_at, updated_at)
+VALUES(1, 'f_keep', '200', 'pc_keep', 'KeepMe.mkv', 'KeepMe.mkv', '/OtherStrm/KeepMe.mkv', '/OtherStrm/KeepMe.mkv', 100, 'SHA', 1, '/OtherStrm/KeepMe.mkv', ?, 'ready', '', 'fp', 'init', ?, ?)`,
+		otherSTRM, now, now,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	futureTS := time.Now().Unix() + 10
+	var phase atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/behavior/detail":
+			if phase.Load() == 1 {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"state": true,
+					"data": map[string]any{
+						"count": 4,
+						"list": []any{
+							map[string]any{"id": 10, "type": 2, "file_id": "f_watched", "update_time": futureTS},
+							map[string]any{"id": 11, "type": 2, "file_id": "f_other", "update_time": futureTS + 1},
+							map[string]any{"id": 12, "type": 2, "file_id": "f_root", "update_time": futureTS + 2},
+							map[string]any{"id": 13, "type": 22, "file_id": "f_keep", "update_time": futureTS + 3},
+						},
+					},
+				})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": true, "data": map[string]any{"count": 0, "list": []any{}}})
+		case "/files/get_info":
+			switch r.URL.Query().Get("file_id") {
+			case "f_watched":
+				_ = json.NewEncoder(w).Encode(map[string]any{"state": true, "data": map[string]any{
+					"fid": "f_watched", "pid": "100", "n": "NewFilm.mkv", "pc": "pc_w", "s": 1024, "sha": "SHAW",
+					"paths": []any{map[string]any{"file_id": "100", "file_name": "Watched"}},
+				}})
+			case "f_other":
+				_ = json.NewEncoder(w).Encode(map[string]any{"state": true, "data": map[string]any{
+					"fid": "f_other", "pid": "200", "n": "Ignored.mkv", "pc": "pc_o", "s": 1024, "sha": "SHAO",
+					"paths": []any{map[string]any{"file_id": "200", "file_name": "OtherStrm"}},
+				}})
+			case "f_root":
+				_ = json.NewEncoder(w).Encode(map[string]any{"state": true, "data": map[string]any{
+					"fid": "f_root", "pid": "0", "n": "Office.iso", "pc": "pc_r", "s": 1024, "sha": "SHAR",
+					"paths": []any{},
+				}})
+			default:
+				_ = json.NewEncoder(w).Encode(map[string]any{"state": false, "errno": 20004})
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.Config{STRMDir: strmDir, STRMBaseURL: "http://127.0.0.1:8090", LibraryRootID: "0", SyncEnabled: true}
+	lc := lifecycle.NewService(cfg, db)
+	svc := NewService(cfg, db, lc, func(cookie string) *pan115.Client {
+		return pan115.NewClient(cookie, pan115.WithEndpoints(pan115.Endpoints{WebAPI: srv.URL, ProAPI: srv.URL}))
+	}, nil)
+
+	// Without ANY prior full sync, first scheduled run initializes cursor to now and runs incremental (never full).
+	res1, err := svc.runScheduled(ctx)
+	if err != nil {
+		t.Fatalf("initial runScheduled failed: %v", err)
+	}
+	if res1.Mode != "incremental" {
+		t.Fatalf("expected incremental mode without prior full sync, got %+v", res1)
+	}
+
+	// Subsequent life events: ONLY /Watched should be processed; /OtherStrm, root /, and deletes outside /Watched ignored.
+	phase.Store(1)
+	res2, err := svc.runScheduled(ctx)
+	if err != nil {
+		t.Fatalf("second runScheduled failed: %v", err)
+	}
+	if res2.Mode != "incremental" || res2.Created != 1 || res2.Deleted != 0 {
+		t.Fatalf("expected only 1 created (/Watched) and 0 deleted, got %+v", res2)
+	}
+	if _, err := os.Stat(filepath.Join(strmDir, "Watched", "NewFilm.strm")); err != nil {
+		t.Fatalf("expected NewFilm.strm created: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(strmDir, "OtherStrm", "Ignored.strm")); !os.IsNotExist(err) {
+		t.Fatalf("expected /OtherStrm event ignored when life_event_rules is configured, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(strmDir, "Office.strm")); !os.IsNotExist(err) {
+		t.Fatalf("expected root file skipped, err=%v", err)
+	}
+	if _, err := os.Stat(otherSTRM); err != nil {
+		t.Fatalf("expected delete outside life_event_rules to keep %s: %v", otherSTRM, err)
+	}
+}
+
+func TestIncrementalSkipsDefaultRootWhenNoRulesConfigured(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	strmDir := filepath.Join(tmp, "media")
+	db, err := database.Open(filepath.Join(tmp, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Initialize(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := database.UTCNow()
+	if _, err := db.Exec(ctx,
+		`INSERT INTO accounts(name, client_type, cookie_path, role, enabled, created_at, updated_at) VALUES('main','web','UID=100_A1_1; CID=c; SEID=s','main',1,?,?)`,
+		now, now,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	var getInfoCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/behavior/detail":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state": true,
+				"data": map[string]any{
+					"count": 1,
+					"list":  []any{map[string]any{"id": 10, "type": 2, "file_id": "f_root", "update_time": 1000}},
+				},
+			})
+		case "/files/get_info":
+			getInfoCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": true, "data": map[string]any{
+				"fid": "f_root", "pid": "0", "n": "Office.iso", "pc": "pc_r", "s": 1024, "sha": "SHAR", "paths": []any{},
+			}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.Config{STRMDir: strmDir, STRMBaseURL: "http://127.0.0.1:8090", LibraryRootID: "0", SyncEnabled: true}
+	lc := lifecycle.NewService(cfg, db)
+	svc := NewService(cfg, db, lc, func(cookie string) *pan115.Client {
+		return pan115.NewClient(cookie, pan115.WithEndpoints(pan115.Endpoints{WebAPI: srv.URL, ProAPI: srv.URL}))
+	}, nil)
+	if err := svc.SaveCursor(ctx, Cursor{AccountID: 1, Pan115UID: "100", LastEventID: 1, LastEventTime: 1, LastFullAt: now}); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := svc.Run(ctx, "incremental")
+	if err != nil {
+		t.Fatalf("incremental run failed: %v", err)
+	}
+	if res.Created != 0 || res.Skipped != 1 || getInfoCalls.Load() != 0 {
+		t.Fatalf("expected root event skipped without fetching info, got res=%+v getInfoCalls=%d", res, getInfoCalls.Load())
 	}
 }

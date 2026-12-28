@@ -56,23 +56,15 @@ services:
     environment:
       TZ: Asia/Shanghai
       CONFIG_DIR: /config
-      STRM_DIR: /media
-      UPLOAD_WATCH_DIR: /watch
-      UPLOAD_REMOTE_PATH: /CloudMedia
-      UPLOAD_GENERATE_STRM: "true"
-      UPLOAD_DELETE_LOCAL: "false"
-      EMBY_UPSTREAM: http://172.17.0.1:8096 # 改为你的 Emby 地址
-      STRM_BASE_URL: http://你的设备IP:3005   # 改为播放设备能访问的地址
-      SYNC_ENABLED: "false"
     volumes:
       - ./config:/config # 保存配置、账号和记录
-      - ./media:/media   # 存放生成的 .strm 文件
-      - ./watch:/watch   # 存放待上传的本地影片
+      - ./strm:/strm   # 存放生成的 .strm 文件
+      - ./link:/link   # 存放待上传的本地影片
 ```
 
 > 说明：
-> - 如果只需要用网页管理规则，可以先删掉 `UPLOAD_WATCH_DIR` 这一行，启动后再在后台添加。
-> - 如遇到目录无法写入的问题，请确保当前用户对 `./config`、`./media`、`./watch` 有读写权限；也可将 `user: "1000:1000"` 改为你自己的用户 ID。
+> - 其余配置（Emby 地址、播放地址、上传/STRM/生活事件规则、后台生活事件监控等）均在启动后通过网页后台配置。
+> - 如遇到目录无法写入的问题，请确保当前用户对 `./config`、`./strm`、`./link` 有读写权限；也可将 `user: "1000:1000"` 改为你自己的用户 ID。
 > - 如需固定版本，可把镜像标签 `latest` 换成发布页对应的版本号（例如 `ghcr.io/redfofo/ministrm:1.0.0`）。
 
 ### 2. 启动服务
@@ -98,7 +90,7 @@ docker compose up -d
 1. **添加 115 账号**：进入「115 账号」，扫码登录或填写 Cookie（也可使用开放平台授权）。
 2. **填写 Emby 地址**：进入「设置 → Emby 与播放」，填写你的 Emby 地址和密钥。
 3. **添加规则**：进入「上传与 STRM」，新建监控上传规则或 `.strm` 生成规则，选择对应目录即可。
-4. **在 Emby 中观看**：让 Emby 扫描上面挂载的 `./media` 目录，播放器连接 `http://你的设备IP:8090` 即可直接观看。
+4. **在 Emby 中观看**：让 Emby 扫描上面挂载的 `./strm` 目录，播放器连接 `http://你的设备IP:8090` 即可直接观看。
 
 ### 5. 更新版本
 
@@ -113,20 +105,14 @@ docker compose pull && docker compose up -d
 | 端口 `3005` | `3005:3005` | 网页管理后台与 `.strm` 播放入口 |
 | 端口 `8090` | `8090:8090` | 供 Emby 客户端连接观看的地址 |
 | 目录 `/config` | `./config` | 配置、账号、历史记录和日志文件 |
-| 目录 `/media` | `./media` | 生成的 `.strm` 文件存放目录 |
-| 目录 `/watch` | `./watch` | 等待自动上传的本地影片目录 |
+| 目录 `/strm` | `./strm` | 生成的 `.strm` 文件存放目录 |
+| 目录 `/link` | `./link` | 等待自动上传的本地影片目录 |
 
-### 常用环境变量
+### 环境变量
 
-大多数设置都可以在网页后台直接修改，以下是最常用的启动项：
+大多数设置都可以在网页后台直接修改，容器启动只需保留以下基础环境变量：
 
 | 变量 | 说明 |
 | --- | --- |
 | `TZ` | 时区，例如 `Asia/Shanghai` |
-| `EMBY_UPSTREAM` | 你的 Emby 地址，例如 `http://192.168.1.10:8096` |
-| `STRM_BASE_URL` | 写入 `.strm` 文件的访问地址，需保证播放器能够访问 |
-| `UPLOAD_WATCH_DIR` | 默认监控上传的本地目录 |
-| `UPLOAD_REMOTE_PATH` | 默认上传到 115 网盘的目标目录 |
-| `UPLOAD_GENERATE_STRM` | 上传成功后是否自动生成 `.strm`（`true` / `false`） |
-| `UPLOAD_DELETE_LOCAL` | 上传成功后是否删除本地文件（`true` / `false`） |
-| `SYNC_ENABLED` | 是否开启后台定时同步（`true` / `false`） |
+| `CONFIG_DIR` | 配置、数据库与日志目录，默认 `/config` |

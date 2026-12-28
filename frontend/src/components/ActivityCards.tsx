@@ -225,7 +225,7 @@ export function StrmProgressCard({ running, status }: { running: boolean; status
       : '已完成';
 
   return (
-    <div className="flex h-full min-w-0 flex-col justify-between overflow-hidden rounded-xl border bg-card p-4 shadow-xs">
+    <div className="flex min-w-0 flex-col justify-between overflow-hidden rounded-xl border bg-card p-4 shadow-xs">
       <div className="flex gap-3.5">
         <div className="flex aspect-[2/3] w-16 shrink-0 self-start flex-col items-center justify-center gap-1 rounded-lg border bg-muted/60 sm:w-20">
           <FileCode2 className={cn('size-7', isFail ? 'text-destructive' : isDone ? 'text-emerald-500' : 'text-[#FF5A36]')} />
@@ -237,7 +237,7 @@ export function StrmProgressCard({ running, status }: { running: boolean; status
             <div className="min-w-0">
               <h3 className="truncate text-base font-semibold leading-tight">{title}</h3>
               <p className="mt-0.5 truncate font-mono text-xs text-muted-foreground">
-                115:{status.remote_path || '/'} → {status.local_dir || '/media'}
+                115:{status.remote_path || '/'} → {status.local_dir || '/strm'}
               </p>
             </div>
             <Badge
@@ -306,7 +306,7 @@ export function UploadProgressCard({ upload }: { upload: ActiveUpload }) {
       : `${upload.percent.toFixed(1)}%${upload.speed_bps > 0 ? ` · ${speedText}` : ''}`;
 
   return (
-    <div className="flex h-full min-w-0 flex-col justify-between overflow-hidden rounded-xl border bg-card p-4 shadow-xs">
+    <div className="flex min-w-0 flex-col justify-between overflow-hidden rounded-xl border bg-card p-4 shadow-xs">
       <div className="flex gap-3.5">
         <div className="flex aspect-[2/3] w-16 shrink-0 self-start flex-col items-center justify-center gap-1 rounded-lg border bg-muted/60 sm:w-20">
           {upload.instant_hit ? (

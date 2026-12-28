@@ -11,18 +11,18 @@ import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '
 import { Spinner } from '@/components/ui/spinner';
 import { Switch } from '@/components/ui/switch';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
-import { api, type STRMRule, type UploadRule } from '../api';
+import { api, type LifeEventRule, type STRMRule, type UploadRule } from '../api';
 import { queryClient } from '../query';
 import { StrmProgressCard, UploadProgressCard, useActivity } from '../components/ActivityCards';
 import { EmptyState, LinesSkeleton, PageHeading, Section, SettingRow } from '../components/common';
 import { CD2FolderPicker, CloudFolderPicker, LocalFolderPicker } from '../components/FolderPickerDialog';
 
-type RuleTab = 'upload' | 'strm';
+type RuleTab = 'upload' | 'strm' | 'life';
 
 type PickerTarget =
   | null
-  | { kind: 'local'; field: 'upload_local' | 'upload_strm' | 'strm_local' }
-  | { kind: 'cloud'; field: 'upload_remote' | 'strm_remote' }
+  | { kind: 'local'; field: 'upload_local' | 'upload_strm' | 'strm_local' | 'life_local' }
+  | { kind: 'cloud'; field: 'upload_remote' | 'strm_remote' | 'life_remote' }
   | { kind: 'cd2'; field: 'upload_remote' };
 
 export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: RuleTab }) {
@@ -31,13 +31,14 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
 
   const uploadRulesQuery = useQuery({ queryKey: ['upload-rules'], queryFn: api.uploadRules });
   const strmRulesQuery = useQuery({ queryKey: ['strm-rules'], queryFn: api.strmRules });
+  const lifeRulesQuery = useQuery({ queryKey: ['life-event-rules'], queryFn: api.lifeEventRules });
   const activity = useActivity();
 
   // Upload rule form state
   const [upDrawerOpen, setUpDrawerOpen] = useState(false);
   const [upEditId, setUpEditId] = useState<number | null>(null);
   const [upName, setUpName] = useState('');
-  const [upLocal, setUpLocal] = useState('/watch');
+  const [upLocal, setUpLocal] = useState('/link');
   const [upTargetType, setUpTargetType] = useState<'115' | 'cd2'>('115');
   const [upRemote, setUpRemote] = useState('/CloudMedia');
   const [upSTRMDir, setUpSTRMDir] = useState('');
@@ -54,16 +55,26 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
   const [strmName, setStrmName] = useState('');
   const [strmRemote, setStrmRemote] = useState('/CloudMedia');
   const [strmFolderId, setStrmFolderId] = useState('');
-  const [strmLocal, setStrmLocal] = useState('/media');
+  const [strmLocal, setStrmLocal] = useState('/strm');
   const [strmPolicy, setStrmPolicy] = useState<'overwrite' | 'skip'>('overwrite');
   const [strmEnabled, setStrmEnabled] = useState(true);
   const [strmSaving, setStrmSaving] = useState(false);
   const [runningRuleId, setRunningRuleId] = useState<number | null>(null);
 
+  // Life-event watch rule form state
+  const [lifeDrawerOpen, setLifeDrawerOpen] = useState(false);
+  const [lifeEditId, setLifeEditId] = useState<number | null>(null);
+  const [lifeName, setLifeName] = useState('');
+  const [lifeRemote, setLifeRemote] = useState('/CloudMedia');
+  const [lifeFolderId, setLifeFolderId] = useState('');
+  const [lifeLocal, setLifeLocal] = useState('/strm');
+  const [lifeEnabled, setLifeEnabled] = useState(true);
+  const [lifeSaving, setLifeSaving] = useState(false);
+
   function resetUploadForm() {
     setUpEditId(null);
     setUpName('');
-    setUpLocal('/watch');
+    setUpLocal('/link');
     setUpTargetType('115');
     setUpRemote('/CloudMedia');
     setUpSTRMDir('');
@@ -158,7 +169,7 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
     setStrmName('');
     setStrmRemote('/CloudMedia');
     setStrmFolderId('');
-    setStrmLocal('/media');
+    setStrmLocal('/strm');
     setStrmPolicy('overwrite');
     setStrmEnabled(true);
   }
@@ -241,8 +252,87 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
     }
   }
 
+  function resetLifeForm() {
+    setLifeEditId(null);
+    setLifeName('');
+    setLifeRemote('/CloudMedia');
+    setLifeFolderId('');
+    setLifeLocal('/strm');
+    setLifeEnabled(true);
+  }
+
+  function openNewLifeRule() {
+    resetLifeForm();
+    setLifeDrawerOpen(true);
+  }
+
+  function editLifeRule(rule: LifeEventRule) {
+    setLifeEditId(rule.id);
+    setLifeName(rule.name);
+    setLifeRemote(rule.remote_path);
+    setLifeFolderId(rule.remote_folder_id);
+    setLifeLocal(rule.local_dir);
+    setLifeEnabled(rule.enabled);
+    setTab('life');
+    setLifeDrawerOpen(true);
+  }
+
+  async function submitLifeRule(e: FormEvent) {
+    e.preventDefault();
+    if (!lifeLocal.trim()) {
+      toast.error('请填写目标本地 STRM 目录');
+      return;
+    }
+    setLifeSaving(true);
+    const payload = {
+      name: lifeName.trim() || `${lifeRemote.trim() || '/'} → ${lifeLocal.trim()}`,
+      remote_path: lifeRemote.trim() || '/',
+      remote_folder_id: lifeFolderId.trim(),
+      local_dir: lifeLocal.trim(),
+      enabled: lifeEnabled,
+    };
+    try {
+      if (lifeEditId) {
+        await api.updateLifeEventRule(lifeEditId, payload);
+        toast.success('生活事件监控目录已更新');
+      } else {
+        await api.createLifeEventRule(payload);
+        toast.success('生活事件监控目录已添加');
+      }
+      resetLifeForm();
+      setLifeDrawerOpen(false);
+      void queryClient.invalidateQueries({ queryKey: ['life-event-rules'] });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '保存失败');
+    } finally {
+      setLifeSaving(false);
+    }
+  }
+
+  async function toggleLifeRule(rule: LifeEventRule, enabled: boolean) {
+    try {
+      await api.updateLifeEventRule(rule.id, { ...rule, enabled });
+      void queryClient.invalidateQueries({ queryKey: ['life-event-rules'] });
+      toast.success(enabled ? '已启用该监控目录' : '已暂停该监控目录');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '操作失败');
+    }
+  }
+
+  async function removeLifeRule(id: number) {
+    try {
+      await api.deleteLifeEventRule(id);
+      if (lifeEditId === id) resetLifeForm();
+      void queryClient.invalidateQueries({ queryKey: ['life-event-rules'] });
+      toast.success('监控目录已删除');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '删除失败');
+    }
+  }
+
   const uploadRules = uploadRulesQuery.data?.items ?? [];
   const strmRules = strmRulesQuery.data?.items ?? [];
+  const lifeRules = lifeRulesQuery.data?.items ?? [];
 
   return (
     <>
@@ -250,6 +340,7 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
         <ToggleGroup type="single" variant="outline" size="sm" value={tab} onValueChange={(v) => v && setTab(v as RuleTab)}>
           <ToggleGroupItem value="upload">监控上传 ({uploadRules.length})</ToggleGroupItem>
           <ToggleGroupItem value="strm">STRM 生成 ({strmRules.length})</ToggleGroupItem>
+          <ToggleGroupItem value="life">生活事件 ({lifeRules.length})</ToggleGroupItem>
         </ToggleGroup>
       </PageHeading>
 
@@ -351,7 +442,7 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
                   <div className="flex gap-2">
                     <Input
                       id="up-local"
-                      placeholder="/watch"
+                      placeholder="/link"
                       value={upLocal}
                       onChange={(e) => setUpLocal(e.target.value)}
                       className="font-mono text-xs"
@@ -561,7 +652,7 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
                   <div className="flex gap-2">
                     <Input
                       id="strm-local"
-                      placeholder="/media/Movies"
+                      placeholder="/strm/Movies"
                       value={strmLocal}
                       onChange={(e) => setStrmLocal(e.target.value)}
                       className="font-mono text-xs"
@@ -593,14 +684,155 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
         </>
       )}
 
+      {tab === 'life' && (
+        <>
+          <Section
+            id="life-rules-list"
+            title="生活事件监控目录"
+            tip="配置后，后台生活事件仅处理所选目录下的移动、重命名、新增与删除，并同步修改本地 STRM 文件；未配置时回退到已启用的 STRM 生成规则（无需先执行首次全量同步）。"
+            action={
+              <Button size="sm" onClick={openNewLifeRule}>
+                <Plus /> 添加监控目录
+              </Button>
+            }
+          >
+            {lifeRulesQuery.isLoading ? (
+              <LinesSkeleton rows={3} />
+            ) : lifeRules.length === 0 ? (
+              <EmptyState description="还没有配置单独的生活事件监控目录。配置后仅监控这些目录内的变更；未配置时按已启用的 STRM 生成规则生效。" />
+            ) : (
+              <div className="flex flex-col gap-3">
+                {lifeRules.map((rule) => (
+                  <SettingRow
+                    key={rule.id}
+                    label={
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span>{rule.name || `监控目录 #${rule.id}`}</span>
+                        <Badge variant={rule.enabled ? 'secondary' : 'outline'}>
+                          {rule.enabled ? '监控中' : '已暂停'}
+                        </Badge>
+                      </div>
+                    }
+                    help={
+                      <span className="font-mono text-xs">
+                        115:{rule.remote_path}
+                        {rule.remote_folder_id ? ` (cid:${rule.remote_folder_id})` : ''} → {rule.local_dir}
+                      </span>
+                    }
+                  >
+                    <div className="flex items-center gap-2">
+                      <Switch
+                        checked={rule.enabled}
+                        onCheckedChange={(checked) => void toggleLifeRule(rule, checked)}
+                      />
+                      <Button variant="outline" size="icon-sm" aria-label="编辑" onClick={() => editLifeRule(rule)}>
+                        <Pencil />
+                      </Button>
+                      <Button variant="outline" size="icon-sm" aria-label="删除" onClick={() => void removeLifeRule(rule.id)}>
+                        <Trash2 />
+                      </Button>
+                    </div>
+                  </SettingRow>
+                ))}
+              </div>
+            )}
+          </Section>
+
+          <Sheet
+            open={lifeDrawerOpen}
+            onOpenChange={(open) => {
+              setLifeDrawerOpen(open);
+              if (!open) resetLifeForm();
+            }}
+          >
+            <SheetContent side="right" className="w-full overflow-y-auto sm:max-w-lg">
+              <SheetHeader>
+                <SheetTitle>{lifeEditId ? `编辑监控目录 #${lifeEditId}` : '添加生活事件监控目录'}</SheetTitle>
+                <SheetDescription>配置后仅处理该 115 目录及其子目录内的生活事件（新增、移动、重命名、删除），无需先执行全量同步。</SheetDescription>
+              </SheetHeader>
+              <form onSubmit={submitLifeRule} className="flex flex-col gap-4 px-4 pb-6">
+                <div className="flex flex-col gap-1.5">
+                  <Label htmlFor="life-name">规则名称（可选）</Label>
+                  <Input id="life-name" placeholder="例如：电影库事件监控" value={lifeName} onChange={(e) => setLifeName(e.target.value)} />
+                </div>
+                <div className="flex flex-col gap-1.5">
+                  <Label htmlFor="life-remote">115 云盘监控目录</Label>
+                  <div className="flex gap-2">
+                    <Input
+                      id="life-remote"
+                      placeholder="/CloudMedia/Movies"
+                      value={lifeRemote}
+                      onChange={(e) => {
+                        setLifeRemote(e.target.value);
+                        setLifeFolderId('');
+                      }}
+                      className="font-mono text-xs"
+                    />
+                    <Button type="button" variant="outline" onClick={() => setPicker({ kind: 'cloud', field: 'life_remote' })}>
+                      <FolderOpen /> 云盘
+                    </Button>
+                  </div>
+                  {lifeFolderId && (
+                    <span className="font-mono text-[11px] text-muted-foreground">已选目录 ID: {lifeFolderId}</span>
+                  )}
+                </div>
+                <div className="flex flex-col gap-1.5">
+                  <Label htmlFor="life-local">对应本地 STRM 目录</Label>
+                  <div className="flex gap-2">
+                    <Input
+                      id="life-local"
+                      placeholder="/strm/Movies"
+                      value={lifeLocal}
+                      onChange={(e) => setLifeLocal(e.target.value)}
+                      className="font-mono text-xs"
+                    />
+                    <Button type="button" variant="outline" onClick={() => setPicker({ kind: 'local', field: 'life_local' })}>
+                      <FolderOpen /> 选择
+                    </Button>
+                  </div>
+                </div>
+                <SettingRow label="启用监控">
+                  <Switch checked={lifeEnabled} onCheckedChange={setLifeEnabled} />
+                </SettingRow>
+                <div className="flex items-center gap-2 pt-2">
+                  <Button type="submit" disabled={lifeSaving} className="flex-1">
+                    {lifeSaving ? <Spinner /> : <Plus />}
+                    {lifeEditId ? '保存修改' : '添加监控目录'}
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => {
+                      setLifeDrawerOpen(false);
+                      resetLifeForm();
+                    }}
+                  >
+                    取消
+                  </Button>
+                </div>
+              </form>
+            </SheetContent>
+          </Sheet>
+        </>
+      )}
+
       <CloudFolderPicker
         open={picker?.kind === 'cloud'}
         onOpenChange={(open) => !open && setPicker(null)}
-        title={picker?.kind === 'cloud' && picker.field === 'upload_remote' ? '选择 115 目标上传目录' : '选择 115 源媒体目录'}
+        title={
+          picker?.kind === 'cloud' && picker.field === 'upload_remote'
+            ? '选择 115 目标上传目录'
+            : picker?.kind === 'cloud' && picker.field === 'life_remote'
+              ? '选择 115 生活事件监控目录'
+              : '选择 115 源媒体目录'
+        }
         onSelect={(sel) => {
           if (picker?.kind !== 'cloud') return;
           if (picker.field === 'upload_remote') {
             setUpRemote(sel.path);
+          } else if (picker.field === 'life_remote') {
+            setLifeRemote(sel.path);
+            setLifeFolderId(sel.id);
           } else {
             setStrmRemote(sel.path);
             setStrmFolderId(sel.id);
@@ -625,6 +857,7 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
           if (picker?.kind !== 'local') return;
           if (picker.field === 'upload_local') setUpLocal(path);
           else if (picker.field === 'upload_strm') setUpSTRMDir(path);
+          else if (picker.field === 'life_local') setLifeLocal(path);
           else setStrmLocal(path);
         }}
       />

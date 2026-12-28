@@ -28,7 +28,7 @@ export default function StrmSettingsPage() {
     const s = bootstrap.data?.settings;
     if (s) {
       setStrmBaseURL(s.strm_base_url || s.public_url || 'http://127.0.0.1:3005');
-      setStrmDir(s.strm_dir || '/media');
+      setStrmDir(s.strm_dir || '/strm');
       setStrmTemplate(s.strm_url_template || '');
       setStrmEncoded(Boolean(s.strm_content_encoded));
       setMinVideoMB(s.min_video_size_mb || '0');
@@ -105,7 +105,7 @@ export default function StrmSettingsPage() {
               </Label>
               <Input
                 id="strm-default-dir"
-                placeholder="/media"
+                placeholder="/strm"
                 value={strmDir}
                 onChange={(e) => setStrmDir(e.target.value)}
                 className="font-mono text-xs"

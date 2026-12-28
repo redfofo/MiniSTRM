@@ -286,13 +286,13 @@ export function LocalFolderPicker({
       <SheetContent className="flex w-full flex-col sm:max-w-md">
         <SheetHeader>
           <SheetTitle>{title}</SheetTitle>
-          <SheetDescription className="text-xs">可浏览容器挂载目录（如 /watch、/media）或直接输入路径。</SheetDescription>
+          <SheetDescription className="text-xs">可浏览容器挂载目录（如 /link、/strm）或直接输入路径。</SheetDescription>
         </SheetHeader>
 
         <div className="flex flex-col gap-2 px-4">
           <div className="flex gap-2">
             <Input
-              placeholder="/watch 或 /media/Movies"
+              placeholder="/link 或 /strm/Movies"
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
               className="font-mono text-xs"

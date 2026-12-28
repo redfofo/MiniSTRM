@@ -117,7 +117,7 @@ function AccountMenu() {
     queryFn: api.bootstrap,
     staleTime: 60_000,
   });
-  const version = bootstrap.data?.version || '0.1.0';
+  const version = bootstrap.data?.version || '0.1.1';
   const initial = (username || 'A').slice(0, 1).toUpperCase();
 
   async function signOut() {
@@ -257,7 +257,7 @@ export function AppShell() {
     if (syncing) return;
     setSyncing(true);
     try {
-      const res = await api.runSync('auto');
+      const res = await api.runSync('incremental');
       toast.success(`同步完成（${res.mode}）：新增 ${res.created} / 更新 ${res.updated}`);
       void queryClient.invalidateQueries({ queryKey: ['bootstrap'] });
       void queryClient.invalidateQueries({ queryKey: ['sync-status'] });
@@ -335,7 +335,7 @@ export function AppShell() {
           >
             {mustChange && (
               <Notice tone="warning" title="你正在使用首次启动生成的随机密码，请尽快前往系统设置修改。">
-                <Link to="/settings" className="text-sm underline underline-offset-4">
+                <Link to="/settings/system#sys-password" className="text-sm underline underline-offset-4">
                   前往修改密码
                 </Link>
               </Notice>

@@ -17,14 +17,14 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/ministr
 FROM alpine:3.21
 
 RUN apk add --no-cache ca-certificates tzdata \
-    && mkdir -p /config /media /watch /app/static
+    && mkdir -p /config /strm /link /app/static
 
 COPY --from=builder /out/ministrm /usr/local/bin/ministrm
 COPY --from=web-builder /src/static/react-app /app/static/react-app
 
 ENV CONFIG_DIR=/config \
     LOG_DIR=/config/logs \
-    STRM_DIR=/media \
+    STRM_DIR=/strm \
     STATIC_DIR=/app/static \
     HOST=0.0.0.0 \
     PORT=3005 \

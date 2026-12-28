@@ -165,6 +165,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     role TEXT NOT NULL DEFAULT 'main' CHECK (role IN ('main', 'sub')),
     temp_folder_path TEXT NOT NULL DEFAULT '/ministrm/临时',
     enabled INTEGER NOT NULL DEFAULT 1,
+    last_full_at TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -454,6 +455,7 @@ CREATE TABLE IF NOT EXISTS upload_watch_rules (
     include_exts TEXT NOT NULL DEFAULT '',
     ignore_patterns TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1,
+    last_full_at TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -466,6 +468,17 @@ CREATE TABLE IF NOT EXISTS strm_rules (
     local_dir TEXT NOT NULL,
     overwrite_policy TEXT NOT NULL DEFAULT 'overwrite'
         CHECK (overwrite_policy IN ('overwrite', 'skip')),
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS life_event_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL DEFAULT '',
+    remote_path TEXT NOT NULL,
+    remote_folder_id TEXT NOT NULL DEFAULT '',
+    local_dir TEXT NOT NULL,
     enabled INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL

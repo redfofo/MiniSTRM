@@ -116,7 +116,8 @@ FROM media_files ORDER BY updated_at DESC LIMIT 100`); err == nil {
 	if embyDeleteMode != DeleteModeCloud {
 		embyDeleteMode = DeleteModeOff
 	}
-	hasWebhookSecret := s.loadSetting(r, "emby_webhook_secret") != ""
+	embyWebhookSecret := s.loadSetting(r, "emby_webhook_secret")
+	hasWebhookSecret := embyWebhookSecret != ""
 	minVideoMB := s.loadSetting(r, "min_video_size_mb")
 	if minVideoMB == "" {
 		minVideoMB = "0"
@@ -150,7 +151,7 @@ FROM media_files ORDER BY updated_at DESC LIMIT 100`); err == nil {
 
 	running, last := s.sync.Status()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version":                        "0.1.0",
+		"version":                        "0.1.1",
 		"accounts":                       accounts,
 		"emby_bindings":                  bindings,
 		"qr_clients":                     qrClients,
@@ -167,6 +168,7 @@ FROM media_files ORDER BY updated_at DESC LIMIT 100`); err == nil {
 			"emby_url":                        s.cfg.EmbyUpstream,
 			"emby_delete_mappings":            embyMappings,
 			"emby_delete_mode":                embyDeleteMode,
+			"emby_webhook_secret":             embyWebhookSecret,
 			"library_root_id":                 s.cfg.LibraryRootID,
 			"temp_folder_path":                settingOr("temp_folder_path", s.cfg.TempFolderPath),
 			"playback_copy_retention_minutes": intSetting("playback_copy_retention_minutes", s.cfg.PlaybackCopyRetentionMinutes),
@@ -298,7 +300,7 @@ func (s *Server) handleLogsDownload(w http.ResponseWriter, _ *http.Request) {
 	mw, err := zw.Create("meta.json")
 	if err == nil {
 		meta, _ := json.Marshal(map[string]any{
-			"version":      "0.1.0",
+			"version":      "0.1.1",
 			"exported_at":  time.Now().UTC().Format(time.RFC3339),
 			"runtime":      "go",
 		})

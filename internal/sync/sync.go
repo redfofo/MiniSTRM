@@ -207,6 +207,20 @@ func (s *Service) Run(ctx context.Context, mode string) (RunResult, error) {
 			resolvedMode = "incremental"
 		}
 	}
+	if resolvedMode == "incremental" && (cursor == nil || (cursor.LastEventTime == 0 && cursor.LastEventID == 0 && cursor.LastFullAt == "") || (uid != "" && cursor.Pan115UID != "" && cursor.Pan115UID != uid)) {
+		// Initialize a fresh incremental cursor starting from now without scanning history or running full sync.
+		baseline := Cursor{
+			AccountID:     account.ID,
+			Pan115UID:     uid,
+			LastEventID:   0,
+			LastEventTime: time.Now().Unix(),
+			LastFullAt:    "",
+		}
+		if serr := s.SaveCursor(ctx, baseline); serr != nil {
+			return RunResult{}, serr
+		}
+		cursor = &baseline
+	}
 
 	runID := newRunID()
 	startedAt := database.UTCNow()
@@ -260,7 +274,8 @@ WHERE id=?`,
 	return res, runErr
 }
 
-// RunLoop periodically runs auto sync (full first, then incremental life events).
+// RunLoop periodically runs incremental life-event sync for configured watch directories.
+// It never triggers a full scan automatically and does not require a prior full sync.
 func (s *Service) RunLoop(ctx context.Context) {
 	if !s.cfg.SyncEnabled {
 		return
@@ -276,11 +291,35 @@ func (s *Service) RunLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if _, err := s.Run(ctx, "auto"); err != nil {
-				s.logger.Warn("定时同步跳过或失败", "error", err)
+			if _, err := s.runScheduled(ctx); err != nil {
+				s.logger.Warn("定时生活事件同步跳过或失败", "error", err)
 			}
 		}
 	}
+}
+
+func (s *Service) runScheduled(ctx context.Context) (RunResult, error) {
+	account, err := s.MainAccount(ctx)
+	if err != nil {
+		return RunResult{}, err
+	}
+	if account == nil {
+		return RunResult{}, nil
+	}
+	lifeRules, _ := s.loadEnabledLifeEventRules(ctx)
+	strmRules, _ := s.loadEnabledSTRMRules(ctx)
+	hasExplicitLegacyRoot := s.cfg.LibraryRootID != "" && s.cfg.LibraryRootID != "0"
+	if len(lifeRules) == 0 && len(strmRules) == 0 && !hasExplicitLegacyRoot {
+		return RunResult{}, nil
+	}
+	if account.AuthMode != pan115.StrategyCookie || account.HasOpen || s.cfg.EffectivePan115Strategy(pan115.OpFile) != pan115.StrategyAuto {
+		account.CookiePath = pan115.FormatAccountRef(account.ID, pan115.OpFile)
+	}
+	client := s.clientFactory(account.CookiePath)
+	if !client.SupportsLifeEvents() {
+		return RunResult{}, nil
+	}
+	return s.Run(ctx, "incremental")
 }
 
 func (s *Service) runFull(ctx context.Context, client *pan115.Client, account Account, uid string, res *RunResult) error {
@@ -388,6 +427,13 @@ func (s *Service) RunSTRMRule(ctx context.Context, rule STRMRule) (RunResult, er
 		account.CookiePath = pan115.FormatAccountRef(account.ID, pan115.OpFile)
 	}
 	client := s.clientFactory(account.CookiePath)
+	uid := client.UserID()
+	if uid == "" {
+		if sum, serr := client.AccountSummary(ctx); serr == nil && sum.UID != "" {
+			uid = sum.UID
+		}
+	}
+	baselineTime := time.Now().Unix()
 
 	remoteBase := config.NormalizeCloudPath(rule.RemotePath)
 	rootID := strings.TrimSpace(rule.RemoteFolderID)
@@ -401,6 +447,9 @@ func (s *Service) RunSTRMRule(ctx context.Context, rule STRMRule) (RunResult, er
 			}
 			rootID = resolved
 		}
+	}
+	if rule.ID > 0 && strings.TrimSpace(rule.RemoteFolderID) == "" && rootID != "" {
+		_, _ = s.db.Exec(ctx, `UPDATE strm_rules SET remote_folder_id=?, updated_at=? WHERE id=?`, rootID, database.UTCNow(), rule.ID)
 	}
 	policy := rule.OverwritePolicy
 	if policy != "skip" {
@@ -524,6 +573,21 @@ func (s *Service) RunSTRMRule(ctx context.Context, rule STRMRule) (RunResult, er
 		}()
 	}
 	finishedAt := database.UTCNow()
+	if runErr == nil && res.Failed == 0 {
+		if existing, cerr := s.LoadCursor(ctx, account.ID); cerr == nil {
+			if existing == nil || (existing.LastEventTime == 0 && existing.LastEventID == 0 && existing.LastFullAt == "") || (uid != "" && existing.Pan115UID != "" && existing.Pan115UID != uid) {
+				if serr := s.SaveCursor(ctx, Cursor{
+					AccountID:     account.ID,
+					Pan115UID:     uid,
+					LastEventID:   0,
+					LastEventTime: baselineTime,
+					LastFullAt:    finishedAt,
+				}); serr != nil {
+					s.logger.Warn("保存增量基线游标失败", "account", account.Name, "error", serr)
+				}
+			}
+		}
+	}
 	_, _ = s.db.Exec(ctx, `
 UPDATE sync_runs SET status=?, scanned=?, created=?, updated=?, skipped=?, failed=?, finished_at=?, message=?
 WHERE id=?`,
@@ -542,8 +606,16 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 	sort.SliceStable(events, func(i, j int) bool {
 		return events[i].IsDelete() && !events[j].IsDelete()
 	})
-	rules, _ := s.loadEnabledSTRMRules(ctx)
+	lifeRules, _ := s.loadEnabledLifeEventRules(ctx)
+	strmRules, _ := s.loadEnabledSTRMRules(ctx)
+	// Prefer explicit life-event watch directories; fall back to enabled STRM rules regardless of full-sync state.
+	activeRules := lifeRules
+	if len(activeRules) == 0 {
+		activeRules = strmRules
+	}
+	hasExplicitLegacyRoot := len(activeRules) == 0 && s.cfg.LibraryRootID != "" && s.cfg.LibraryRootID != "0"
 	roots := map[string]struct{}{s.cfg.LibraryRootID: {}}
+	warnedNoScope := false
 	changedDirs := make(map[string]struct{})
 	newestID := cursor.LastEventID
 	newestTime := cursor.LastEventTime
@@ -561,6 +633,10 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 		}
 		res.Scanned++
 		if ev.IsDelete() {
+			if len(activeRules) > 0 && !s.isIndexedUnderRules(ctx, account.ID, ev.FileID, activeRules) {
+				res.Skipped++
+				continue
+			}
 			s.dirCache(account.ID).InvalidateFolder(ctx, ev.FileID)
 			n, derr := s.lifecycle.DeleteMediaTree(ctx, account.ID, ev.FileID)
 			if derr != nil {
@@ -573,6 +649,15 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 				s.logger.Info("生活事件同步删除本地文件", "event", ev.EventName, "file_id", ev.FileID, "removed", n)
 				changedDirs[s.cfg.STRMDir] = struct{}{}
 			}
+			continue
+		}
+		// Never apply add/update events against the default 115 root "/".
+		if len(activeRules) == 0 && !hasExplicitLegacyRoot {
+			if !warnedNoScope {
+				warnedNoScope = true
+				s.logger.Info("增量事件已跳过：未配置生活事件监控目录或 STRM 规则")
+			}
+			res.Skipped++
 			continue
 		}
 		if ev.Type == 20 {
@@ -592,21 +677,21 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 			s.dirCache(account.ID).InvalidateFolder(ctx, item.FileID)
 		}
 
-		// When STRM rules are configured, route rename/move/add events using matching rules;
-		// items moved outside all rules are deleted from local STRM storage and SQLite.
-		if len(rules) > 0 {
-			rule, matched := matchSTRMRule(*item, rules)
+		// When watch directories (or STRM rules) are configured, route rename/move/add events using matching rules;
+		// items moved outside all watched directories are deleted from local STRM storage and SQLite.
+		if len(activeRules) > 0 {
+			rule, matched := matchSTRMRule(*item, activeRules)
 			if !matched {
 				n, derr := s.lifecycle.DeleteMediaTree(ctx, account.ID, item.FileID)
 				if derr != nil {
 					res.Failed++
-					s.logger.Warn("移出媒体目录清理失败", "file_id", item.FileID, "path", item.Path, "error", derr)
+					s.logger.Warn("移出监控目录清理失败", "file_id", item.FileID, "path", item.Path, "error", derr)
 					continue
 				}
 				if n > 0 {
 					res.Deleted += n
-					s.logger.Info("生活事件移出媒体目录，已清理本地文件", "event", ev.EventName, "file_id", item.FileID, "path", item.Path, "removed", n)
-					for _, r := range rules {
+					s.logger.Info("生活事件移出监控目录，已清理本地文件", "event", ev.EventName, "file_id", item.FileID, "path", item.Path, "removed", n)
+					for _, r := range activeRules {
 						changedDirs[r.LocalDir] = struct{}{}
 					}
 				}
@@ -809,6 +894,76 @@ func (s *Service) loadEnabledSTRMRules(ctx context.Context) ([]STRMRule, error) 
 		}
 	}
 	return out, rows.Err()
+}
+
+func (s *Service) loadEnabledLifeEventRules(ctx context.Context) ([]STRMRule, error) {
+	rows, err := s.db.Query(ctx,
+		`SELECT id, name, remote_path, remote_folder_id, local_dir, enabled FROM life_event_rules WHERE enabled=1`,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []STRMRule
+	for rows.Next() {
+		var r STRMRule
+		var en int
+		if err := rows.Scan(&r.ID, &r.Name, &r.RemotePath, &r.RemoteFolderID, &r.LocalDir, &en); err == nil {
+			r.OverwritePolicy = "overwrite"
+			r.Enabled = en != 0
+			out = append(out, r)
+		}
+	}
+	return out, rows.Err()
+}
+
+func (s *Service) isIndexedUnderRules(ctx context.Context, accountID int64, fileID string, rules []STRMRule) bool {
+	if len(rules) == 0 {
+		return true
+	}
+	var remotePath string
+	err := s.db.QueryRow(ctx,
+		`SELECT remote_path FROM media_files WHERE account_id=? AND file_id=?`,
+		accountID, fileID,
+	).Scan(&remotePath)
+	if err != nil {
+		rows, qerr := s.db.Query(ctx,
+			`SELECT m.remote_path FROM media_files m
+			 JOIN file_ancestors a ON a.account_id=m.account_id AND a.file_id=m.file_id
+			 WHERE a.account_id=? AND a.ancestor_id=? LIMIT 20`,
+			accountID, fileID,
+		)
+		if qerr != nil {
+			return false
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var rp string
+			if rows.Scan(&rp) == nil {
+				if _, ok := matchSTRMRule(pan115.PanFile{Path: rp}, rules); ok {
+					return true
+				}
+			}
+		}
+		if cerr := s.db.QueryRow(ctx,
+			`SELECT remote_path FROM companion_files WHERE account_id=? AND file_id=?`,
+			accountID, fileID,
+		).Scan(&remotePath); cerr != nil {
+			return false
+		}
+	}
+	var ancs []string
+	if rows, qerr := s.db.Query(ctx, `SELECT ancestor_id FROM file_ancestors WHERE account_id=? AND file_id=?`, accountID, fileID); qerr == nil {
+		for rows.Next() {
+			var aid string
+			if rows.Scan(&aid) == nil {
+				ancs = append(ancs, aid)
+			}
+		}
+		_ = rows.Close()
+	}
+	_, matched := matchSTRMRule(pan115.PanFile{FileID: fileID, Path: remotePath, AncestorIDs: ancs}, rules)
+	return matched
 }
 
 func matchSTRMRule(item pan115.PanFile, rules []STRMRule) (STRMRule, bool) {

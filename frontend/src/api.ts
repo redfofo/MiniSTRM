@@ -150,6 +150,7 @@ export interface BootstrapSettings {
   emby_url: string;
   emby_delete_mappings?: string;
   emby_delete_mode?: 'off' | 'cloud';
+  emby_webhook_secret?: string;
   library_root_id: string;
   temp_folder_path: string;
   playback_copy_retention_minutes: number;
@@ -327,6 +328,17 @@ export interface STRMRule {
   updated_at?: string;
 }
 
+export interface LifeEventRule {
+  id: number;
+  name: string;
+  remote_path: string;
+  remote_folder_id: string;
+  local_dir: string;
+  enabled: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
 export interface CloudFolderItem {
   id: string;
   name: string;
@@ -489,6 +501,14 @@ export const api = {
   deleteSTRMRule: (id: number) =>
     request<{ success: boolean }>(`/api/strm/rules/${id}`, { method: 'DELETE' }),
   runSTRMRule: (id: number) => request<SyncRunResult>(`/api/strm/rules/${id}/run`, { method: 'POST' }),
+
+  lifeEventRules: () => request<{ items: LifeEventRule[] }>('/api/life-event/rules'),
+  createLifeEventRule: (body: Omit<LifeEventRule, 'id' | 'created_at' | 'updated_at'>) =>
+    request<{ id: number }>('/api/life-event/rules', { method: 'POST', body: JSON.stringify(body) }),
+  updateLifeEventRule: (id: number, body: Omit<LifeEventRule, 'id' | 'created_at' | 'updated_at'>) =>
+    request<{ success: boolean }>(`/api/life-event/rules/${id}`, { method: 'PUT', body: JSON.stringify(body) }),
+  deleteLifeEventRule: (id: number) =>
+    request<{ success: boolean }>(`/api/life-event/rules/${id}`, { method: 'DELETE' }),
 
   saveSettings: (values: Record<string, string | number | boolean>) =>
     request<Record<string, unknown>>('/api/settings', { method: 'PUT', body: JSON.stringify({ values }) }),

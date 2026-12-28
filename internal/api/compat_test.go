@@ -90,12 +90,20 @@ func TestFrontendStaticBootstrapAndDiagnosticZip(t *testing.T) {
 		t.Fatalf("unexpected /health response: %d %s", recH.Code, recH.Body.String())
 	}
 
-	// /api/bootstrap
+	// /api/bootstrap (returns saved emby_webhook_secret to admin for full webhook URL)
+	if _, err := db.Exec(ctx, `INSERT INTO app_settings(key, value, updated_at) VALUES('emby_webhook_secret','wh+secret=1',?)`, time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
 	recB := httptest.NewRecorder()
 	srv.ServeHTTP(recB, httptest.NewRequest(http.MethodGet, "/api/bootstrap", nil))
 	var boot map[string]any
-	if err := json.Unmarshal(recB.Body.Bytes(), &boot); err != nil || boot["version"] != "0.1.0" {
+	if err := json.Unmarshal(recB.Body.Bytes(), &boot); err != nil || boot["version"] != "0.1.1" {
 		t.Fatalf("unexpected bootstrap payload: %d %s", recB.Code, recB.Body.String())
+	}
+	settingsMap, _ := boot["settings"].(map[string]any)
+	secretsMap, _ := boot["configured_secrets"].(map[string]any)
+	if settingsMap["emby_webhook_secret"] != "wh+secret=1" || secretsMap["emby_webhook_secret"] != true {
+		t.Fatalf("expected emby_webhook_secret in bootstrap payload, got settings=%v secrets=%v", settingsMap["emby_webhook_secret"], secretsMap["emby_webhook_secret"])
 	}
 
 	// /api/logs/download returns valid ZIP with redacted logs

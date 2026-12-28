@@ -49,6 +49,12 @@ func (s *Server) registerRuleRoutes() {
 	s.mux.HandleFunc("DELETE /api/strm/rules/{id}", s.requireAdmin(s.handleDeleteSTRMRule))
 	s.mux.HandleFunc("POST /api/strm/rules/{id}/run", s.requireAdmin(s.handleRunSTRMRule))
 
+	// Configurable cloud -> local life-event watch directories
+	s.mux.HandleFunc("GET /api/life-event/rules", s.requireAdmin(s.handleListLifeEventRules))
+	s.mux.HandleFunc("POST /api/life-event/rules", s.requireAdmin(s.handleCreateLifeEventRule))
+	s.mux.HandleFunc("PUT /api/life-event/rules/{id}", s.requireAdmin(s.handleUpdateLifeEventRule))
+	s.mux.HandleFunc("DELETE /api/life-event/rules/{id}", s.requireAdmin(s.handleDeleteLifeEventRule))
+
 	// Runtime settings persistence (STRM base URL, default STRM dir, encoding)
 	s.mux.HandleFunc("PUT /api/settings", s.requireAdmin(s.handleSaveSettings))
 }
@@ -108,7 +114,7 @@ func (s *Server) handleListLocalFolders(w http.ResponseWriter, r *http.Request) 
 		// Provide friendly shortcuts (existing mount roots + "/").
 		shortcuts := make([]map[string]string, 0)
 		seen := make(map[string]struct{})
-		for _, candidate := range []string{"/watch", "/media", s.cfg.STRMDir, "/"} {
+		for _, candidate := range []string{"/link", "/strm", s.cfg.STRMDir, "/"} {
 			candidate = strings.TrimSpace(candidate)
 			if candidate == "" {
 				continue
@@ -469,11 +475,12 @@ func (s *Server) handleUpdateSTRMRule(w http.ResponseWriter, r *http.Request) {
 	if body.Enabled != nil && !*body.Enabled {
 		enabled = 0
 	}
+	folderID := strings.TrimSpace(body.RemoteFolderID)
 	res, err := s.db.Exec(r.Context(), `
 UPDATE strm_rules
 SET name=?, remote_path=?, remote_folder_id=?, local_dir=?, overwrite_policy=?, enabled=?, updated_at=?
 WHERE id=?`,
-		strings.TrimSpace(body.Name), remotePath, strings.TrimSpace(body.RemoteFolderID),
+		strings.TrimSpace(body.Name), remotePath, folderID,
 		localDir, policy, enabled, database.UTCNow(), id,
 	)
 	if err != nil {
@@ -523,6 +530,123 @@ FROM strm_rules WHERE id=?`, id,
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+type lifeEventRulePayload struct {
+	Name           string `json:"name"`
+	RemotePath     string `json:"remote_path"`
+	RemoteFolderID string `json:"remote_folder_id"`
+	LocalDir       string `json:"local_dir"`
+	Enabled        *bool  `json:"enabled"`
+}
+
+func (s *Server) handleListLifeEventRules(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.db.Query(r.Context(), `
+SELECT id, name, remote_path, remote_folder_id, local_dir, enabled, created_at, updated_at
+FROM life_event_rules ORDER BY id`)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
+		return
+	}
+	defer rows.Close()
+	items := make([]map[string]any, 0)
+	for rows.Next() {
+		var id int64
+		var name, remotePath, folderID, localDir, createdAt, updatedAt string
+		var enabled int
+		if err := rows.Scan(&id, &name, &remotePath, &folderID, &localDir, &enabled, &createdAt, &updatedAt); err != nil {
+			continue
+		}
+		items = append(items, map[string]any{
+			"id": id, "name": name, "remote_path": remotePath, "remote_folder_id": folderID,
+			"local_dir": localDir, "enabled": enabled != 0,
+			"created_at": createdAt, "updated_at": updatedAt,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (s *Server) handleCreateLifeEventRule(w http.ResponseWriter, r *http.Request) {
+	var body lifeEventRulePayload
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "invalid json"})
+		return
+	}
+	localDir := strings.TrimSpace(body.LocalDir)
+	if localDir == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "目标本地 STRM 目录不能为空"})
+		return
+	}
+	remotePath := config.NormalizeCloudPath(body.RemotePath)
+	enabled := 1
+	if body.Enabled != nil && !*body.Enabled {
+		enabled = 0
+	}
+	now := database.UTCNow()
+	res, err := s.db.Exec(r.Context(), `
+INSERT INTO life_event_rules(name, remote_path, remote_folder_id, local_dir, enabled, created_at, updated_at)
+VALUES(?,?,?,?,?,?,?)`,
+		strings.TrimSpace(body.Name), remotePath, strings.TrimSpace(body.RemoteFolderID),
+		localDir, enabled, now, now,
+	)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
+		return
+	}
+	id, _ := res.LastInsertId()
+	writeJSON(w, http.StatusCreated, map[string]any{"id": id, "remote_path": remotePath, "local_dir": localDir})
+}
+
+func (s *Server) handleUpdateLifeEventRule(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "invalid rule id"})
+		return
+	}
+	var body lifeEventRulePayload
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "invalid json"})
+		return
+	}
+	localDir := strings.TrimSpace(body.LocalDir)
+	if localDir == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "目标本地 STRM 目录不能为空"})
+		return
+	}
+	remotePath := config.NormalizeCloudPath(body.RemotePath)
+	enabled := 1
+	if body.Enabled != nil && !*body.Enabled {
+		enabled = 0
+	}
+	res, err := s.db.Exec(r.Context(), `
+UPDATE life_event_rules
+SET name=?, remote_path=?, remote_folder_id=?, local_dir=?, enabled=?, updated_at=?
+WHERE id=?`,
+		strings.TrimSpace(body.Name), remotePath, strings.TrimSpace(body.RemoteFolderID),
+		localDir, enabled, database.UTCNow(), id,
+	)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		writeJSON(w, http.StatusNotFound, map[string]any{"detail": "rule not found"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true, "id": id})
+}
+
+func (s *Server) handleDeleteLifeEventRule(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "invalid rule id"})
+		return
+	}
+	if _, err := s.db.Exec(r.Context(), `DELETE FROM life_event_rules WHERE id=?`, id); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"success": true})
 }
 
 func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {

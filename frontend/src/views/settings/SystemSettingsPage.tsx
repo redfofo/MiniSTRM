@@ -1,4 +1,5 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
+import { useLocation } from 'react-router';
 import { useQuery } from '@tanstack/react-query';
 import { Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -21,9 +22,22 @@ const themeOptions: { value: ThemeMode; label: string }[] = [
 ];
 
 export default function SystemSettingsPage() {
+  const { hash } = useLocation();
   const theme = usePreferences((state) => state.theme);
   const setTheme = usePreferences((state) => state.setTheme);
   const cacheStatus = useQuery({ queryKey: ['cache-status'], queryFn: api.cacheStatus });
+
+  useEffect(() => {
+    if (!hash) return;
+    const id = hash.slice(1);
+    const el = document.getElementById(id);
+    if (!el) return;
+    const target = el.closest('[role="region"]') ?? el;
+    const raf = requestAnimationFrame(() => {
+      target.scrollIntoView({ block: 'start' });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [hash]);
 
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -114,7 +128,12 @@ export default function SystemSettingsPage() {
         </div>
       </Section>
 
-      <Section id="sys-password" title="修改管理员密码" tip="修改后所有已登录会话会立即失效。">
+      <Section
+        id="sys-password"
+        title="修改管理员密码"
+        tip="修改后所有已登录会话会立即失效。"
+        className="scroll-mt-[calc(var(--header-height)+1rem)]"
+      >
         <form onSubmit={submitPassword} className="flex max-w-md flex-col gap-3">
           <div className="flex flex-col gap-1.5">
             <Label htmlFor="pw-current">当前密码</Label>
