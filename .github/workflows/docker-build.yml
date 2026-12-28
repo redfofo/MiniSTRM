@@ -114,19 +114,24 @@ jobs:
           images: ${{ steps.image.outputs.name }}
           tags: |
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
-            type=ref,event=tag
-            type=sha,prefix=sha-
 
       - name: Create and push multi-arch manifest
         working-directory: /tmp/digests
         run: |
+          tags="$(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON")"
+          if [ -z "$tags" ]; then
+            echo "No tags matched this ref (${{ github.ref }}); skipping manifest push."
+            exit 0
+          fi
           docker buildx imagetools create \
-            $(jq -cr '.tags | map("-t " + .) | join(" ")' <<< "$DOCKER_METADATA_OUTPUT_JSON") \
+            $tags \
             $(printf '${{ steps.image.outputs.name }}@sha256:%s ' *)
 
       - name: Inspect manifest
         run: |
-          first_tag="$(jq -r '.tags[0]' <<< "$DOCKER_METADATA_OUTPUT_JSON")"
+          first_tag="$(jq -r '.tags[0] // empty' <<< "$DOCKER_METADATA_OUTPUT_JSON")"
+          if [ -z "$first_tag" ]; then
+            exit 0
+          fi
           docker buildx imagetools inspect "$first_tag"
