@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -22,6 +23,7 @@ import (
 	"ministrm/internal/lifecycle"
 	"ministrm/internal/notify"
 	"ministrm/internal/pan115"
+	"ministrm/internal/strm"
 )
 
 // ClientFactory constructs a pan115 client from an account cookie path/value.
@@ -85,6 +87,7 @@ type Service struct {
 	notifier      *notify.Notifier
 	logger        *slog.Logger
 	videoExts     map[string]struct{}
+	subtitleExts  map[string]struct{}
 
 	mu            sync.Mutex
 	running       bool
@@ -118,6 +121,10 @@ func NewService(cfg config.Config, db *database.DB, lc *lifecycle.Service, facto
 	for _, e := range config.DefaultVideoExts {
 		exts[strings.ToLower(e)] = struct{}{}
 	}
+	subExts := make(map[string]struct{}, len(config.DefaultSubtitleExts))
+	for _, e := range config.DefaultSubtitleExts {
+		subExts[strings.ToLower(e)] = struct{}{}
+	}
 	return &Service{
 		cfg:           cfg,
 		db:            db,
@@ -125,6 +132,7 @@ func NewService(cfg config.Config, db *database.DB, lc *lifecycle.Service, facto
 		clientFactory: factory,
 		logger:        logger.With("logger", "ministrm.sync"),
 		videoExts:     exts,
+		subtitleExts:  subExts,
 		syncEnabled:   cfg.SyncEnabled,
 		syncInterval:  normalizeSyncInterval(cfg.SyncInterval),
 		scheduleCh:    make(chan struct{}, 1),
@@ -165,6 +173,29 @@ func (s *Service) SetVideoFilter(rawExts string, minSizeMB int64) {
 		minSizeMB = 0
 	}
 	s.minVideoMB = minSizeMB
+}
+
+// SetSubtitleExtensions updates the companion subtitle extension allowlist (falling back to defaults when empty).
+func (s *Service) SetSubtitleExtensions(rawExts string) {
+	next := make(map[string]struct{})
+	for _, part := range strings.Split(rawExts, ",") {
+		ext := strings.ToLower(strings.TrimSpace(part))
+		if ext == "" {
+			continue
+		}
+		if !strings.HasPrefix(ext, ".") {
+			ext = "." + ext
+		}
+		next[ext] = struct{}{}
+	}
+	if len(next) == 0 {
+		for _, e := range config.DefaultSubtitleExts {
+			next[strings.ToLower(e)] = struct{}{}
+		}
+	}
+	s.mu.Lock()
+	s.subtitleExts = next
+	s.mu.Unlock()
 }
 
 // SetScheduleConfig hot-updates whether scheduled life-event sync is enabled and its poll interval.
@@ -514,7 +545,7 @@ func (s *Service) RunSTRMRule(ctx context.Context, rule STRMRule) (RunResult, er
 		}
 		seen[item.FileID] = struct{}{}
 		if !s.isEligibleVideo(item.Name, item.Size) {
-			if lifecycle.IsSubtitleFile(item.Name) && item.Size <= maxSubtitleBytes {
+			if s.isEligibleSubtitle(item.Name, item.Size) {
 				relPath := strings.TrimLeft(strings.ReplaceAll(item.Path, "\\", "/"), "/")
 				if relPath == "" {
 					relPath = item.Name
@@ -689,6 +720,7 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 				indexedPath = ev.FileName
 			}
 			s.dirCache(account.ID).InvalidateFolder(ctx, ev.FileID)
+			delDirs := s.lookupMediaTreeDirs(ctx, account.ID, ev.FileID)
 			n, derr := s.lifecycle.DeleteMediaTree(ctx, account.ID, ev.FileID)
 			if derr != nil {
 				res.Failed++
@@ -704,7 +736,13 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 				}
 				recordItem("删除", indexedPath, detail, "")
 				s.logger.Info("生活事件同步删除本地文件", "event", ev.EventName, "file_id", ev.FileID, "removed", n)
-				changedDirs[s.cfg.STRMDir] = struct{}{}
+				if len(delDirs) > 0 {
+					for _, d := range delDirs {
+						changedDirs[d] = struct{}{}
+					}
+				} else if s.cfg.STRMDir != "" {
+					changedDirs[s.cfg.STRMDir] = struct{}{}
+				}
 			}
 			continue
 		}
@@ -715,6 +753,16 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 				s.logger.Info("增量事件已跳过：未配置生活事件监控目录或 STRM 规则")
 			}
 			res.Skipped++
+			continue
+		}
+		if isUploadLikeLifeEvent(ev) && s.isSelfUploadedAndReady(ctx, account.ID, ev.FileID) {
+			if !s.hasFileAncestors(ctx, account.ID, ev.FileID) {
+				if item, gerr := client.GetFile(ctx, ev.FileID); gerr == nil && item != nil && len(item.AncestorIDs) > 0 {
+					s.backfillFileAncestors(ctx, account.ID, ev.FileID, item.AncestorIDs)
+				}
+			}
+			res.Skipped++
+			s.logger.Debug("跳过本项目已上传并入库的文件生活事件", "event", ev.EventName, "file_id", ev.FileID)
 			continue
 		}
 		if ev.Type == 20 {
@@ -740,6 +788,7 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 		// items moved outside all watched directories are deleted from local STRM storage and SQLite.
 		rule, matched := matchSTRMRule(*item, activeRules)
 		if !matched {
+			delDirs := s.lookupMediaTreeDirs(ctx, account.ID, item.FileID)
 			n, derr := s.lifecycle.DeleteMediaTree(ctx, account.ID, item.FileID)
 			if derr != nil {
 				res.Failed++
@@ -755,8 +804,14 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 				}
 				recordItem("移出清理", item.Path, detail, "")
 				s.logger.Info("生活事件移出监控目录，已清理本地文件", "event", ev.EventName, "file_id", item.FileID, "path", item.Path, "removed", n)
-				for _, r := range activeRules {
-					changedDirs[r.LocalDir] = struct{}{}
+				if len(delDirs) > 0 {
+					for _, d := range delDirs {
+						changedDirs[d] = struct{}{}
+					}
+				} else {
+					for _, r := range activeRules {
+						changedDirs[r.LocalDir] = struct{}{}
+					}
 				}
 			}
 			continue
@@ -771,9 +826,13 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 					child.Path = prefix + "/" + strings.TrimLeft(child.Path, "/")
 				}
 				child.AncestorIDs = append(append([]string{}, item.AncestorIDs...), child.AncestorIDs...)
-				if lifecycle.IsSubtitleFile(child.Name) && child.Size <= maxSubtitleBytes {
+				if s.isEligibleSubtitle(child.Name, child.Size) {
 					handled[child.FileID] = struct{}{}
-					s.syncSubtitle(ctx, account.ID, child, res.RunID, rule.LocalDir, "overwrite", rule.RemotePath)
+					if s.syncSubtitle(ctx, account.ID, child, res.RunID, rule.LocalDir, "overwrite", rule.RemotePath) {
+						if d := localSTRMDirForPath(rule.LocalDir, rule.RemotePath, child.Path); d != "" {
+							changedDirs[d] = struct{}{}
+						}
+					}
 					return nil
 				}
 				if !s.isEligibleVideo(child.Name, child.Size) {
@@ -784,10 +843,15 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 					recordItem("失败", child.Path, "写入 STRM 失败", uerr.Error())
 				} else if act == "created" {
 					recordItem("新增", child.Path, "", "")
+					if d := localSTRMDirForPath(rule.LocalDir, rule.RemotePath, child.Path); d != "" {
+						changedDirs[d] = struct{}{}
+					}
 				} else if act == "updated" {
 					recordItem(updateAction, child.Path, "", "")
+					if d := localSTRMDirForPath(rule.LocalDir, rule.RemotePath, child.Path); d != "" {
+						changedDirs[d] = struct{}{}
+					}
 				}
-				changedDirs[rule.LocalDir] = struct{}{}
 				return nil
 			})
 			if err != nil {
@@ -800,10 +864,13 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 		if _, dup := handled[item.FileID]; dup {
 			continue
 		}
-		if lifecycle.IsSubtitleFile(item.Name) && item.Size <= maxSubtitleBytes {
+		if s.isEligibleSubtitle(item.Name, item.Size) {
 			handled[item.FileID] = struct{}{}
-			s.syncSubtitle(ctx, account.ID, *item, res.RunID, rule.LocalDir, "overwrite", rule.RemotePath)
-			changedDirs[rule.LocalDir] = struct{}{}
+			if s.syncSubtitle(ctx, account.ID, *item, res.RunID, rule.LocalDir, "overwrite", rule.RemotePath) {
+				if d := localSTRMDirForPath(rule.LocalDir, rule.RemotePath, item.Path); d != "" {
+					changedDirs[d] = struct{}{}
+				}
+			}
 			continue
 		}
 		if !s.isEligibleVideo(item.Name, item.Size) {
@@ -815,10 +882,15 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 			recordItem("失败", item.Path, "写入 STRM 失败", uerr.Error())
 		} else if act == "created" {
 			recordItem("新增", item.Path, "", "")
+			if d := localSTRMDirForPath(rule.LocalDir, rule.RemotePath, item.Path); d != "" {
+				changedDirs[d] = struct{}{}
+			}
 		} else if act == "updated" {
 			recordItem(updateAction, item.Path, "", "")
+			if d := localSTRMDirForPath(rule.LocalDir, rule.RemotePath, item.Path); d != "" {
+				changedDirs[d] = struct{}{}
+			}
 		}
-		changedDirs[rule.LocalDir] = struct{}{}
 	}
 
 	hasChanges := res.Created > 0 || res.Updated > 0 || res.Deleted > 0
@@ -828,6 +900,7 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 		for d := range changedDirs {
 			dirs = append(dirs, d)
 		}
+		sort.Strings(dirs)
 	}
 	syncEv := notify.LifeSyncEvent{
 		Created:    res.Created,
@@ -858,9 +931,79 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 	return s.SaveCursor(ctx, cursor)
 }
 
+func isUploadLikeLifeEvent(ev pan115.LifeEvent) bool {
+	if ev.IsDelete() {
+		return false
+	}
+	switch ev.EventName {
+	case "upload_file", "upload_image_file":
+		return true
+	case "":
+		return ev.Type == 1 || ev.Type == 2
+	default:
+		return false
+	}
+}
+
+func (s *Service) isSelfUploadedAndReady(ctx context.Context, accountID int64, fileID string) bool {
+	var strmPath, status, lastSeenRun string
+	err := s.db.QueryRow(ctx,
+		`SELECT strm_path, status, last_seen_run FROM media_files WHERE account_id=? AND file_id=?`,
+		accountID, fileID,
+	).Scan(&strmPath, &status, &lastSeenRun)
+	if err != nil || status != "ready" || strings.TrimSpace(strmPath) == "" {
+		return false
+	}
+	if _, serr := os.Stat(strmPath); serr != nil {
+		return false
+	}
+	if lastSeenRun == "upload" {
+		return true
+	}
+	var cnt int
+	if err := s.db.QueryRow(ctx,
+		`SELECT COUNT(*) FROM upload_jobs WHERE account_id=? AND file_id=? AND state='completed'`,
+		accountID, fileID,
+	).Scan(&cnt); err == nil && cnt > 0 {
+		return true
+	}
+	return false
+}
+
+func (s *Service) hasFileAncestors(ctx context.Context, accountID int64, fileID string) bool {
+	var cnt int
+	if err := s.db.QueryRow(ctx,
+		`SELECT COUNT(*) FROM file_ancestors WHERE account_id=? AND file_id=?`,
+		accountID, fileID,
+	).Scan(&cnt); err != nil {
+		return false
+	}
+	return cnt > 0
+}
+
+func (s *Service) backfillFileAncestors(ctx context.Context, accountID int64, fileID string, ancestorIDs []string) {
+	if len(ancestorIDs) == 0 {
+		return
+	}
+	_ = s.db.WithWrite(ctx, func(tx *sql.Tx) error {
+		for _, ancID := range ancestorIDs {
+			if ancID == "" || ancID == "0" {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx,
+				`INSERT OR IGNORE INTO file_ancestors(account_id, file_id, ancestor_id) VALUES(?,?,?)`,
+				accountID, fileID, ancID,
+			); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
 func lifeSyncUpdateAction(eventName string) string {
 	switch eventName {
-	case "folder_rename", "rename_file":
+	case "folder_rename", "file_rename", "rename_file":
 		return "重命名"
 	case "move_file", "move_image_file":
 		return "移动"
@@ -869,11 +1012,95 @@ func lifeSyncUpdateAction(eventName string) string {
 	}
 }
 
+func (s *Service) lookupMediaTreeDirs(ctx context.Context, accountID int64, fileOrFolderID string) []string {
+	seen := make(map[string]struct{})
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		d := filepath.Dir(p)
+		if d == "" || d == "." {
+			return
+		}
+		seen[d] = struct{}{}
+	}
+	if rows, err := s.db.Query(ctx, `
+SELECT m.strm_path
+FROM media_files m
+WHERE m.account_id=? AND (
+    m.file_id=?
+    OR EXISTS (
+        SELECT 1 FROM file_ancestors a
+        WHERE a.account_id=m.account_id AND a.file_id=m.file_id AND a.ancestor_id=?
+    )
+)`, accountID, fileOrFolderID, fileOrFolderID); err == nil {
+		for rows.Next() {
+			var p string
+			if rows.Scan(&p) == nil {
+				add(p)
+			}
+		}
+		_ = rows.Close()
+	}
+	if crows, err := s.db.Query(ctx, `
+SELECT c.target_path
+FROM companion_files c
+WHERE c.account_id=? AND (
+    c.file_id=?
+    OR EXISTS (
+        SELECT 1 FROM companion_ancestors a
+        WHERE a.account_id=c.account_id AND a.file_id=c.file_id AND a.ancestor_id=?
+    )
+)`, accountID, fileOrFolderID, fileOrFolderID); err == nil {
+		for crows.Next() {
+			var p string
+			if crows.Scan(&p) == nil {
+				add(p)
+			}
+		}
+		_ = crows.Close()
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	dirs := make([]string, 0, len(seen))
+	for d := range seen {
+		dirs = append(dirs, d)
+	}
+	sort.Strings(dirs)
+	return dirs
+}
+
+func localSTRMDirForPath(targetDir, stripPrefix, remotePath string) string {
+	targetDir = strings.TrimSpace(targetDir)
+	if targetDir == "" {
+		return ""
+	}
+	localRel := strings.TrimSpace(remotePath)
+	if localRel == "" {
+		return targetDir
+	}
+	if !strings.HasPrefix(localRel, "/") {
+		localRel = "/" + localRel
+	}
+	if stripPrefix != "" && stripPrefix != "/" {
+		prefix := strings.TrimRight(config.NormalizeCloudPath(stripPrefix), "/")
+		if strings.HasPrefix(localRel, prefix+"/") {
+			localRel = strings.TrimPrefix(localRel, prefix+"/")
+		}
+	}
+	if strmPath, err := strm.TargetSTRMPath(targetDir, localRel); err == nil {
+		return filepath.Dir(strmPath)
+	}
+	return targetDir
+}
+
 const maxSubtitleBytes = 50 * 1024 * 1024
 
-func (s *Service) syncSubtitle(ctx context.Context, accountID int64, item pan115.PanFile, runID, targetDir, policy, stripPrefix string) {
+func (s *Service) syncSubtitle(ctx context.Context, accountID int64, item pan115.PanFile, runID, targetDir, policy, stripPrefix string) bool {
 	if item.PickCode == "" {
-		return
+		return false
 	}
 	dlFn := func(dctx context.Context) ([]byte, error) {
 		dlClient := s.clientFactory(pan115.FormatAccountRef(accountID, pan115.OpDownload))
@@ -914,11 +1141,13 @@ func (s *Service) syncSubtitle(ctx context.Context, accountID int64, item pan115
 	created, updated, err := s.lifecycle.UpsertSubtitleFile(ctx, accountID, item, runID, targetDir, policy, dlFn, stripPrefix)
 	if err != nil {
 		s.logger.Warn("字幕同步失败", "file_id", item.FileID, "name", item.Name, "error", err)
-		return
+		return false
 	}
 	if created || updated {
 		s.logger.Info("字幕已同步到本地 STRM 目录", "name", item.Name, "created", created, "updated", updated)
+		return true
 	}
+	return false
 }
 
 func (s *Service) loadEnabledSTRMRules(ctx context.Context) ([]STRMRule, error) {
@@ -1115,6 +1344,17 @@ ON CONFLICT(account_id) DO UPDATE SET
 	return err
 }
 
+func (s *Service) isEligibleSubtitle(name string, sizeBytes int64) bool {
+	if sizeBytes > maxSubtitleBytes {
+		return false
+	}
+	ext := strings.ToLower(filepath.Ext(name))
+	s.mu.Lock()
+	_, ok := s.subtitleExts[ext]
+	s.mu.Unlock()
+	return ok
+}
+
 func (s *Service) isEligibleVideo(name string, sizeBytes int64) bool {
 	ext := strings.ToLower(filepath.Ext(name))
 	s.mu.Lock()
@@ -1173,7 +1413,7 @@ func (s *Service) walkTree(ctx context.Context, client *pan115.Client, accountID
 			if s.isEligibleVideo(item.Name, item.Size) {
 				return true
 			}
-			return lifecycle.IsSubtitleFile(item.Name) && item.Size <= maxSubtitleBytes
+			return s.isEligibleSubtitle(item.Name, item.Size)
 		},
 		OnProgress: func(phase string, done, total, cached int) {
 			if phase == "listing" {

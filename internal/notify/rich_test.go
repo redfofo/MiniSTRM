@@ -115,6 +115,63 @@ func TestFormatRichMessagesCompactTables(t *testing.T) {
 		t.Fatalf("expected ascending episode order in life sync rich details:\n%s", lifeMsg)
 	}
 
+	// Life sync mixed multi-episode + single-episode shows keep consistent structured tables and show Emby dirs.
+	mixedLifeMsg := FormatLifeSyncRichMessage([]LifeSyncEvent{
+		{
+			Updated:         3,
+			EmbyDirs:        []string{"/strm/tv/国产剧/美顺与长生 (2026) {tmdb-286160}/Season 1", "/strm/anime/中国动漫/遮天 (2023) {tmdb-224839}/Season 1"},
+			EmbyRefreshMode: "targeted",
+			Items: []LifeSyncItem{
+				{Action: "更新", Path: "/media/tv/国产剧/美顺与长生 (2026) {tmdb-286160}/Season 1/美顺与长生.S01E05.2160p.WEB-DL.mkv"},
+				{Action: "更新", Path: "/media/tv/国产剧/美顺与长生 (2026) {tmdb-286160}/Season 1/美顺与长生.S01E06.2160p.WEB-DL.mkv"},
+				{Action: "更新", Path: "/media/anime/中国动漫/遮天 (2023) {tmdb-224839}/Season 1/遮天.S01E196.2160p.TX.WEB-DL.H265.DDP.2.0.TX-HHWEB.mkv"},
+			},
+			OccurredAt: now,
+		},
+	})
+	for _, want := range []string{
+		"定向刷新（2 目录）",
+		"美顺与长生 (2026) · S01E05–E06",
+		"2 集",
+		"遮天 (2023) · S01E196",
+		"1 集",
+		"更新 · 遮天 (2023)",
+		"<b>Emby 刷新目录</b>",
+		"/strm/anime/中国动漫/遮天 (2023) {tmdb-224839}/Season 1",
+		"/strm/tv/国产剧/美顺与长生 (2026) {tmdb-286160}/Season 1",
+	} {
+		if !strings.Contains(mixedLifeMsg, want) {
+			t.Fatalf("mixed life sync rich message missing %q:\n%s", want, mixedLifeMsg)
+		}
+	}
+	if strings.Contains(mixedLifeMsg, "<td>变更</td>") {
+		t.Fatalf("did not expect redundant 变更 summary row when Emby info is present:\n%s", mixedLifeMsg)
+	}
+
+	// Life sync with two single-episode shows renders both cleanly as structured show rows.
+	twoSinglesMsg := FormatLifeSyncRichMessage([]LifeSyncEvent{
+		{
+			Updated:         2,
+			EmbyDirs:        []string{"/strm/tv/国产剧/新聊斋 (2026) {tmdb-284200}/Season 1", "/strm/tv/国产剧/明日乐园 (2026) {tmdb-294484}/Season 1"},
+			EmbyRefreshMode: "targeted",
+			Items: []LifeSyncItem{
+				{Action: "更新", Path: "/media/tv/国产剧/新聊斋 (2026) {tmdb-284200}/Season 1/新聊斋.S01E32.2160p.TX.WEB-DL.mkv"},
+				{Action: "更新", Path: "/media/tv/国产剧/明日乐园 (2026) {tmdb-294484}/Season 1/明日乐园.S01E09.2160p.TX.WEB-DL.mkv"},
+			},
+			OccurredAt: now,
+		},
+	})
+	for _, want := range []string{
+		"新聊斋 (2026) · S01E32",
+		"明日乐园 (2026) · S01E09",
+		"更新 · 新聊斋 (2026)",
+		"更新 · 明日乐园 (2026)",
+	} {
+		if !strings.Contains(twoSinglesMsg, want) {
+			t.Fatalf("two-single-show life sync rich message missing %q:\n%s", want, twoSinglesMsg)
+		}
+	}
+
 	// Upload failures
 	uf := FormatUploadFailureRichMessages([]UploadFailureEvent{
 		{FileName: "a.mkv", RuleName: "剧集", Error: "AccessDenied", OccurredAt: now},

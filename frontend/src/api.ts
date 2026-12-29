@@ -193,6 +193,7 @@ export interface BootstrapSettings {
   strm_url_template: string;
   min_video_size_mb?: string;
   video_extensions?: string;
+  subtitle_extensions?: string;
   emby_url: string;
   emby_delete_mappings?: string;
   emby_delete_mode?: 'off' | 'cloud';

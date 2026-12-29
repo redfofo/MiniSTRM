@@ -401,7 +401,7 @@ func buildLifeSyncGroups(items []LifeSyncItem) (grouped []*lifeSyncGroup, standa
 	grouped = make([]*lifeSyncGroup, 0, len(groupKeys))
 	for _, k := range groupKeys {
 		g := byKey[k]
-		if len(g.entries) < 2 {
+		if len(g.entries) < 2 && !isSingleEpisodeGroup(g) {
 			standalone = append(standalone, g.entries[0])
 			continue
 		}
@@ -427,6 +427,14 @@ func buildLifeSyncGroups(items []LifeSyncItem) (grouped []*lifeSyncGroup, standa
 		return standalone[i].path < standalone[j].path
 	})
 	return grouped, standalone
+}
+
+func isSingleEpisodeGroup(g *lifeSyncGroup) bool {
+	if g == nil || len(g.entries) != 1 || g.kind != MediaKindShow {
+		return false
+	}
+	p := g.entries[0].parsed
+	return strings.TrimSpace(p.Title) != "" && p.HasSeason && p.HasEpisode
 }
 
 func sortLifeSyncEntries(entries []lifeSyncEntry, kind MediaKind) {

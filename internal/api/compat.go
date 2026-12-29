@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"ministrm/internal/config"
 	"ministrm/internal/notify"
 	"ministrm/internal/pan115"
 	"ministrm/internal/strm"
@@ -130,7 +131,11 @@ FROM media_files ORDER BY updated_at DESC LIMIT 100`); err == nil {
 	}
 	videoExts := s.loadSetting(r, "video_extensions")
 	if videoExts == "" {
-		videoExts = ".mkv,.mp4,.avi,.mov,.wmv,.flv,.m4v,.ts,.m2ts,.mpg,.mpeg,.webm,.iso,.rmvb"
+		videoExts = strings.Join(config.DefaultVideoExts, ",")
+	}
+	subtitleExts := s.loadSetting(r, "subtitle_extensions")
+	if subtitleExts == "" {
+		subtitleExts = strings.Join(config.DefaultSubtitleExts, ",")
 	}
 	settingOr := func(key, fallback string) string {
 		if v := s.loadSetting(r, key); v != "" {
@@ -157,7 +162,7 @@ FROM media_files ORDER BY updated_at DESC LIMIT 100`); err == nil {
 
 	running, last := s.sync.Status()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version":               "0.1.5",
+		"version":               "0.1.6",
 		"accounts":                       accounts,
 		"emby_bindings":                  bindings,
 		"qr_clients":                     qrClients,
@@ -170,6 +175,7 @@ FROM media_files ORDER BY updated_at DESC LIMIT 100`); err == nil {
 			"strm_url_template":               strmTemplate,
 			"min_video_size_mb":               minVideoMB,
 			"video_extensions":                videoExts,
+			"subtitle_extensions":             subtitleExts,
 			"emby_url":                        s.cfg.EmbyUpstream,
 			"emby_delete_mappings":            embyMappings,
 			"emby_delete_mode":                embyDeleteMode,
@@ -301,7 +307,7 @@ func (s *Server) handleLogsDownload(w http.ResponseWriter, _ *http.Request) {
 	mw, err := zw.Create("meta.json")
 	if err == nil {
 		meta, _ := json.Marshal(map[string]any{
-			"version":      "0.1.5",
+			"version":      "0.1.6",
 			"exported_at":  time.Now().UTC().Format(time.RFC3339),
 			"runtime":      "go",
 		})

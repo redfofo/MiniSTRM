@@ -139,6 +139,7 @@ func main() {
 	savedSTRMTemplate := ""
 	savedEmbyMappings := ""
 	savedVideoExts := ""
+	savedSubtitleExts := ""
 	var savedMinVideoMB int64
 	if rows, rerr := db.Query(ctx, `SELECT key, value FROM app_settings`); rerr == nil {
 		for rows.Next() {
@@ -159,6 +160,8 @@ func main() {
 					savedSTRMTemplate = strings.TrimSpace(v)
 				case "video_extensions":
 					savedVideoExts = strings.TrimSpace(v)
+				case "subtitle_extensions":
+					savedSubtitleExts = strings.TrimSpace(v)
 				case "min_video_size_mb":
 					if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && n >= 0 {
 						savedMinVideoMB = n
@@ -274,6 +277,9 @@ func main() {
 	sy.SetEmbyClient(embyCli)
 	if savedVideoExts != "" || savedMinVideoMB > 0 {
 		sy.SetVideoFilter(savedVideoExts, savedMinVideoMB)
+	}
+	if savedSubtitleExts != "" {
+		sy.SetSubtitleExtensions(savedSubtitleExts)
 	}
 	notifyHTTP, err := outbound.NewClient(cfg, true)
 	if err != nil {

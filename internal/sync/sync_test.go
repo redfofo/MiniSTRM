@@ -852,3 +852,162 @@ func TestIncrementalEmptyPollNotPersisted(t *testing.T) {
 		t.Fatalf("expected 0 persisted sync_runs for empty incremental poll, got %d err=%v", count, err)
 	}
 }
+
+func TestLocalSTRMDirForPath(t *testing.T) {
+	base := filepath.Join(t.TempDir(), "strm")
+	got := localSTRMDirForPath(base, "/media", "/media/tv/国产剧/新聊斋 (2026) {tmdb-284200}/Season 1/新聊斋.S01E32.mkv")
+	want := filepath.Join(base, "tv", "国产剧", "新聊斋 (2026) {tmdb-284200}", "Season 1")
+	if got != want {
+		t.Fatalf("localSTRMDirForPath() = %q, want %q", got, want)
+	}
+}
+
+func TestLifeSyncSkipsSelfUploadedAndHandlesManualRename(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	strmDir := filepath.Join(tmp, "strm")
+
+	db, err := database.Open(filepath.Join(tmp, "ministrm.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Initialize(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := database.UTCNow()
+	_, _ = db.Exec(ctx,
+		`INSERT INTO accounts(name, client_type, cookie_path, role, enabled, created_at, updated_at) VALUES('Main','web','UID=1','main',1,?,?)`,
+		now, now,
+	)
+	_, _ = db.Exec(ctx,
+		`INSERT INTO life_event_rules(name, remote_path, remote_folder_id, local_dir, enabled, created_at, updated_at) VALUES('media','/media','100',?,1,?,?)`,
+		strmDir, now, now,
+	)
+	_, _ = db.Exec(ctx,
+		`INSERT INTO event_cursors(account_id, pan115_uid, last_event_id, last_event_time, last_full_at, updated_at) VALUES(1,'',1,1,'',?)`,
+		now,
+	)
+
+	cfg := config.Config{STRMDir: strmDir, STRMBaseURL: "http://127.0.0.1:8090"}
+	lc := lifecycle.NewService(cfg, db)
+	uploaded := pan115.PanFile{
+		FileID:     "u1",
+		ParentID:   "200",
+		Name:       "Show.S01E01.mkv",
+		PickCode:   "pcu1",
+		Size:       1024,
+		SHA1:       "AAA",
+		ModifiedAt: 1700000000,
+		Path:       "/media/tv/Show (2026)/Season 1/Show.S01E01.mkv",
+	}
+	if created, _, err := lc.UpsertMediaAndSTRMTo(ctx, 1, uploaded, "upload", strmDir, "overwrite", "/media"); err != nil || !created {
+		t.Fatalf("seed uploaded media failed: created=%v err=%v", created, err)
+	}
+
+	var getInfoCalls atomic.Int32
+	var curEvents []map[string]any
+	var curName = "Show.S01E01.mkv"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/behavior/detail":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state": true,
+				"data":  map[string]any{"count": len(curEvents), "list": curEvents},
+			})
+		case "/files/get_info":
+			getInfoCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state": true,
+				"data": map[string]any{
+					"file_id":   "u1",
+					"file_name": curName,
+					"pick_code": "pcu1",
+					"size_byte": 1024,
+					"sha1":      "AAA",
+					"paths": []any{
+						map[string]any{"file_id": "0", "file_name": "根目录"},
+						map[string]any{"file_id": "100", "file_name": "media"},
+						map[string]any{"file_id": "150", "file_name": "tv"},
+						map[string]any{"file_id": "200", "file_name": "Season 1"},
+					},
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	svc := NewService(cfg, db, lc, func(cookie string) *pan115.Client {
+		return pan115.NewClient(cookie, pan115.WithEndpoints(pan115.Endpoints{WebAPI: srv.URL, ProAPI: srv.URL}))
+	}, nil)
+
+	// 1. Upload life event for self-uploaded file is skipped; ancestors are silently backfilled.
+	curEvents = []map[string]any{
+		{"id": 10, "type": 2, "file_id": "u1", "file_name": "Show.S01E01.mkv", "update_time": 100},
+	}
+	res, err := svc.Run(ctx, "incremental")
+	if err != nil {
+		t.Fatalf("incremental run 1 failed: %v", err)
+	}
+	if res.Created != 0 || res.Updated != 0 || res.Deleted != 0 || res.Skipped != 1 {
+		t.Fatalf("expected self-upload skipped (0/0/0/1), got created=%d updated=%d deleted=%d skipped=%d", res.Created, res.Updated, res.Deleted, res.Skipped)
+	}
+	if getInfoCalls.Load() != 1 {
+		t.Fatalf("expected 1 silent GetFile call to backfill ancestors, got %d", getInfoCalls.Load())
+	}
+	var ancCnt int
+	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM file_ancestors WHERE account_id=1 AND file_id='u1'`).Scan(&ancCnt); err != nil || ancCnt != 3 {
+		t.Fatalf("expected 3 backfilled ancestors, got %d err=%v", ancCnt, err)
+	}
+
+	// 2. Second upload life event skips GetFile completely now that ancestors exist.
+	curEvents = []map[string]any{
+		{"id": 11, "type": 2, "file_id": "u1", "file_name": "Show.S01E01.mkv", "update_time": 101},
+	}
+	res, err = svc.Run(ctx, "incremental")
+	if err != nil {
+		t.Fatalf("incremental run 2 failed: %v", err)
+	}
+	if res.Created != 0 || res.Updated != 0 || res.Skipped != 1 {
+		t.Fatalf("expected second self-upload skipped, got created=%d updated=%d skipped=%d", res.Created, res.Updated, res.Skipped)
+	}
+	if getInfoCalls.Load() != 1 {
+		t.Fatalf("expected GetFile skipped when ancestors already exist, got %d calls", getInfoCalls.Load())
+	}
+
+	// 3. Manual file_rename (type 24) on the same self-uploaded file IS processed and labeled 重命名.
+	curName = "Show.S01E01.REPACK.mkv"
+	curEvents = []map[string]any{
+		{"id": 12, "type": 24, "file_id": "u1", "file_name": curName, "update_time": 102},
+	}
+	res, err = svc.Run(ctx, "incremental")
+	if err != nil {
+		t.Fatalf("incremental run 3 failed: %v", err)
+	}
+	if res.Updated != 1 {
+		t.Fatalf("expected manual file_rename to update STRM (updated=1), got updated=%d skipped=%d", res.Updated, res.Skipped)
+	}
+	if got := lifeSyncUpdateAction("file_rename"); got != "重命名" {
+		t.Fatalf("lifeSyncUpdateAction(file_rename) = %q, want 重命名", got)
+	}
+}
+
+func TestSubtitleExtensionsConfigurable(t *testing.T) {
+	svc := NewService(config.Config{}, nil, nil, nil, nil)
+	if !svc.isEligibleSubtitle("a.srt", 10) || !svc.isEligibleSubtitle("a.vtt", 10) {
+		t.Fatal("expected default subtitle extensions to allow .srt and .vtt")
+	}
+	svc.SetSubtitleExtensions(".srt, ass")
+	if !svc.isEligibleSubtitle("a.srt", 10) || !svc.isEligibleSubtitle("a.ASS", 10) {
+		t.Fatal("expected configured subtitle extensions to allow .srt and .ass")
+	}
+	if svc.isEligibleSubtitle("a.vtt", 10) {
+		t.Fatal("expected .vtt rejected when not in configured subtitle extensions")
+	}
+	svc.SetSubtitleExtensions("")
+	if !svc.isEligibleSubtitle("a.vtt", 10) {
+		t.Fatal("expected empty subtitle extension setting to fall back to defaults")
+	}
+}

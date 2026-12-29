@@ -129,8 +129,25 @@ func (s *Service) UpsertMediaAndSTRMTo(
 		return false, false, err
 	}
 
-	// Compare content-affecting metadata so local-vs-cloud ModifiedAt differences (e.g. life-event
-	// sync following a fresh upload) do not rewrite identical STRM files or report false updates.
+	// Compare content-affecting metadata so local-vs-cloud ModifiedAt differences or omitted
+	// cloud fields (e.g. life-event sync following a fresh upload) do not rewrite identical STRM
+	// files or report false updates.
+	if exists {
+		if item.PickCode == "" && existingPick != "" {
+			item.PickCode = existingPick
+		}
+		if item.ParentID == "" && existingParent != "" {
+			item.ParentID = existingParent
+		}
+		if item.Size <= 0 && existingSize > 0 {
+			item.Size = existingSize
+		}
+		if item.SHA1 == "" && existingSHA1 != "" {
+			item.SHA1 = existingSHA1
+		}
+		urlContent = strm.RenderPlaybackURL(s.STRMTemplate(), baseURL, item.FileID, item.PickCode, remotePath, encodeContent)
+		fp = strm.MediaFingerprint(item)
+	}
 	metaChanged := !exists ||
 		existingSTRM != strmPath ||
 		existingPick != item.PickCode ||

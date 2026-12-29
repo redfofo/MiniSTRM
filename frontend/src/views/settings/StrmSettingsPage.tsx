@@ -21,6 +21,7 @@ export default function StrmSettingsPage() {
   const [strmEncoded, setStrmEncoded] = useState(false);
   const [minVideoMB, setMinVideoMB] = useState('0');
   const [videoExts, setVideoExts] = useState('');
+  const [subtitleExts, setSubtitleExts] = useState('');
   const [saving, setSaving] = useState(false);
   const [rewriting, setRewriting] = useState(false);
 
@@ -33,6 +34,7 @@ export default function StrmSettingsPage() {
       setStrmEncoded(Boolean(s.strm_content_encoded));
       setMinVideoMB(s.min_video_size_mb || '0');
       setVideoExts(s.video_extensions || '');
+      setSubtitleExts(s.subtitle_extensions || '');
     }
   }, [bootstrap.data?.settings]);
 
@@ -47,6 +49,7 @@ export default function StrmSettingsPage() {
         strm_content_encoded: strmEncoded,
         min_video_size_mb: Number(minVideoMB) || 0,
         video_extensions: videoExts.trim(),
+        subtitle_extensions: subtitleExts.trim(),
       });
       toast.success('已保存');
       await queryClient.invalidateQueries({ queryKey: ['bootstrap'] });
@@ -127,6 +130,19 @@ export default function StrmSettingsPage() {
               </Label>
               <Input id="strm-exts" value={videoExts} onChange={(e) => setVideoExts(e.target.value)} className="font-mono text-xs" />
             </div>
+          </div>
+          <div className="flex flex-col gap-1.5">
+            <Label htmlFor="strm-sub-exts" className="flex items-center gap-1.5">
+              字幕后缀
+              <InfoTip content="逗号分隔，留空则使用默认列表（.srt,.ass,.ssa,.sub,.idx,.vtt,.sup,.lrc）。" />
+            </Label>
+            <Input
+              id="strm-sub-exts"
+              placeholder=".srt,.ass,.ssa,.sub,.idx,.vtt,.sup,.lrc"
+              value={subtitleExts}
+              onChange={(e) => setSubtitleExts(e.target.value)}
+              className="font-mono text-xs"
+            />
           </div>
         </Section>
 

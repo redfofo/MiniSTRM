@@ -86,6 +86,11 @@ var DefaultVideoExts = []string{
 	".mkv", ".mp4", ".avi", ".mov", ".wmv", ".flv", ".m4v", ".ts", ".m2ts", ".mpg", ".mpeg", ".webm", ".iso", ".rmvb",
 }
 
+// DefaultSubtitleExts matches the companion subtitle extensions MiniSTRM downloads alongside STRM files.
+var DefaultSubtitleExts = []string{
+	".srt", ".ass", ".ssa", ".sub", ".idx", ".vtt", ".sup", ".lrc",
+}
+
 // Load reads settings from environment variables with safe MiniSTRM defaults.
 func Load() (Config, error) {
 	configDir := envOr("CONFIG_DIR", "./config")

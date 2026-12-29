@@ -94,6 +94,26 @@ func TestUpsertMediaIgnoresModifiedAtOnlyDiffAndBackfillsAncestors(t *testing.T)
 		t.Fatalf("expected modified_at synced to cloud value 1700000037, got %d", savedMtime)
 	}
 
+	// Cloud get_info omitting SHA1, Size, PickCode, or ParentID must not trigger a false update or wipe DB values.
+	sparseCloud := pan115.PanFile{
+		FileID:     "f1",
+		Name:       "Show.S01E26.1080p.mkv",
+		ModifiedAt: 1700000055,
+		Path:       "/media/anime/Show (2024)/Season 1/Show.S01E26.1080p.mkv",
+	}
+	created, updated, err = svc.UpsertMediaAndSTRMTo(ctx, 1, sparseCloud, "run-inc2", strmDir, "overwrite", "/media")
+	if err != nil || created || updated {
+		t.Fatalf("expected no-op on sparse cloud metadata, got created=%v updated=%v err=%v", created, updated, err)
+	}
+	var savedPick, savedSHA1, savedParent string
+	var savedSize int64
+	if err := db.QueryRow(ctx, `SELECT pick_code, sha1, parent_id, size FROM media_files WHERE account_id=1 AND file_id='f1'`).Scan(&savedPick, &savedSHA1, &savedParent, &savedSize); err != nil {
+		t.Fatal(err)
+	}
+	if savedPick != "pc1" || savedSHA1 != "ABCDEF123456" || savedParent != "p1" || savedSize != 981300000 {
+		t.Fatalf("expected existing metadata preserved, got pick=%q sha1=%q parent=%q size=%d", savedPick, savedSHA1, savedParent, savedSize)
+	}
+
 	// Re-uploading or touching the same file without AncestorIDs must not wipe existing ancestors.
 	noAnc := uploaded
 	noAnc.ModifiedAt = 1700000099

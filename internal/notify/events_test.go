@@ -69,8 +69,29 @@ func TestFormatNewAlertMessagesAndNoiseFiltering(t *testing.T) {
 	if !strings.Contains(ls, "115 生活事件联动") || !strings.Contains(ls, "新增 1 / 更新 1 / 删除 1") || !strings.Contains(ls, "定向刷新") {
 		t.Fatalf("unexpected life sync message: %s", ls)
 	}
-	if !strings.Contains(ls, "<code>/tv/New.S01E01.mkv</code>") {
-		t.Fatalf("expected standalone life sync path wrapped in <code>, got: %s", ls)
+	for _, want := range []string{
+		"➕ [新增] <b>New</b>",
+		"<code>S01E01</code>",
+		"✏️ [重命名] <b>Renamed</b>",
+		"<code>S01E02</code>",
+		"🗑 [删除] <b>Old</b>",
+		"<code>S01E03</code>",
+	} {
+		if !strings.Contains(ls, want) {
+			t.Fatalf("expected structured single-episode show %q, got:\n%s", want, ls)
+		}
+	}
+
+	// Truly standalone items (error/detail/unparsed) still wrap raw path in <code>.
+	standaloneMsg := FormatLifeSyncMessage([]LifeSyncEvent{
+		{
+			Failed: 1,
+			Items:  []LifeSyncItem{{Action: "失败", Path: "/tv/Bad.S01E01.mkv", Error: "disk full"}},
+			OccurredAt: now,
+		},
+	})
+	if !strings.Contains(standaloneMsg, "<code>/tv/Bad.S01E01.mkv</code>") || !strings.Contains(standaloneMsg, "disk full") {
+		t.Fatalf("expected standalone life sync path wrapped in <code>, got: %s", standaloneMsg)
 	}
 
 	// S2: grouped show episodes are sorted ascending, collapsed, leading slash normalized, and /Season protected by <code>.

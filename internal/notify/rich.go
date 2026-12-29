@@ -557,14 +557,10 @@ func FormatLifeSyncRichMessage(events []LifeSyncEvent) string {
 
 	// Mixed groups + standalone items -> summary table + compact change table + collapsed details.
 	var sumRows []string
-	statsSummary := strings.Join(stats, " / ")
-	if statsSummary == "" {
-		statsSummary = fmt.Sprintf("%d 项", len(items))
-	}
 	if embyLabel != "" {
-		sumRows = append(sumRows, richKVRow("变更", html.EscapeString(statsSummary), "Emby", html.EscapeString(embyLabel)))
-	} else {
-		sumRows = append(sumRows, richSpanRow("变更", "<b>"+html.EscapeString(statsSummary)+"</b>"))
+		sumRows = append(sumRows, richSpanRow("Emby", "<b>"+html.EscapeString(embyLabel)+"</b>"))
+	} else if len(stats) == 0 {
+		sumRows = append(sumRows, richSpanRow("变更", "<b>"+html.EscapeString(fmt.Sprintf("%d 项", len(items)))+"</b>"))
 	}
 	sumRows = append(sumRows, richSpanRow("时间", "<code>"+richTime(latest)+"</code>"))
 	b.WriteString(richTable(sumRows...))
@@ -617,6 +613,7 @@ func FormatLifeSyncRichMessage(events []LifeSyncEvent) string {
 		detailBlocks = append(detailBlocks, "<b>"+html.EscapeString(g.action+" · "+displayTitle(g.title, g.year))+"</b>"+richTable(detRows...))
 	}
 
+	var standalonePaths []string
 	for _, e := range standalone {
 		if rowCount >= maxRichSummaryItemRows {
 			break
@@ -634,8 +631,29 @@ func FormatLifeSyncRichMessage(events []LifeSyncEvent) string {
 		bodyRows = append(bodyRows, richRow(html.EscapeString(it.Action), "<code>"+html.EscapeString(shortenText(name, 72))+"</code>", "1"))
 		rowCount++
 		if e.path != "" {
-			detailBlocks = append(detailBlocks, "<code>"+html.EscapeString(shortenText(e.path, 160))+"</code>")
+			standalonePaths = append(standalonePaths, richRow(html.EscapeString(it.Action), "<code>"+html.EscapeString(shortenText(e.path, 160))+"</code>"))
 		}
+	}
+	if len(standalonePaths) > 0 {
+		detRows := append([]string{richHeaderRow("动作", "路径")}, standalonePaths...)
+		detailBlocks = append(detailBlocks, "<b>其他明细</b>"+richTable(detRows...))
+	}
+
+	if len(embyDirSet) > 0 {
+		embyDirs := make([]string, 0, len(embyDirSet))
+		for d := range embyDirSet {
+			embyDirs = append(embyDirs, d)
+		}
+		sort.Strings(embyDirs)
+		dirLimit := min(len(embyDirs), maxRichDetailRows)
+		dirRows := make([]string, 0, dirLimit+1)
+		for _, d := range embyDirs[:dirLimit] {
+			dirRows = append(dirRows, richRow("<code>"+html.EscapeString(shortenText(d, 160))+"</code>"))
+		}
+		if len(embyDirs) > dirLimit {
+			dirRows = append(dirRows, fmt.Sprintf("<tr><td><i>… 其余 %d 个目录已省略</i></td></tr>", len(embyDirs)-dirLimit))
+		}
+		detailBlocks = append(detailBlocks, "<b>Emby 刷新目录</b>"+richTable(dirRows...))
 	}
 
 	totalRows := len(grouped) + len(standalone)

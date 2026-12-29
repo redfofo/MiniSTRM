@@ -671,6 +671,7 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 		"strm_url_template":               true,
 		"min_video_size_mb":               true,
 		"video_extensions":                true,
+		"subtitle_extensions":             true,
 		"emby_url":                        true,
 		"emby_api_key":                    true,
 		"emby_delete_mappings":            true,
@@ -940,6 +941,7 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated
 			minMB = n
 		}
 		s.sync.SetVideoFilter(rawExts, minMB)
+		s.sync.SetSubtitleExtensions(s.loadSetting(r, "subtitle_extensions"))
 		s.sync.SetScheduleConfig(s.cfg.SyncEnabled, s.cfg.SyncInterval)
 	}
 	if s.lifecycle != nil {

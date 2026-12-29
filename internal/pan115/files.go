@@ -34,7 +34,10 @@ func NormalizeFile(raw map[string]any, fallbackParentID string) PanFile {
 	}
 	name := asString(firstNonNil(raw["n"], raw["file_name"], raw["name"], raw["fn"]))
 	pickCode := asString(firstNonNil(raw["pc"], raw["pick_code"], raw["pickcode"]))
-	size := asInt64(firstNonNil(raw["s"], raw["size"], raw["fs"], raw["file_size"]))
+	size := asInt64(firstNonNil(raw["s"], raw["size_byte"], raw["file_size"], raw["fs"], raw["size"]))
+	if size == 0 {
+		size = asInt64(firstNonNil(raw["size"], raw["fs"]))
+	}
 	sha1 := strings.ToUpper(asString(firstNonNil(raw["sha"], raw["sha1"], raw["file_sha1"])))
 	modified := asInt64(firstNonNil(raw["te"], raw["t"], raw["upt"], raw["modified_at"], raw["user_ptime"]))
 	return PanFile{
