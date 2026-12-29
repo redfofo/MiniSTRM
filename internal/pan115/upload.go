@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -310,7 +311,7 @@ func (c *Client) fetchOSSCredentials(ctx context.Context) (OSSCredentials, error
 // and falling back to Aliyun OSS multipart upload when the file is not yet on 115.
 func (c *Client) UploadFile(ctx context.Context, localPath, parentID, remoteName string, opts UploadOptions) (UploadResult, error) {
 	res, err := c.uploadFileOnce(ctx, localPath, parentID, remoteName, opts)
-	if err != nil && c.shouldFallback(ctx) {
+	if err != nil && !isLocalFileError(err) && c.shouldFallback(ctx) {
 		fbRes, fbErr := c.fallback.UploadFile(ctx, localPath, parentID, remoteName, opts)
 		if fbErr == nil {
 			return fbRes, nil
@@ -318,6 +319,36 @@ func (c *Client) UploadFile(ctx context.Context, localPath, parentID, remoteName
 		return UploadResult{}, fmt.Errorf("%w (fallback failed: %v)", err, fbErr)
 	}
 	return res, err
+}
+
+func isLocalFileError(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission)
+}
+
+type ossErrorXML struct {
+	Code    string `xml:"Code"`
+	Message string `xml:"Message"`
+}
+
+func formatOSSError(prefix string, body []byte) string {
+	trimmed := strings.TrimSpace(string(body))
+	if trimmed == "" {
+		return prefix
+	}
+	var xe ossErrorXML
+	if xml.Unmarshal(body, &xe) == nil && (xe.Code != "" || xe.Message != "") {
+		if xe.Code != "" && xe.Message != "" {
+			return fmt.Sprintf("%s [%s]: %s", prefix, xe.Code, xe.Message)
+		}
+		if xe.Code != "" {
+			return fmt.Sprintf("%s [%s]", prefix, xe.Code)
+		}
+		return fmt.Sprintf("%s: %s", prefix, xe.Message)
+	}
+	if len(trimmed) > 200 {
+		trimmed = trimmed[:200] + "..."
+	}
+	return fmt.Sprintf("%s: %s", prefix, trimmed)
 }
 
 func (c *Client) uploadFileOnce(ctx context.Context, localPath, parentID, remoteName string, opts UploadOptions) (UploadResult, error) {
@@ -434,7 +465,8 @@ func (c *Client) uploadOSSMultipart(
 	object := initRes.Object
 	uploadID := ""
 	completed := map[int]string{}
-	if opts.Resume != nil && opts.Resume.UploadID != "" && opts.Resume.Bucket != "" && opts.Resume.Object != "" {
+	if opts.Resume != nil && opts.Resume.UploadID != "" && opts.Resume.Bucket != "" && opts.Resume.Object != "" &&
+		opts.Resume.Bucket == initRes.Bucket && opts.Resume.Object == initRes.Object {
 		uploadID = opts.Resume.UploadID
 		bucket = opts.Resume.Bucket
 		object = opts.Resume.Object
@@ -462,7 +494,7 @@ func (c *Client) uploadOSSMultipart(
 			return nil, err
 		}
 		if initResp.StatusCode >= 400 {
-			return nil, &HTTPError{Code: initResp.StatusCode, Message: "OSS init multipart failed"}
+			return nil, &HTTPError{Code: initResp.StatusCode, Message: formatOSSError("OSS init multipart failed", initBody)}
 		}
 		var initXML ossInitResult
 		if err := xml.Unmarshal(initBody, &initXML); err != nil || initXML.UploadID == "" {
@@ -535,13 +567,14 @@ func (c *Client) uploadOSSMultipart(
 				partErr = err
 			} else {
 				etag = partResp.Header.Get("ETag")
+				errBody, _ := io.ReadAll(io.LimitReader(partResp.Body, 4096))
 				_, _ = io.Copy(io.Discard, partResp.Body)
 				_ = partResp.Body.Close()
 				if partResp.StatusCode < 400 {
 					partErr = nil
 					break
 				}
-				partErr = &HTTPError{Code: partResp.StatusCode, Message: fmt.Sprintf("OSS upload part %d failed", partNum)}
+				partErr = &HTTPError{Code: partResp.StatusCode, Message: formatOSSError(fmt.Sprintf("OSS upload part %d failed", partNum), errBody)}
 				if partResp.StatusCode < 500 && partResp.StatusCode != http.StatusTooManyRequests {
 					return nil, partErr
 				}
@@ -601,7 +634,7 @@ func (c *Client) uploadOSSMultipart(
 		return nil, err
 	}
 	if doneResp.StatusCode >= 400 {
-		return nil, &HTTPError{Code: doneResp.StatusCode, Message: "OSS complete multipart failed"}
+		return nil, &HTTPError{Code: doneResp.StatusCode, Message: formatOSSError("OSS complete multipart failed", doneBody)}
 	}
 	var cb map[string]any
 	if len(doneBody) > 0 && doneBody[0] == '{' {

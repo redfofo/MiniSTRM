@@ -137,9 +137,14 @@ func (db *DB) Initialize(ctx context.Context) error {
 		`ALTER TABLE upload_jobs ADD COLUMN upload_mode TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE upload_jobs ADD COLUMN completed_at TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE playback_records ADD COLUMN resolve_ms INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE sync_runs ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0`,
 	} {
 		_, _ = db.sqlDB.ExecContext(ctx, ddl)
 	}
+	// Remove historical no-op incremental polls so sync history only holds meaningful runs.
+	_, _ = db.sqlDB.ExecContext(ctx,
+		`DELETE FROM sync_runs WHERE mode='incremental' AND status='completed' AND scanned=0 AND created=0 AND updated=0 AND skipped=0 AND deleted=0 AND failed=0`,
+	)
 	return nil
 }
 
@@ -347,6 +352,7 @@ CREATE TABLE IF NOT EXISTS sync_runs (
     created INTEGER NOT NULL DEFAULT 0,
     updated INTEGER NOT NULL DEFAULT 0,
     skipped INTEGER NOT NULL DEFAULT 0,
+    deleted INTEGER NOT NULL DEFAULT 0,
     failed INTEGER NOT NULL DEFAULT 0,
     pending INTEGER NOT NULL DEFAULT 0,
     started_at TEXT NOT NULL,

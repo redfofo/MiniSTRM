@@ -136,7 +136,7 @@ func (c *Client) ensureAccessToken(ctx context.Context) (string, error) {
 	if c.refreshTok == "" {
 		return c.accessTok, nil
 	}
-	refreshed, err := RefreshOpenToken(ctx, c.httpClient, c.endpoints.QRAPI, c.refreshTok)
+	refreshed, fromCache, err := refreshOpenTokenShared(ctx, c.httpClient, c.endpoints.QRAPI, c.refreshTok)
 	if err != nil {
 		return "", err
 	}
@@ -145,7 +145,7 @@ func (c *Client) ensureAccessToken(ctx context.Context) (string, error) {
 		c.refreshTok = refreshed.RefreshToken
 	}
 	c.expiresAt = refreshed.ExpiresAt
-	if c.onRefresh != nil {
+	if !fromCache && c.onRefresh != nil {
 		c.onRefresh(c.accessTok, c.refreshTok, c.expiresAt)
 	}
 	return c.accessTok, nil

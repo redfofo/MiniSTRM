@@ -63,7 +63,7 @@ export default function NetworkSettingsPage() {
       <PageHeading title="网络与代理" />
 
       <form onSubmit={save} className="flex flex-col gap-4">
-        <Section id="net-proxy" title="出站代理" tip="仅作用于 115 等外部请求；内网 Emby 直连不受影响。修改后重启容器生效。">
+        <Section id="net-proxy" title="出站代理" tip="仅作用于外部请求，重启生效。">
           <SettingRow label="启用系统代理">
             <Switch checked={proxyEnabled} onCheckedChange={setProxyEnabled} />
           </SettingRow>
@@ -82,7 +82,7 @@ export default function NetworkSettingsPage() {
           </div>
         </Section>
 
-        <Section id="net-misc" title="反代与超时" tip="修改后重启容器生效。">
+        <Section id="net-misc" title="反代与超时" tip="重启生效。">
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="trusted-ips" className="flex items-center gap-1.5">

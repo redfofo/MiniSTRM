@@ -130,8 +130,8 @@ export default function StrmSettingsPage() {
           </div>
         </Section>
 
-        <Section id="strm-tpl" title="内容格式模板" tip="默认不编码；简单格式仅保留文件名，完整格式保留云盘文件路径。">
-          <SettingRow label="默认 URL 编码" tip="仅在模板留空时生效。默认关闭（保留原始中文/空格）。">
+        <Section id="strm-tpl" title="内容格式模板">
+          <SettingRow label="默认 URL 编码" tip="仅在模板留空时生效。">
             <Switch checked={strmEncoded} onCheckedChange={setStrmEncoded} />
           </SettingRow>
           <Input

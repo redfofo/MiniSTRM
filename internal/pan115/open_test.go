@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -268,5 +269,149 @@ func TestUploadFilePreservesFallbackError(t *testing.T) {
 	_, err := cli.UploadFile(context.Background(), localFile, "0", "tiny.mkv", UploadOptions{})
 	if err == nil || !strings.Contains(err.Error(), "open boom") || !strings.Contains(err.Error(), "sig invalid") {
 		t.Fatalf("expected combined primary+fallback error, got: %v", err)
+	}
+}
+
+func TestSharedOpenTokenRefreshDeduplicatesConcurrentClients(t *testing.T) {
+	var refreshCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/open/refreshToken":
+			refreshCalls.Add(1)
+			time.Sleep(40 * time.Millisecond)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state": true,
+				"data": map[string]any{
+					"access_token":  "fresh-access",
+					"refresh_token": "fresh-refresh",
+					"expires_in":    7200,
+				},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	var wg sync.WaitGroup
+	var onRefreshCalls atomic.Int32
+	tokens := make([]string, 5)
+	errs := make([]error, 5)
+	for i := range 5 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			c := NewOpenClient("app", "stale-access", "shared-rt", 1,
+				WithEndpoints(Endpoints{QRAPI: srv.URL}),
+				WithOpenToken("app", "stale-access", "shared-rt", 1, func(a, r string, _ int64) {
+					onRefreshCalls.Add(1)
+				}),
+			)
+			tokens[idx], errs[idx] = c.ensureAccessToken(context.Background())
+		}(i)
+	}
+	wg.Wait()
+
+	for i := range 5 {
+		if errs[i] != nil {
+			t.Fatalf("client %d refresh failed: %v", i, errs[i])
+		}
+		if tokens[i] != "fresh-access" {
+			t.Fatalf("client %d got token %q, want fresh-access", i, tokens[i])
+		}
+	}
+	if got := refreshCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly 1 /open/refreshToken call, got %d", got)
+	}
+	if got := onRefreshCalls.Load(); got != 1 {
+		t.Fatalf("expected onRefresh called once, got %d", got)
+	}
+}
+
+func TestUploadFileSkipsFallbackOnMissingLocalFile(t *testing.T) {
+	var initCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		initCalls.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	ep := Endpoints{ProAPI: srv.URL, UplbAPI: srv.URL}
+	openCli := NewOpenClient("100195135", "tok", "", time.Now().Add(time.Hour).Unix(), WithEndpoints(ep))
+	cookieCli := NewClient("UID=123_A1_1", WithEndpoints(ep))
+	cli := NewStrategyClient(StrategyOpenFirst, cookieCli, openCli)
+
+	missing := filepath.Join(t.TempDir(), "gone.mkv")
+	_, err := cli.UploadFile(context.Background(), missing, "0", "gone.mkv", UploadOptions{})
+	if err == nil {
+		t.Fatal("expected error for missing file")
+	}
+	if strings.Contains(err.Error(), "fallback failed") {
+		t.Fatalf("expected no fallback on missing local file, got: %v", err)
+	}
+	if initCalls.Load() != 0 {
+		t.Fatalf("expected 0 API calls for missing local file, got %d", initCalls.Load())
+	}
+}
+
+func TestUploadOSSCompleteErrorIncludesDetailsAndIgnoresMismatchedResume(t *testing.T) {
+	localFile := filepath.Join(t.TempDir(), "ep.mkv")
+	if err := os.WriteFile(localFile, []byte("hello world"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var ossInitCalls atomic.Int32
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/open/upload/init":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state": true,
+				"data": map[string]any{
+					"status": 1, "bucket": "bkt-new", "object": "obj/new",
+				},
+			})
+		case r.URL.Path == "/open/upload/get_token":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state": true,
+				"data": map[string]any{
+					"endpoint": srvURL + "/oss", "AccessKeyId": "ak", "AccessKeySecret": "sk", "SecurityToken": "st",
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Query().Has("uploads"):
+			ossInitCalls.Add(1)
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = io.WriteString(w, `<InitiateMultipartUploadResult><UploadId>fresh-up-id</UploadId></InitiateMultipartUploadResult>`)
+		case r.Method == http.MethodPut:
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("ETag", `"etag-1"`)
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && r.URL.Query().Get("uploadId") == "fresh-up-id":
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = io.WriteString(w, `<Error><Code>SecurityTokenExpired</Code><Message>token expired</Message></Error>`)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	c := NewOpenClient("app", "tok", "", time.Now().Add(time.Hour).Unix(), WithEndpoints(Endpoints{ProAPI: srv.URL}))
+	_, err := c.UploadFile(context.Background(), localFile, "0", "ep.mkv", UploadOptions{
+		Resume: &UploadResumeState{
+			UploadID:       "old-up-id",
+			Bucket:         "bkt-old",
+			Object:         "obj/old",
+			CompletedParts: map[int]string{1: `"old-etag"`},
+		},
+	})
+	if err == nil {
+		t.Fatal("expected 403 error from complete multipart")
+	}
+	if ossInitCalls.Load() != 1 {
+		t.Fatalf("expected fresh multipart init when resume bucket/object mismatch, got %d", ossInitCalls.Load())
+	}
+	if !strings.Contains(err.Error(), "SecurityTokenExpired") || !strings.Contains(err.Error(), "token expired") {
+		t.Fatalf("expected parsed OSS XML error details, got: %v", err)
 	}
 }

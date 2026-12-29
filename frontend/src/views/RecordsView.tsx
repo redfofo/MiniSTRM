@@ -7,7 +7,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Spinner } from '@/components/ui/spinner';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
-import { api, formatBytes, formatLatency, formatTime } from '../api';
+import { api, formatBytes, formatLatency, formatSyncSummary, formatTime, syncModeLabel, syncStatusLabel } from '../api';
 import { queryClient } from '../query';
 import { UploadProgressCard, useActivity } from '../components/ActivityCards';
 import { EmptyState, LinesSkeleton, PageHeading, Section } from '../components/common';
@@ -158,12 +158,12 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
                       <Badge variant={run.status === 'failed' ? 'destructive' : run.status === 'completed' ? 'secondary' : 'outline'}>
-                        {run.status}
+                        {syncStatusLabel(run.status)}
                       </Badge>
-                      <span>{run.mode}</span>
+                      <span>{syncModeLabel(run.mode)}</span>
                     </div>
-                    <p className="mt-1 text-xs text-muted-foreground">
-                      扫描 {run.scanned} · 新增 {run.created} · 更新 {run.updated} · 跳过 {run.skipped} · 失败 {run.failed}
+                    <p className="mt-1 text-xs text-muted-foreground tabular-nums">
+                      {formatSyncSummary(run)}
                     </p>
                     {run.message && <p className="mt-1 text-xs text-destructive [overflow-wrap:anywhere]">{run.message}</p>}
                   </div>
@@ -215,14 +215,14 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
           {uploadStats && (
             <div className="mb-3 grid grid-cols-2 gap-2 rounded-lg border bg-muted/30 p-3 sm:grid-cols-4">
               <div>
-                <div className="text-[11px] text-muted-foreground">今日秒传（{uploadStats.date}）</div>
+                <div className="text-[11px] text-muted-foreground">今日秒传</div>
                 <div className="mt-0.5 flex items-center gap-1 font-mono text-sm font-semibold tabular-nums">
                   <Zap className="size-3.5 text-amber-500" />
                   {uploadStats.today_rapid}
                 </div>
               </div>
               <div>
-                <div className="text-[11px] text-muted-foreground">今日上传（{uploadStats.date}）</div>
+                <div className="text-[11px] text-muted-foreground">今日上传</div>
                 <div className="mt-0.5 flex items-center gap-1 font-mono text-sm font-semibold tabular-nums">
                   <Upload className="size-3.5 text-sky-500" />
                   {uploadStats.today_upload}
@@ -321,7 +321,7 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
       )}
 
       {tab === 'media' && (
-        <Section id="records-media" title="媒体文件索引" tip="展示最近更新的 100 条媒体记录。">
+        <Section id="records-media" title="媒体文件索引">
           {bootstrap.isLoading ? (
             <LinesSkeleton />
           ) : !filteredMedia.length ? (

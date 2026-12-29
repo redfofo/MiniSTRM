@@ -135,7 +135,7 @@ export default function Pan115SettingsPage() {
       <PageHeading title="115 与上传" />
 
       <form onSubmit={save} className="flex flex-col gap-4">
-        <Section id="p115-strategy" title="接口策略" tip="优先策略在主通道失败时自动回退到备用通道，保存后立即生效。">
+        <Section id="p115-strategy" title="接口策略" tip="保存后立即生效。">
           <div className="grid gap-3 sm:grid-cols-2">
             {[
               { id: 'st-global', label: '全局默认', value: globalStrategy, set: setGlobalStrategy },
@@ -169,8 +169,8 @@ export default function Pan115SettingsPage() {
           </div>
         </Section>
 
-        <Section id="p115-sync" title="同步与上传参数" tip="定时同步与上传参数修改后重启容器生效。">
-          <SettingRow label="后台生活事件监控" tip="开启后仅按间隔拉取 115 生活事件（新增/移动/重命名/删除），不会自动触发全量扫描；监控目录在「上传与 STRM → 生活事件」中配置。">
+        <Section id="p115-sync" title="同步与上传参数" tip="上传参数重启后生效。">
+          <SettingRow label="后台生活事件监控" tip="定时拉取 115 变更，不触发全量扫描。">
             <Switch checked={syncEnabled} onCheckedChange={setSyncEnabled} />
           </SettingRow>
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
@@ -199,11 +199,7 @@ export default function Pan115SettingsPage() {
           </div>
         </Section>
 
-        <Section
-          id="cd2-api"
-          title="CloudDrive2 API 上传"
-          tip="可选通道。保存后立即生效，监控上传规则可选择将文件通过原生 gRPC 流式上传至 CloudDrive2（如挂载了多网盘）。API Token 需勾选创建文件夹、创建文件及写入权限。"
-        >
+        <Section id="cd2-api" title="CloudDrive2 API 上传" tip="保存后立即生效。">
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="cd2-url">CloudDrive2 API 地址</Label>
@@ -238,10 +234,7 @@ export default function Pan115SettingsPage() {
             </div>
           </div>
 
-          <SettingRow
-            label="立即上传（uploadImmediately）"
-            tip="CloudDrive2 1.1.1+ 支持：关闭文件后跳过等待空闲上传槽位并置顶排队，适合需要即时同步的小文件。"
-          >
+          <SettingRow label="立即上传（uploadImmediately）" tip="跳过等待队列，立即开始上传。">
             <Switch checked={cd2Immediate} onCheckedChange={setCD2Immediate} />
           </SettingRow>
 

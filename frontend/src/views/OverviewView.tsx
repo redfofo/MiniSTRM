@@ -1,14 +1,14 @@
 import { useState } from 'react';
 import { Link } from 'react-router';
 import { useQuery } from '@tanstack/react-query';
-import { ArrowRight, Cloud, Cpu, Database, Film, HardDrive, Play, RefreshCw, Server, Trash2, Upload, Zap } from 'lucide-react';
+import { ArrowRight, Cloud, Cpu, Database, Film, Play, RefreshCw, Server, Trash2, Upload, Users, Zap } from 'lucide-react';
 import { toast } from 'sonner';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Spinner } from '@/components/ui/spinner';
 import { cn } from '@/lib/utils';
-import { api, formatBytes, formatDuration, formatTime } from '../api';
+import { api, formatBytes, formatSyncSummary, formatTime, syncModeLabel, syncStatusLabel } from '../api';
 import { queryClient } from '../query';
 import {
   PlaybackSessionCard,
@@ -27,16 +27,6 @@ function UsageBar({ percent }: { percent: number }) {
       <div className={cn('h-full rounded-full transition-all', tone)} style={{ width: `${pct}%` }} />
     </div>
   );
-}
-
-function formatUptime(sec?: number): string {
-  const s = Math.max(0, Math.floor(sec || 0));
-  const d = Math.floor(s / 86400);
-  const h = Math.floor((s % 86400) / 3600);
-  const m = Math.floor((s % 3600) / 60);
-  if (d > 0) return `${d} 天 ${h} 小时`;
-  if (h > 0) return `${h} 小时 ${m} 分钟`;
-  return formatDuration(s);
 }
 
 export default function OverviewView() {
@@ -251,7 +241,7 @@ export default function OverviewView() {
       </div>
 
       {hasLiveActivity && (
-        <Section id="overview-live" title="实时动态" tip="展示正在播放的 Emby 会话、STRM 同步进度及上传任务。">
+        <Section id="overview-live" title="实时动态">
           {sessions.length > 0 && (
             <div className="flex flex-col gap-2">
               <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
@@ -292,61 +282,35 @@ export default function OverviewView() {
       )}
 
       <div className="grid gap-3 sm:gap-4 lg:grid-cols-2">
-        <Section id="overview-runtime" title="服务器资源" tip="展示 MiniSTRM 进程与宿主机/容器的实时资源数据，每 10 秒刷新。">
+        <Section id="overview-runtime" title="服务器资源">
           {!st ? (
-            <LinesSkeleton rows={3} />
+            <LinesSkeleton rows={2} />
           ) : (
             <div className="flex flex-col gap-2.5 sm:gap-3">
-              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 sm:gap-3">
-                <div className="rounded-lg border p-2.5 sm:p-3">
-                  <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                    <Cpu className="size-3.5" /> CPU / 协程
-                  </div>
-                  <div className="mt-1 text-sm font-semibold tabular-nums">
-                    {st.cpu_cores} 核 · {st.goroutines} 协程
-                  </div>
+              <div className="rounded-lg border p-2.5 sm:p-3">
+                <div className="mb-1.5 flex items-center justify-between gap-2 text-xs">
+                  <span className="flex items-center gap-1.5 font-medium">
+                    <Cpu className="size-3.5 text-muted-foreground" />
+                    CPU 占用
+                  </span>
+                  <span className="font-mono text-muted-foreground tabular-nums">
+                    {(st.cpu_percent ?? 0).toFixed(1)}% · {st.cpu_cores} 核
+                  </span>
                 </div>
-                <div className="rounded-lg border p-2.5 sm:p-3">
-                  <div className="text-xs text-muted-foreground">运行时间</div>
-                  <div className="mt-1 text-sm font-semibold tabular-nums">{formatUptime(st.uptime_seconds)}</div>
-                </div>
-                <div className="col-span-2 rounded-lg border p-2.5 sm:col-span-1 sm:p-3">
-                  <div className="text-xs text-muted-foreground">运行环境</div>
-                  <div className="mt-1 truncate font-mono text-xs font-medium">
-                    {st.go_version} · {st.os}/{st.arch}
-                  </div>
-                </div>
+                <UsageBar percent={st.cpu_percent ?? 0} />
               </div>
 
               <div className="rounded-lg border p-2.5 sm:p-3">
-                <div className="mb-1.5 flex items-center justify-between gap-2 text-xs">
+                <div className="flex items-center justify-between gap-2 text-xs">
                   <span className="font-medium">内存占用</span>
-                  <span className="font-mono text-muted-foreground tabular-nums">
-                    {st.memory.host_total > 0
-                      ? `${formatBytes(st.memory.host_used)} / ${formatBytes(st.memory.host_total)} (${st.memory.percent.toFixed(1)}%)`
-                      : `进程 ${formatBytes(st.memory.go_alloc)}`}
+                  <span className="font-mono text-sm font-semibold tabular-nums">
+                    {formatBytes(st.memory.go_rss || st.memory.go_sys || st.memory.go_alloc)}
                   </span>
                 </div>
-                {st.memory.host_total > 0 && <UsageBar percent={st.memory.percent} />}
-                <p className="mt-1.5 text-[11px] text-muted-foreground font-mono">
-                  进程堆内存 {formatBytes(st.memory.go_alloc)} · 系统申请 {formatBytes(st.memory.go_sys)}
+                <p className="mt-1 font-mono text-[11px] text-muted-foreground tabular-nums">
+                  堆 {formatBytes(st.memory.go_alloc)} · 预留 {formatBytes(st.memory.go_sys)}
                 </p>
               </div>
-
-              {st.disks.map((d) => (
-                <div key={d.path} className="rounded-lg border p-2.5 sm:p-3">
-                  <div className="mb-1.5 flex items-center justify-between gap-2 text-xs">
-                    <span className="flex items-center gap-1.5 font-medium font-mono">
-                      <HardDrive className="size-3.5 text-muted-foreground" />
-                      {d.path}
-                    </span>
-                    <span className="font-mono text-muted-foreground tabular-nums">
-                      {formatBytes(d.used)} / {formatBytes(d.total)} ({d.percent.toFixed(1)}%)
-                    </span>
-                  </div>
-                  <UsageBar percent={d.percent} />
-                </div>
-              ))}
             </div>
           )}
         </Section>
@@ -385,8 +349,10 @@ export default function OverviewView() {
               <div className="mt-1 text-base font-semibold tabular-nums sm:text-lg">{st?.counts.strm_rules ?? '—'}</div>
             </div>
             <div className="rounded-lg border p-2.5 sm:p-3">
-              <div className="text-xs text-muted-foreground">启用账号</div>
-              <div className="mt-1 text-base font-semibold tabular-nums sm:text-lg">{st?.counts.accounts ?? data.accounts.length}</div>
+              <div className="flex items-center gap-1 text-xs text-muted-foreground">
+                <Users className="size-3" /> Emby 用户
+              </div>
+              <div className="mt-1 text-base font-semibold tabular-nums sm:text-lg">{emby.data?.user_count ?? '—'}</div>
             </div>
           </div>
 
@@ -452,26 +418,39 @@ export default function OverviewView() {
           }
         >
           {data.runs.length === 0 ? (
-            <EmptyState description="还没有同步记录。" />
+            <EmptyState
+              description={
+                syncStatus?.last_checked_at
+                  ? `暂无变动记录 · 上次检查 ${formatTime(syncStatus.last_checked_at)}`
+                  : '暂无同步记录。'
+              }
+            />
           ) : (
             <div className="flex flex-col gap-2">
               {data.runs.slice(0, 5).map((run, idx) => (
                 <div key={run.id || run.run_id || idx} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border p-3">
-                  <div className="min-w-0">
+                  <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-2 text-sm font-medium">
                       <Badge variant={run.status === 'failed' ? 'destructive' : run.status === 'completed' ? 'secondary' : 'outline'}>
-                        {run.status}
+                        {syncStatusLabel(run.status)}
                       </Badge>
-                      <span>{run.mode}</span>
+                      <span className="truncate">{syncModeLabel(run.mode)}</span>
                     </div>
-                    <p className="mt-1 text-xs text-muted-foreground">
-                      扫描 {run.scanned} · 新增 {run.created} · 更新 {run.updated} · 跳过 {run.skipped}
-                      {run.failed > 0 ? ` · 失败 ${run.failed}` : ''}
+                    <p className="mt-1 text-xs text-muted-foreground tabular-nums">
+                      {formatSyncSummary(run)}
                     </p>
+                    {run.message && (
+                      <p className="mt-1 truncate text-xs text-destructive">{run.message}</p>
+                    )}
                   </div>
-                  <span className="text-xs text-muted-foreground tabular-nums">{formatTime(run.started_at)}</span>
+                  <span className="shrink-0 text-xs text-muted-foreground tabular-nums">{formatTime(run.started_at)}</span>
                 </div>
               ))}
+              {syncStatus?.last_checked_at && (
+                <p className="text-right text-[11px] text-muted-foreground tabular-nums">
+                  上次增量检查 {formatTime(syncStatus.last_checked_at)}
+                </p>
+              )}
             </div>
           )}
         </Section>

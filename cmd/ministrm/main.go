@@ -289,6 +289,7 @@ func main() {
 		BatchSeconds: cfg.TelegramBatchSeconds,
 		Silent:       cfg.TelegramSilent,
 	}, notifyHTTP, logger)
+	sy.SetNotifier(notifier)
 	up := upload.NewService(cfg, db, lc, clientFactory, logger)
 	up.SetEmbyClient(embyCli)
 	up.SetNotifier(notifier)

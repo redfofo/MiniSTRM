@@ -255,6 +255,77 @@ func RefreshOpenToken(ctx context.Context, hc *http.Client, qrBaseURL, refreshTo
 	return postOpenToken(ctx, hc, strings.TrimRight(qrBaseURL, "/")+"/open/refreshToken", form)
 }
 
+type openRefreshKey struct {
+	qrBaseURL    string
+	refreshToken string
+}
+
+type openRefreshFlight struct {
+	done   chan struct{}
+	tokens OpenTokenSet
+	err    error
+}
+
+type openRefreshCoordinator struct {
+	mu       sync.Mutex
+	inFlight map[openRefreshKey]*openRefreshFlight
+	cached   map[openRefreshKey]OpenTokenSet
+}
+
+var sharedOpenRefresher = &openRefreshCoordinator{
+	inFlight: make(map[openRefreshKey]*openRefreshFlight),
+	cached:   make(map[openRefreshKey]OpenTokenSet),
+}
+
+// refreshOpenTokenShared serializes concurrent refreshes of the same (qrBaseURL, refreshToken)
+// across all *Client instances and reuses the fresh token set so 115 does not return 40140117.
+// It returns (tokens, fromCache, err).
+func refreshOpenTokenShared(ctx context.Context, hc *http.Client, qrBaseURL, refreshToken string) (OpenTokenSet, bool, error) {
+	base := strings.TrimRight(strings.TrimSpace(qrBaseURL), "/")
+	if base == "" {
+		base = defaultQRAPI
+	}
+	rt := strings.TrimSpace(refreshToken)
+	key := openRefreshKey{qrBaseURL: base, refreshToken: rt}
+
+	now := time.Now().Unix()
+	sharedOpenRefresher.mu.Lock()
+	for k, v := range sharedOpenRefresher.cached {
+		if v.ExpiresAt > 0 && now >= v.ExpiresAt-60 {
+			delete(sharedOpenRefresher.cached, k)
+		}
+	}
+	if tok, ok := sharedOpenRefresher.cached[key]; ok && (tok.ExpiresAt == 0 || now < tok.ExpiresAt-60) {
+		sharedOpenRefresher.mu.Unlock()
+		return tok, true, nil
+	}
+	if flight, ok := sharedOpenRefresher.inFlight[key]; ok {
+		sharedOpenRefresher.mu.Unlock()
+		select {
+		case <-flight.done:
+			return flight.tokens, flight.err == nil, flight.err
+		case <-ctx.Done():
+			return OpenTokenSet{}, false, ctx.Err()
+		}
+	}
+	flight := &openRefreshFlight{done: make(chan struct{})}
+	sharedOpenRefresher.inFlight[key] = flight
+	sharedOpenRefresher.mu.Unlock()
+
+	tok, err := RefreshOpenToken(ctx, hc, base, rt)
+
+	sharedOpenRefresher.mu.Lock()
+	delete(sharedOpenRefresher.inFlight, key)
+	if err == nil {
+		sharedOpenRefresher.cached[key] = tok
+	}
+	flight.tokens = tok
+	flight.err = err
+	close(flight.done)
+	sharedOpenRefresher.mu.Unlock()
+	return tok, false, err
+}
+
 func postOpenToken(ctx context.Context, hc *http.Client, endpoint string, form url.Values) (OpenTokenSet, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
 	if err != nil {

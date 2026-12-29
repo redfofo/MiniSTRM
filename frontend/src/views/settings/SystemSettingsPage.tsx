@@ -131,7 +131,7 @@ export default function SystemSettingsPage() {
       <Section
         id="sys-password"
         title="修改管理员密码"
-        tip="修改后所有已登录会话会立即失效。"
+        tip="修改后需重新登录。"
         className="scroll-mt-[calc(var(--header-height)+1rem)]"
       >
         <form onSubmit={submitPassword} className="flex max-w-md flex-col gap-3">

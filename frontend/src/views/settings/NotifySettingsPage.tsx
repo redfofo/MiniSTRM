@@ -125,15 +125,8 @@ export default function NotifySettingsPage() {
       </PageHeading>
 
       <form onSubmit={save} className="flex flex-col gap-4">
-        <Section
-          id="tg-bot"
-          title="Telegram Bot"
-          tip="文件上传并成功生成 STRM 后，会以 HTML Rich Message 格式合并推送通知；同一部剧的多个文件（含跨季）会自动合并为一部剧。"
-        >
-          <SettingRow
-            label="启用 Telegram 通知"
-            tip="开启后仅在文件上传完成且对应 STRM 生成成功时推送。保存后立即热生效。"
-          >
+        <Section id="tg-bot" title="Telegram Bot" tip="推送上传/联动异常、Emby 删除联动、生活事件变更与凭据失效告警。">
+          <SettingRow label="启用 Telegram 通知" tip="保存后立即生效。">
             <Switch checked={enabled} onCheckedChange={setEnabled} />
           </SettingRow>
 
@@ -211,11 +204,7 @@ export default function NotifySettingsPage() {
           </div>
         </Section>
 
-        <Section
-          id="tg-batch"
-          title="合并与发送策略"
-          tip="在窗口期内完成的上传 + STRM 文件会合并为一条消息发送，连续上传时最长等待窗口期的 4 倍（最少 60 秒）强制推送一次。"
-        >
+        <Section id="tg-batch" title="合并与发送策略">
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="tg-batch-sec" className="flex items-center gap-1.5">
@@ -233,10 +222,7 @@ export default function NotifySettingsPage() {
             </div>
           </div>
 
-          <SettingRow
-            label="静默发送"
-            tip="开启后消息会正常送达，但 Telegram 客户端不会触发响铃/震动提醒。"
-          >
+          <SettingRow label="静默发送">
             <Switch checked={silent} onCheckedChange={setSilent} />
           </SettingRow>
 

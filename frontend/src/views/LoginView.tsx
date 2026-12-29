@@ -45,7 +45,7 @@ export default function LoginView() {
         <CardTitle id="login-title" role="heading" aria-level={1} className="text-xl font-semibold tracking-tight">
           登录到 MiniSTRM
         </CardTitle>
-        <CardDescription>管理 115 账号策略、上传同步任务与 Emby 直链播放代理。</CardDescription>
+        <CardDescription>115 网盘同步与 Emby 直链播放管理</CardDescription>
       </CardHeader>
       <CardContent>
         <form noValidate aria-busy={submitting} onSubmit={submit} className="flex flex-col gap-4">

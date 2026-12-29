@@ -97,7 +97,7 @@ func TestFrontendStaticBootstrapAndDiagnosticZip(t *testing.T) {
 	recB := httptest.NewRecorder()
 	srv.ServeHTTP(recB, httptest.NewRequest(http.MethodGet, "/api/bootstrap", nil))
 	var boot map[string]any
-	if err := json.Unmarshal(recB.Body.Bytes(), &boot); err != nil || boot["version"] != "0.1.3" {
+	if err := json.Unmarshal(recB.Body.Bytes(), &boot); err != nil || boot["version"] != "0.1.4" {
 		t.Fatalf("unexpected bootstrap payload: %d %s", recB.Code, recB.Body.String())
 	}
 	settingsMap, _ := boot["settings"].(map[string]any)

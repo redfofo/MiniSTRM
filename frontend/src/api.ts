@@ -71,7 +71,40 @@ export interface SyncRunResult {
   elapsed_seconds?: number;
   rate_per_min?: number;
   last_updated_at?: string;
+  last_checked_at?: string;
   message: string;
+}
+
+export function syncStatusLabel(status?: string): string {
+  switch (status) {
+    case 'completed':
+      return '完成';
+    case 'failed':
+      return '失败';
+    case 'running':
+      return '运行中';
+    default:
+      return status || '—';
+  }
+}
+
+export function syncModeLabel(mode?: string): string {
+  if (!mode) return '同步';
+  if (mode === 'incremental') return '增量';
+  if (mode === 'full') return '全量';
+  if (mode.startsWith('rule:')) return `规则 · ${mode.slice(5)}`;
+  return mode;
+}
+
+export function formatSyncSummary(run: Pick<SyncRunResult, 'scanned' | 'created' | 'updated' | 'skipped' | 'deleted' | 'failed'>): string {
+  const parts: string[] = [];
+  if (run.scanned > 0) parts.push(`扫描 ${run.scanned}`);
+  if (run.created > 0) parts.push(`新增 ${run.created}`);
+  if (run.updated > 0) parts.push(`更新 ${run.updated}`);
+  if ((run.deleted ?? 0) > 0) parts.push(`删除 ${run.deleted}`);
+  if (run.skipped > 0) parts.push(`跳过 ${run.skipped}`);
+  if (run.failed > 0) parts.push(`失败 ${run.failed}`);
+  return parts.length > 0 ? parts.join(' · ') : '无变动';
 }
 
 export interface ActiveUpload {
@@ -215,6 +248,7 @@ export interface EmbyStatus {
   available: boolean;
   version: string;
   api_key_valid?: boolean | null;
+  user_count?: number | null;
   item_counts?: {
     MovieCount?: number;
     SeriesCount?: number;
@@ -229,10 +263,12 @@ export interface SystemStats {
   os: string;
   arch: string;
   cpu_cores: number;
+  cpu_percent?: number;
   goroutines: number;
   memory: {
     go_alloc: number;
     go_sys: number;
+    go_rss?: number;
     host_total: number;
     host_used: number;
     host_avail: number;

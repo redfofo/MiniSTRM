@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -14,7 +15,82 @@ import (
 	"ministrm/internal/upload"
 )
 
-var processStartedAt = time.Now()
+var (
+	processStartedAt = time.Now()
+	cpuSampleMu      sync.Mutex
+	lastCPUIdle      uint64
+	lastCPUTotal     uint64
+	hasCPUSample     bool
+)
+
+func readProcStatCPU() (idle, total uint64, ok bool) {
+	f, err := os.Open("/proc/stat")
+	if err != nil {
+		return 0, 0, false
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	if !sc.Scan() {
+		return 0, 0, false
+	}
+	fields := strings.Fields(sc.Text())
+	if len(fields) < 5 || fields[0] != "cpu" {
+		return 0, 0, false
+	}
+	var vals []uint64
+	for _, fld := range fields[1:] {
+		v, err := strconv.ParseUint(fld, 10, 64)
+		if err != nil {
+			return 0, 0, false
+		}
+		vals = append(vals, v)
+		total += v
+	}
+	idle = vals[3]
+	if len(vals) > 4 {
+		idle += vals[4] // iowait
+	}
+	return idle, total, true
+}
+
+func readHostCPUPercent() float64 {
+	cpuSampleMu.Lock()
+	defer cpuSampleMu.Unlock()
+	idle, total, ok := readProcStatCPU()
+	if !ok {
+		return 0
+	}
+	if !hasCPUSample {
+		lastCPUIdle = idle
+		lastCPUTotal = total
+		hasCPUSample = true
+		time.Sleep(80 * time.Millisecond)
+		idle2, total2, ok2 := readProcStatCPU()
+		if !ok2 || total2 <= total {
+			return 0
+		}
+		dIdle := idle2 - idle
+		dTotal := total2 - total
+		lastCPUIdle = idle2
+		lastCPUTotal = total2
+		return float64(dTotal-dIdle) / float64(dTotal) * 100
+	}
+	if total <= lastCPUTotal {
+		return 0
+	}
+	dIdle := idle - lastCPUIdle
+	dTotal := total - lastCPUTotal
+	lastCPUIdle = idle
+	lastCPUTotal = total
+	pct := float64(dTotal-dIdle) / float64(dTotal) * 100
+	if pct < 0 {
+		return 0
+	}
+	if pct > 100 {
+		return 100
+	}
+	return pct
+}
 
 func (s *Server) registerActivityRoutes() {
 	s.mux.HandleFunc("GET /api/activity", s.requireAdmin(s.handleActivity))
@@ -97,6 +173,31 @@ func readDiskUsage(path string) *diskUsage {
 	}
 }
 
+func readProcessRSS() uint64 {
+	f, err := os.Open("/proc/self/status")
+	if err != nil {
+		return 0
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := sc.Text()
+		if !strings.HasPrefix(line, "VmRSS:") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			return 0
+		}
+		kb, err := strconv.ParseUint(fields[1], 10, 64)
+		if err != nil {
+			return 0
+		}
+		return kb * 1024
+	}
+	return 0
+}
+
 func readHostMemory() (totalBytes, availBytes uint64) {
 	f, err := os.Open("/proc/meminfo")
 	if err != nil {
@@ -133,6 +234,11 @@ func (s *Server) countTable(r *http.Request, query string) int {
 func (s *Server) handleSystemStats(w http.ResponseWriter, r *http.Request) {
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
+	procRSS := readProcessRSS()
+	if procRSS == 0 {
+		procRSS = ms.Sys
+	}
+	cpuPct := readHostCPUPercent()
 	hostTotal, hostAvail := readHostMemory()
 	hostUsed := uint64(0)
 	hostPct := 0.0
@@ -181,10 +287,12 @@ func (s *Server) handleSystemStats(w http.ResponseWriter, r *http.Request) {
 		"os":             runtime.GOOS,
 		"arch":           runtime.GOARCH,
 		"cpu_cores":      runtime.NumCPU(),
+		"cpu_percent":    cpuPct,
 		"goroutines":     runtime.NumGoroutine(),
 		"memory": map[string]any{
 			"go_alloc":   ms.Alloc,
 			"go_sys":     ms.Sys,
+			"go_rss":     procRSS,
 			"host_total": hostTotal,
 			"host_used":  hostUsed,
 			"host_avail": hostAvail,

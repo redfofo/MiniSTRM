@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -13,6 +14,7 @@ import (
 	"ministrm/internal/notify"
 	"ministrm/internal/pan115"
 	"ministrm/internal/strm"
+	"ministrm/internal/upload"
 )
 
 func (s *Server) registerCompatRoutes() {
@@ -68,16 +70,16 @@ FROM accounts WHERE enabled=1 OR role<>'main' ORDER BY id`); err == nil {
 
 	runs := make([]map[string]any, 0)
 	if rows, err := s.db.Query(ctx, `
-SELECT id, mode, status, scanned, created, updated, skipped, failed, started_at, COALESCE(finished_at,''), message
+SELECT id, mode, status, scanned, created, updated, skipped, deleted, failed, started_at, COALESCE(finished_at,''), message
 FROM sync_runs ORDER BY started_at DESC LIMIT 20`); err == nil {
 		for rows.Next() {
 			var id, mode, status, startedAt, finishedAt, msg string
-			var scanned, created, updated, skipped, failed int
-			if rows.Scan(&id, &mode, &status, &scanned, &created, &updated, &skipped, &failed, &startedAt, &finishedAt, &msg) == nil {
+			var scanned, created, updated, skipped, deleted, failed int
+			if rows.Scan(&id, &mode, &status, &scanned, &created, &updated, &skipped, &deleted, &failed, &startedAt, &finishedAt, &msg) == nil {
 				runs = append(runs, map[string]any{
 					"id": id, "mode": mode, "status": status,
 					"scanned": scanned, "created": created, "updated": updated,
-					"skipped": skipped, "failed": failed,
+					"skipped": skipped, "deleted": deleted, "failed": failed,
 					"started_at": startedAt, "finished_at": finishedAt, "message": msg,
 				})
 			}
@@ -152,7 +154,7 @@ FROM media_files ORDER BY updated_at DESC LIMIT 100`); err == nil {
 
 	running, last := s.sync.Status()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version":                        "0.1.3",
+		"version":                        "0.1.4",
 		"accounts":                       accounts,
 		"emby_bindings":                  bindings,
 		"qr_clients":                     qrClients,
@@ -238,6 +240,7 @@ func (s *Server) handleEmbyStatus(w http.ResponseWriter, r *http.Request) {
 
 	var apiKeyValid any
 	var itemCounts any
+	var userCount any
 	if s.cfg.EmbyAPIKey != "" && resp.StatusCode < 400 {
 		creq, cerr := http.NewRequestWithContext(r.Context(), http.MethodGet, s.cfg.EmbyUpstream+"/Items/Counts", nil)
 		if cerr == nil {
@@ -255,9 +258,23 @@ func (s *Server) handleEmbyStatus(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
+		if apiKeyValid == true {
+			if ureq, uerr := http.NewRequestWithContext(r.Context(), http.MethodGet, s.cfg.EmbyUpstream+"/Users", nil); uerr == nil {
+				ureq.Header.Set("X-Emby-Token", s.cfg.EmbyAPIKey)
+				if uresp, uerr := cli.Do(ureq); uerr == nil {
+					defer uresp.Body.Close()
+					if uresp.StatusCode < 400 {
+						var users []map[string]any
+						if json.NewDecoder(uresp.Body).Decode(&users) == nil {
+							userCount = len(users)
+						}
+					}
+				}
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"configured": true, "available": resp.StatusCode < 400, "version": ver, "api_key_valid": apiKeyValid, "item_counts": itemCounts,
+		"configured": true, "available": resp.StatusCode < 400, "version": ver, "api_key_valid": apiKeyValid, "item_counts": itemCounts, "user_count": userCount,
 	})
 }
 
@@ -313,7 +330,7 @@ func (s *Server) handleLogsDownload(w http.ResponseWriter, _ *http.Request) {
 	mw, err := zw.Create("meta.json")
 	if err == nil {
 		meta, _ := json.Marshal(map[string]any{
-			"version":      "0.1.3",
+			"version":      "0.1.4",
 			"exported_at":  time.Now().UTC().Format(time.RFC3339),
 			"runtime":      "go",
 		})
@@ -348,6 +365,10 @@ func (s *Server) handleRetryUploadJob(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := s.upload.ProcessFile(r.Context(), rule, localPath)
 	if err != nil {
+		if errors.Is(err, upload.ErrAlreadyUploading) {
+			writeJSON(w, http.StatusConflict, map[string]any{"detail": "任务正在上传中，请勿重复提交"})
+			return
+		}
 		writeJSON(w, http.StatusBadGateway, map[string]any{"detail": err.Error()})
 		return
 	}

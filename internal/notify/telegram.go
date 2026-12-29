@@ -84,9 +84,14 @@ type Notifier struct {
 	cfg        Config
 	httpClient *http.Client
 
-	mu       sync.Mutex
-	pending  []UploadSTRMEvent
-	notifyCh chan struct{}
+	mu                  sync.Mutex
+	pending             []UploadSTRMEvent
+	pendingUploadFails  []UploadFailureEvent
+	pendingLinkageFails []UploadLinkageFailureEvent
+	pendingEmbyDeletes  []EmbyDeleteEvent
+	pendingLifeSyncs    []LifeSyncEvent
+	credInvalidState    map[string]bool
+	notifyCh            chan struct{}
 }
 
 // New constructs a Telegram Notifier.
@@ -106,10 +111,11 @@ func New(cfg Config, httpClient *http.Client, logger *slog.Logger) *Notifier {
 	cfg.BotToken = strings.TrimSpace(cfg.BotToken)
 	cfg.ChatID = strings.TrimSpace(cfg.ChatID)
 	return &Notifier{
-		logger:     logger.With("logger", "ministrm.notify"),
-		cfg:        cfg,
-		httpClient: httpClient,
-		notifyCh:   make(chan struct{}, 1),
+		logger:           logger.With("logger", "ministrm.notify"),
+		cfg:              cfg,
+		httpClient:       httpClient,
+		credInvalidState: make(map[string]bool),
+		notifyCh:         make(chan struct{}, 1),
 	}
 }
 
@@ -163,6 +169,110 @@ func (n *Notifier) EnqueueUploadSTRM(ev UploadSTRMEvent) {
 	n.mu.Lock()
 	n.pending = append(n.pending, ev)
 	n.mu.Unlock()
+	n.signalFlush()
+}
+
+// EnqueueUploadFailure queues a failed 115 upload event to be batched and sent.
+func (n *Notifier) EnqueueUploadFailure(ev UploadFailureEvent) {
+	if !n.Enabled() {
+		return
+	}
+	if ev.OccurredAt.IsZero() {
+		ev.OccurredAt = time.Now()
+	}
+	n.mu.Lock()
+	n.pendingUploadFails = append(n.pendingUploadFails, ev)
+	n.mu.Unlock()
+	n.signalFlush()
+}
+
+// EnqueueUploadLinkageFailure queues a post-upload linkage failure (STRM generation or DeleteLocal).
+func (n *Notifier) EnqueueUploadLinkageFailure(ev UploadLinkageFailureEvent) {
+	if !n.Enabled() {
+		return
+	}
+	if ev.OccurredAt.IsZero() {
+		ev.OccurredAt = time.Now()
+	}
+	n.mu.Lock()
+	n.pendingLinkageFails = append(n.pendingLinkageFails, ev)
+	n.mu.Unlock()
+	n.signalFlush()
+}
+
+// EnqueueEmbyDelete queues an actionable Emby-to-115 deletion linkage event (deleted and/or failed).
+func (n *Notifier) EnqueueEmbyDelete(ev EmbyDeleteEvent) {
+	if !n.Enabled() || (len(ev.Deleted) == 0 && len(ev.Failed) == 0) {
+		return
+	}
+	if ev.OccurredAt.IsZero() {
+		ev.OccurredAt = time.Now()
+	}
+	n.mu.Lock()
+	n.pendingEmbyDeletes = append(n.pendingEmbyDeletes, ev)
+	n.mu.Unlock()
+	n.signalFlush()
+}
+
+// EnqueueLifeSync queues an incremental 115 life-event linkage summary if it has real changes or failures.
+func (n *Notifier) EnqueueLifeSync(ev LifeSyncEvent) {
+	if !n.Enabled() || !ev.HasActionableContent() {
+		return
+	}
+	if ev.OccurredAt.IsZero() {
+		ev.OccurredAt = time.Now()
+	}
+	n.mu.Lock()
+	n.pendingLifeSyncs = append(n.pendingLifeSyncs, ev)
+	n.mu.Unlock()
+	n.signalFlush()
+}
+
+// ReportCredentialState tracks per-(account, credential) validity and sends one Telegram alert
+// on transition to invalid. Calling with invalid=false resets the state so a future failure alerts again.
+func (n *Notifier) ReportCredentialState(accountID int64, accountName, credential string, invalid bool, reason string) {
+	key := fmt.Sprintf("%d:%s", accountID, strings.TrimSpace(credential))
+	n.mu.Lock()
+	if n.credInvalidState == nil {
+		n.credInvalidState = make(map[string]bool)
+	}
+	wasInvalid := n.credInvalidState[key]
+	if !invalid {
+		delete(n.credInvalidState, key)
+		n.mu.Unlock()
+		return
+	}
+	if wasInvalid {
+		n.mu.Unlock()
+		return
+	}
+	n.credInvalidState[key] = true
+	n.mu.Unlock()
+
+	if !n.Enabled() {
+		return
+	}
+	msg := FormatAccountAuthAlertMessage(AccountAuthAlertEvent{
+		AccountID:   accountID,
+		AccountName: accountName,
+		Credential:  credential,
+		Reason:      reason,
+		OccurredAt:  time.Now(),
+	})
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		cfg := n.Config()
+		if !cfg.Enabled || cfg.BotToken == "" || cfg.ChatID == "" {
+			return
+		}
+		if err := n.sendHTML(ctx, cfg, msg); err != nil {
+			n.logger.Warn("Telegram 凭据失效通知发送失败", "account_id", accountID, "credential", credential, "error", err)
+		}
+	}()
+}
+
+func (n *Notifier) signalFlush() {
 	select {
 	case n.notifyCh <- struct{}{}:
 	default:
@@ -236,33 +346,69 @@ func (n *Notifier) Run(ctx context.Context) {
 	}
 }
 
-// FlushNow immediately merges and sends all currently queued upload+STRM events.
+// FlushNow immediately merges and sends all currently queued notification events.
 func (n *Notifier) FlushNow(ctx context.Context) error {
 	n.mu.Lock()
-	if len(n.pending) == 0 {
+	if len(n.pending) == 0 && len(n.pendingUploadFails) == 0 && len(n.pendingLinkageFails) == 0 &&
+		len(n.pendingEmbyDeletes) == 0 && len(n.pendingLifeSyncs) == 0 {
 		n.mu.Unlock()
 		return nil
 	}
 	batch := n.pending
+	uploadFails := n.pendingUploadFails
+	linkageFails := n.pendingLinkageFails
+	embyDeletes := n.pendingEmbyDeletes
+	lifeSyncs := n.pendingLifeSyncs
 	n.pending = nil
+	n.pendingUploadFails = nil
+	n.pendingLinkageFails = nil
+	n.pendingEmbyDeletes = nil
+	n.pendingLifeSyncs = nil
 	n.mu.Unlock()
 
 	cfg := n.Config()
 	if !cfg.Enabled || cfg.BotToken == "" || cfg.ChatID == "" {
 		return nil
 	}
-	messages := FormatUploadSTRMMessages(batch)
+
 	var firstErr error
-	for _, msg := range messages {
-		if err := n.sendHTML(ctx, cfg, msg); err != nil {
-			n.logger.Warn("Telegram 通知发送失败", "files", len(batch), "error", err)
-			if firstErr == nil {
-				firstErr = err
+	sendAll := func(kind string, count int, messages []string) {
+		if len(messages) == 0 {
+			return
+		}
+		var kindErr error
+		for _, msg := range messages {
+			if err := n.sendHTML(ctx, cfg, msg); err != nil {
+				n.logger.Warn("Telegram 通知发送失败", "kind", kind, "count", count, "error", err)
+				if kindErr == nil {
+					kindErr = err
+				}
+				if firstErr == nil {
+					firstErr = err
+				}
 			}
 		}
+		if kindErr == nil {
+			n.logger.Info("已发送 Telegram 通知", "kind", kind, "count", count, "messages", len(messages))
+		}
 	}
-	if firstErr == nil {
-		n.logger.Info("已发送 Telegram 上传通知", "files", len(batch), "messages", len(messages))
+
+	if len(batch) > 0 {
+		sendAll("upload_strm", len(batch), FormatUploadSTRMMessages(batch))
+	}
+	if len(uploadFails) > 0 {
+		sendAll("upload_failed", len(uploadFails), FormatUploadFailureMessages(uploadFails))
+	}
+	if len(linkageFails) > 0 {
+		sendAll("upload_linkage_failed", len(linkageFails), FormatUploadLinkageFailureMessages(linkageFails))
+	}
+	if len(embyDeletes) > 0 {
+		sendAll("emby_delete", len(embyDeletes), FormatEmbyDeleteMessages(embyDeletes))
+	}
+	if len(lifeSyncs) > 0 {
+		if msg := FormatLifeSyncMessage(lifeSyncs); msg != "" {
+			sendAll("life_sync", len(lifeSyncs), []string{msg})
+		}
 	}
 	return firstErr
 }

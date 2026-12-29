@@ -72,6 +72,7 @@ func (s *Server) invalidateAccountHealth(accountID int64) {
 
 type accountCredRow struct {
 	id         int64
+	name       string
 	cookiePath string
 	appID      string
 	accessTok  string
@@ -82,7 +83,7 @@ type accountCredRow struct {
 func (s *Server) handleAccountsHealth(w http.ResponseWriter, r *http.Request) {
 	force := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
 	rows, err := s.db.Query(r.Context(),
-		`SELECT id, cookie_path, app_id, access_token, refresh_token, token_expires_at FROM accounts ORDER BY role DESC, id`,
+		`SELECT id, name, cookie_path, app_id, access_token, refresh_token, token_expires_at FROM accounts ORDER BY role DESC, id`,
 	)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
@@ -91,7 +92,7 @@ func (s *Server) handleAccountsHealth(w http.ResponseWriter, r *http.Request) {
 	creds := make([]accountCredRow, 0)
 	for rows.Next() {
 		var row accountCredRow
-		if scanErr := rows.Scan(&row.id, &row.cookiePath, &row.appID, &row.accessTok, &row.refreshTok, &row.expiresAt); scanErr == nil {
+		if scanErr := rows.Scan(&row.id, &row.name, &row.cookiePath, &row.appID, &row.accessTok, &row.refreshTok, &row.expiresAt); scanErr == nil {
 			creds = append(creds, row)
 		}
 	}
@@ -181,6 +182,13 @@ func (s *Server) probeAccountHealth(parent context.Context, row accountCredRow) 
 		if status != CredentialValid && s.logger != nil {
 			s.logger.Warn("115 Cookie 有效性检测异常", "account_id", row.id, "status", status, "reason", msg)
 		}
+		if s.notifier != nil {
+			if status == CredentialInvalid {
+				s.notifier.ReportCredentialState(row.id, row.name, "Cookie", true, msg)
+			} else if status == CredentialValid {
+				s.notifier.ReportCredentialState(row.id, row.name, "Cookie", false, "")
+			}
+		}
 	}
 	if hasOpen {
 		ctx, cancel := context.WithTimeout(parent, accountHealthProbeWait)
@@ -208,6 +216,13 @@ func (s *Server) probeAccountHealth(parent context.Context, row accountCredRow) 
 		}
 		if status != CredentialValid && s.logger != nil {
 			s.logger.Warn("115 OpenAPI 有效性检测异常", "account_id", row.id, "status", status, "reason", msg)
+		}
+		if s.notifier != nil {
+			if status == CredentialInvalid {
+				s.notifier.ReportCredentialState(row.id, row.name, "Open API", true, msg)
+			} else if status == CredentialValid {
+				s.notifier.ReportCredentialState(row.id, row.name, "Open API", false, "")
+			}
 		}
 	}
 	return item

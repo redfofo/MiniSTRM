@@ -747,3 +747,64 @@ func TestRunLoopHotReloadScheduleConfig(t *testing.T) {
 		t.Fatal("RunLoop did not stop after context cancel")
 	}
 }
+
+func TestIncrementalEmptyPollNotPersisted(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	db, err := database.Open(filepath.Join(tmp, "ministrm.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Initialize(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := database.UTCNow()
+	_, _ = db.Exec(ctx,
+		`INSERT INTO accounts(name, client_type, cookie_path, role, enabled, created_at, updated_at) VALUES('Main','web','UID=1_A_1','main',1,?,?)`,
+		now, now,
+	)
+	// Seed a legacy no-op row and verify Initialize cleans it up.
+	_, _ = db.Exec(ctx,
+		`INSERT INTO sync_runs(id, mode, status, scanned, created, updated, skipped, deleted, failed, started_at, message) VALUES('old-empty','incremental','completed',0,0,0,0,0,0,?,'')`,
+		now,
+	)
+	if err := db.Initialize(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var legacyCount int
+	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM sync_runs WHERE id='old-empty'`).Scan(&legacyCount); err != nil || legacyCount != 0 {
+		t.Fatalf("expected legacy empty incremental row cleaned up, got %d err=%v", legacyCount, err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/behavior/detail" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": true, "data": map[string]any{"count": 0, "list": []any{}}})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	cfg := config.Config{STRMDir: filepath.Join(tmp, "strm"), STRMBaseURL: "http://127.0.0.1:8090"}
+	lc := lifecycle.NewService(cfg, db)
+	svc := NewService(cfg, db, lc, func(cookie string) *pan115.Client {
+		return pan115.NewClient(cookie, pan115.WithEndpoints(pan115.Endpoints{WebAPI: srv.URL, ProAPI: srv.URL}))
+	}, nil)
+
+	res, err := svc.Run(ctx, "incremental")
+	if err != nil {
+		t.Fatalf("empty incremental run failed: %v", err)
+	}
+	if res.LastCheckedAt == "" {
+		t.Fatal("expected LastCheckedAt populated on empty incremental poll")
+	}
+	_, st := svc.Status()
+	if st.LastCheckedAt == "" {
+		t.Fatal("expected Status().LastCheckedAt populated")
+	}
+	var count int
+	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM sync_runs`).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("expected 0 persisted sync_runs for empty incremental poll, got %d err=%v", count, err)
+	}
+}

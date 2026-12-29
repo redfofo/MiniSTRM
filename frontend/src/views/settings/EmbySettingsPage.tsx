@@ -121,7 +121,7 @@ export default function EmbySettingsPage() {
       </PageHeading>
 
       <form onSubmit={save} className="flex flex-col gap-4">
-        <Section id="emby-conn" title="连接配置" tip="保存后立即热更新 :8090 反向代理上游，无需重启。">
+        <Section id="emby-conn" title="连接配置" tip="保存后立即生效。">
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="emby-url" className="flex items-center gap-1.5">
@@ -163,7 +163,7 @@ export default function EmbySettingsPage() {
           </div>
         </Section>
 
-        <Section id="emby-delete" title="删除联动 Webhook" tip="Emby 删除条目时会自行删除本地 .strm；开启后根据映射路径同步删除 115 网盘文件并清理索引。">
+        <Section id="emby-delete" title="删除联动 Webhook" tip="Emby 删除时按映射同步删除 115 文件。">
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="emby-del-mode">联动模式</Label>
@@ -238,7 +238,7 @@ export default function EmbySettingsPage() {
           </div>
         </Section>
 
-        <Section id="emby-playback" title="播放参数" tip="缓存与副本保留参数保存后，重启容器对全部 worker 生效。">
+        <Section id="emby-playback" title="播放参数" tip="修改后重启生效。">
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="pb-ttl" className="flex items-center gap-1.5">

@@ -26,6 +26,9 @@ import (
 	"ministrm/internal/strm"
 )
 
+// ErrAlreadyUploading is returned when a duplicate upload is attempted while the same file is already in flight.
+var ErrAlreadyUploading = errors.New("upload already in progress")
+
 // Job represents one row in the upload_jobs table.
 type Job struct {
 	ID         int64  `json:"id"`
@@ -112,6 +115,8 @@ type Service struct {
 	folderMu             sync.Mutex
 	rules                []config.WatchRule
 	candidates           map[string]*pendingCandidate
+	inFlight             map[string]struct{}
+	inFlightLocal        map[string]int
 	active               map[string]*activeUploadState
 	folderCache          map[string]string
 	cd2FolderCache       map[string]struct{}
@@ -153,6 +158,8 @@ func NewService(
 		logger:        logger.With("logger", "ministrm.upload"),
 		rules:                rules,
 		candidates:           make(map[string]*pendingCandidate),
+		inFlight:             make(map[string]struct{}),
+		inFlightLocal:        make(map[string]int),
 		active:               make(map[string]*activeUploadState),
 		folderCache:          make(map[string]string),
 		cd2FolderCache:       make(map[string]struct{}),
@@ -676,6 +683,12 @@ func (s *Service) ProcessFile(ctx context.Context, rule config.WatchRule, localP
 		remotePath = remoteRoot + "/" + relSlash
 	}
 
+	flightKey := localPath + "\x00" + remotePath
+	if !s.claimInFlight(flightKey, localPath) {
+		return pan115.UploadResult{}, ErrAlreadyUploading
+	}
+	defer s.releaseInFlight(flightKey, localPath)
+
 	if config.NormalizeUploadTargetType(rule.TargetType) == "cd2" {
 		return s.processFileCD2(ctx, rule, localPath, remoteRoot, remotePath, info)
 	}
@@ -726,6 +739,7 @@ ON CONFLICT(local_path, remote_path) DO UPDATE SET
 	}
 	parentID, err := s.ensureRemoteDir(ctx, client, remoteDirParts)
 	if err != nil {
+		s.notifyUploadFailure(ctx, accountID, rule, localPath, remotePath, err)
 		s.markFailed(ctx, localPath, remotePath, err)
 		return pan115.UploadResult{}, err
 	}
@@ -785,8 +799,19 @@ ON CONFLICT(local_path, remote_path) DO UPDATE SET
 	})
 	if err != nil {
 		s.updateActiveUpload(activeKey, "failed", -1, info.Size(), false, err.Error())
+		if shouldResetResumeState(err) {
+			_, _ = s.db.Exec(ctx, `DELETE FROM upload_parts WHERE job_id=?`, jobID)
+			_, _ = s.db.Exec(ctx,
+				`UPDATE upload_jobs SET oss_upload_id='', oss_bucket='', oss_object='', updated_at=? WHERE id=?`,
+				database.UTCNow(), jobID,
+			)
+		}
+		s.notifyUploadFailure(ctx, accountID, rule, localPath, remotePath, err)
 		s.markFailed(ctx, localPath, remotePath, err)
 		return pan115.UploadResult{}, err
+	}
+	if s.notifier != nil {
+		s.notifier.ReportCredentialState(accountID, "", "115 凭据", false, "")
 	}
 
 	doneAt := database.UTCNow()
@@ -820,6 +845,16 @@ WHERE id=?`,
 		}
 		if _, _, serr := s.lifecycle.UpsertMediaAndSTRMTo(ctx, accountID, panItem, "upload", rule.STRMDir, "overwrite", stripPrefix); serr != nil {
 			s.logger.Warn("上传成功但生成 STRM 失败", "path", remotePath, "error", serr)
+			if s.notifier != nil {
+				s.notifier.EnqueueUploadLinkageFailure(notify.UploadLinkageFailureEvent{
+					FileName:   res.Name,
+					RemotePath: remotePath,
+					RuleName:   rule.Name,
+					Stage:      "strm",
+					Error:      serr.Error(),
+					OccurredAt: time.Now(),
+				})
+			}
 		} else {
 			targetDir := rule.STRMDir
 			if strings.TrimSpace(targetDir) == "" {
@@ -857,6 +892,16 @@ WHERE id=?`,
 	if rule.DeleteLocal {
 		if rerr := os.Remove(localPath); rerr != nil {
 			s.logger.Warn("上传成功但删除本地文件失败", "path", localPath, "error", rerr)
+			if s.notifier != nil && !os.IsNotExist(rerr) {
+				s.notifier.EnqueueUploadLinkageFailure(notify.UploadLinkageFailureEvent{
+					FileName:   res.Name,
+					RemotePath: remotePath,
+					RuleName:   rule.Name,
+					Stage:      "delete_local",
+					Error:      rerr.Error(),
+					OccurredAt: time.Now(),
+				})
+			}
 		} else {
 			s.cleanupEmptyParents(localPath, rule.LocalDir)
 		}
@@ -1065,6 +1110,39 @@ func (s *Service) ensureCD2Dir(ctx context.Context, client *cd2.Client, remoteDi
 	return err
 }
 
+func (s *Service) claimInFlight(flightKey, localPath string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.inFlight[flightKey]; exists {
+		return false
+	}
+	s.inFlight[flightKey] = struct{}{}
+	s.inFlightLocal[localPath]++
+	return true
+}
+
+func (s *Service) releaseInFlight(flightKey, localPath string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.inFlight, flightKey)
+	if n := s.inFlightLocal[localPath]; n <= 1 {
+		delete(s.inFlightLocal, localPath)
+	} else {
+		s.inFlightLocal[localPath] = n - 1
+	}
+}
+
+func shouldResetResumeState(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "OSS complete multipart failed") ||
+		strings.Contains(msg, "NoSuchUpload") ||
+		strings.Contains(msg, "InvalidPart") ||
+		strings.Contains(msg, "InvalidPartOrder")
+}
+
 func (s *Service) worker(ctx context.Context) {
 	for {
 		select {
@@ -1072,6 +1150,9 @@ func (s *Service) worker(ctx context.Context) {
 			return
 		case cand := <-s.queue:
 			if _, err := s.ProcessFile(ctx, cand.rule, cand.localPath); err != nil {
+				if errors.Is(err, ErrAlreadyUploading) {
+					continue
+				}
 				s.logger.Warn("上传任务失败", "local", cand.localPath, "error", err)
 			}
 		}
@@ -1112,6 +1193,10 @@ func (s *Service) trackCandidate(rule config.WatchRule, path string, info fs.Fil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.inFlightLocal[path] > 0 {
+		delete(s.candidates, path)
+		return
+	}
 	now := time.Now()
 	size := info.Size()
 	mtime := info.ModTime().Unix()
@@ -1137,6 +1222,10 @@ func (s *Service) flushStable(now time.Time) {
 	var ready []pendingCandidate
 	s.mu.Lock()
 	for path, cand := range s.candidates {
+		if s.inFlightLocal[path] > 0 {
+			delete(s.candidates, path)
+			continue
+		}
 		info, err := os.Stat(path)
 		if err != nil {
 			delete(s.candidates, path)
@@ -1239,6 +1328,25 @@ func (s *Service) ensureRemoteDir(ctx context.Context, client *pan115.Client, pa
 		return "", err
 	}
 	return cid, nil
+}
+
+func (s *Service) notifyUploadFailure(ctx context.Context, accountID int64, rule config.WatchRule, localPath, remotePath string, err error) {
+	if s.notifier == nil || err == nil {
+		return
+	}
+	if pan115.IsAuthError(err) {
+		var name string
+		_ = s.db.QueryRow(ctx, `SELECT name FROM accounts WHERE id=?`, accountID).Scan(&name)
+		s.notifier.ReportCredentialState(accountID, name, "115 凭据", true, err.Error())
+	}
+	s.notifier.EnqueueUploadFailure(notify.UploadFailureEvent{
+		FileName:   filepath.Base(localPath),
+		LocalPath:  localPath,
+		RemotePath: remotePath,
+		RuleName:   rule.Name,
+		Error:      err.Error(),
+		OccurredAt: time.Now(),
+	})
 }
 
 func (s *Service) markFailed(ctx context.Context, localPath, remotePath string, err error) {

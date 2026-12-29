@@ -356,7 +356,7 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
           <Section
             id="upload-rules-list"
             title="已配置的监控上传规则"
-            tip="增删改后会自动热重载文件监听，无需重启容器。"
+            tip="保存后自动热重载。"
             action={
               <Button size="sm" onClick={openNewUploadRule}>
                 <Plus /> 新建规则
@@ -366,7 +366,7 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
             {uploadRulesQuery.isLoading ? (
               <LinesSkeleton rows={3} />
             ) : uploadRules.length === 0 ? (
-              <EmptyState description="还没有配置监控上传规则，点击右上角「新建规则」添加。" />
+              <EmptyState description="暂无上传规则。" />
             ) : (
               <div className="flex flex-col gap-3">
                 {uploadRules.map((rule) => (
@@ -546,7 +546,7 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
           <Section
             id="strm-rules-list"
             title="已配置的 STRM 生成规则"
-            tip="将指定 115 云盘目录映射到本地 STRM 目录，点击“立即生成”即可扫描输出。"
+            tip="将 115 目录映射到本地 STRM。"
             action={
               <Button size="sm" onClick={openNewSTRMRule}>
                 <Plus /> 新建规则
@@ -556,7 +556,7 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
             {strmRulesQuery.isLoading ? (
               <LinesSkeleton rows={3} />
             ) : strmRules.length === 0 ? (
-              <EmptyState description="还没有配置 STRM 生成规则，点击右上角「新建规则」添加。" />
+              <EmptyState description="暂无 STRM 规则。" />
             ) : (
               <div className="flex flex-col gap-3">
                 {strmRules.map((rule) => (
@@ -689,7 +689,7 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
           <Section
             id="life-rules-list"
             title="生活事件监控目录"
-            tip="配置后，后台生活事件仅处理所选目录下的移动、重命名、新增与删除，并同步修改本地 STRM 文件；未配置时回退到已启用的 STRM 生成规则（无需先执行首次全量同步）。"
+            tip="未配置时默认沿用已启用的 STRM 规则。"
             action={
               <Button size="sm" onClick={openNewLifeRule}>
                 <Plus /> 添加监控目录
@@ -699,7 +699,7 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
             {lifeRulesQuery.isLoading ? (
               <LinesSkeleton rows={3} />
             ) : lifeRules.length === 0 ? (
-              <EmptyState description="还没有配置单独的生活事件监控目录。配置后仅监控这些目录内的变更；未配置时按已启用的 STRM 生成规则生效。" />
+              <EmptyState description="未配置独立监控目录，默认沿用 STRM 规则。" />
             ) : (
               <div className="flex flex-col gap-3">
                 {lifeRules.map((rule) => (

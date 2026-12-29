@@ -9,9 +9,11 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"time"
 
 	"ministrm/internal/config"
 	"ministrm/internal/emby"
+	"ministrm/internal/notify"
 	"ministrm/internal/pan115"
 )
 
@@ -158,6 +160,7 @@ func (s *Server) handleEmbyWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var cloudDeleted, cloudFailed, indexDeleted, skipped int
+	var deletedItems, failedItems []notify.EmbyDeleteItem
 	for _, target := range targets {
 		normRaw := strings.ReplaceAll(strings.TrimSpace(target.Path), "\\", "/")
 		lowerRaw := strings.ToLower(normRaw)
@@ -188,10 +191,12 @@ func (s *Server) handleEmbyWebhook(w http.ResponseWriter, r *http.Request) {
 				cli := s.clientFactory(pan115.FormatAccountRef(accountID, pan115.OpFile))
 				if derr := cli.Delete(r.Context(), fileID); derr != nil && !errors.Is(derr, pan115.ErrNotFound) {
 					cloudFailed++
+					failedItems = append(failedItems, notify.EmbyDeleteItem{Path: matchedCloudPath, ItemType: target.ItemType, Error: derr.Error()})
 					s.logger.Warn("Emby 删除联动删云盘文件失败", "event", eventName, "file_id", fileID, "cloud_path", matchedCloudPath, "error", derr)
 					continue
 				}
 				cloudDeleted++
+				deletedItems = append(deletedItems, notify.EmbyDeleteItem{Path: matchedCloudPath, ItemType: target.ItemType})
 				s.logger.Info("Emby 删除联动已删除云盘文件", "event", eventName, "emby_path", normRaw, "cloud_path", matchedCloudPath, "file_id", fileID, "item_type", target.ItemType)
 			}
 			if s.lifecycle != nil {
@@ -236,10 +241,12 @@ func (s *Server) handleEmbyWebhook(w http.ResponseWriter, r *http.Request) {
 				cli := s.clientFactory(pan115.FormatAccountRef(accountID, pan115.OpFile))
 				if derr := cli.Delete(r.Context(), folderID); derr != nil && !errors.Is(derr, pan115.ErrNotFound) {
 					cloudFailed++
+					failedItems = append(failedItems, notify.EmbyDeleteItem{Path: normCloud, ItemType: target.ItemType, Error: derr.Error()})
 					s.logger.Warn("Emby 删除联动删云盘目录失败", "event", eventName, "folder_id", folderID, "cloud_path", normCloud, "item_type", target.ItemType, "error", derr)
 					continue
 				}
 				cloudDeleted++
+				deletedItems = append(deletedItems, notify.EmbyDeleteItem{Path: normCloud, ItemType: target.ItemType})
 				s.logger.Info("Emby 删除联动已删除云盘目录", "event", eventName, "emby_path", normRaw, "cloud_path", normCloud, "folder_id", folderID, "item_type", target.ItemType)
 			}
 			indexDeleted += s.deleteIndexedFolderTree(r.Context(), accountID, folderID, normCloud)
@@ -262,10 +269,12 @@ func (s *Server) handleEmbyWebhook(w http.ResponseWriter, r *http.Request) {
 				cli := s.clientFactory(pan115.FormatAccountRef(fileAccID, pan115.OpFile))
 				if derr := cli.Delete(r.Context(), fileID); derr != nil && !errors.Is(derr, pan115.ErrNotFound) {
 					cloudFailed++
+					failedItems = append(failedItems, notify.EmbyDeleteItem{Path: matchedCloudPath, ItemType: target.ItemType, Error: derr.Error()})
 					s.logger.Warn("Emby 删除联动删云盘单文件失败", "event", eventName, "file_id", fileID, "cloud_path", matchedCloudPath, "error", derr)
 					continue
 				}
 				cloudDeleted++
+				deletedItems = append(deletedItems, notify.EmbyDeleteItem{Path: matchedCloudPath, ItemType: target.ItemType})
 				s.logger.Info("Emby 删除联动已删除云盘单文件", "event", eventName, "emby_path", normRaw, "cloud_path", matchedCloudPath, "file_id", fileID, "item_type", target.ItemType)
 			}
 			if s.lifecycle != nil {
@@ -289,6 +298,15 @@ func (s *Server) handleEmbyWebhook(w http.ResponseWriter, r *http.Request) {
 
 	if s.embyClient != nil {
 		s.embyClient.ClearCaches()
+	}
+	if s.notifier != nil && (cloudDeleted > 0 || cloudFailed > 0) {
+		s.notifier.EnqueueEmbyDelete(notify.EmbyDeleteEvent{
+			EventName:    eventName,
+			Deleted:      deletedItems,
+			Failed:       failedItems,
+			IndexDeleted: indexDeleted,
+			OccurredAt:   time.Now(),
+		})
 	}
 	s.logger.Info("Emby 删除联动完成",
 		"event", eventName,

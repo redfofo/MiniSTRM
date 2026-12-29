@@ -20,6 +20,7 @@ import (
 	"ministrm/internal/database"
 	"ministrm/internal/emby"
 	"ministrm/internal/lifecycle"
+	"ministrm/internal/notify"
 	"ministrm/internal/pan115"
 )
 
@@ -70,6 +71,7 @@ type RunResult struct {
 	ElapsedSeconds float64 `json:"elapsed_seconds,omitempty"`
 	RatePerMin     float64 `json:"rate_per_min,omitempty"`
 	LastUpdatedAt  string  `json:"last_updated_at,omitempty"`
+	LastCheckedAt  string  `json:"last_checked_at,omitempty"`
 	Message        string  `json:"message"`
 }
 
@@ -80,13 +82,15 @@ type Service struct {
 	lifecycle     *lifecycle.Service
 	clientFactory ClientFactory
 	embyClient    *emby.Client
+	notifier      *notify.Notifier
 	logger        *slog.Logger
 	videoExts     map[string]struct{}
 
-	mu           sync.Mutex
-	running      bool
-	status       RunResult
-	startedTime  time.Time
+	mu            sync.Mutex
+	running       bool
+	status        RunResult
+	lastCheckedAt string
+	startedTime   time.Time
 	minVideoMB   int64
 	syncEnabled  bool
 	syncInterval time.Duration
@@ -130,6 +134,11 @@ func NewService(cfg config.Config, db *database.DB, lc *lifecycle.Service, facto
 // SetEmbyClient attaches the Emby client for automatic library refresh after STRM updates.
 func (s *Service) SetEmbyClient(c *emby.Client) {
 	s.embyClient = c
+}
+
+// SetNotifier attaches the Telegram notifier for actionable life-event linkage summaries.
+func (s *Service) SetNotifier(n *notify.Notifier) {
+	s.notifier = n
 }
 
 // SetVideoFilter updates video extension allowlist and minimum file size threshold (in MB).
@@ -193,6 +202,9 @@ func (s *Service) Status() (bool, RunResult) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	res := s.status
+	if s.lastCheckedAt != "" {
+		res.LastCheckedAt = s.lastCheckedAt
+	}
 	if s.running && !s.startedTime.IsZero() {
 		elapsed := time.Since(s.startedTime).Seconds()
 		if elapsed < 0 {
@@ -278,10 +290,13 @@ func (s *Service) Run(ctx context.Context, mode string) (RunResult, error) {
 		StartedAt:  startedAt,
 	}
 	s.setStatus(res)
-	_, _ = s.db.Exec(ctx,
-		`INSERT INTO sync_runs(id, mode, status, started_at) VALUES(?,?,'running',?)`,
-		runID, resolvedMode, startedAt,
-	)
+	persistRun := resolvedMode != "incremental"
+	if persistRun {
+		_, _ = s.db.Exec(ctx,
+			`INSERT INTO sync_runs(id, mode, status, started_at) VALUES(?,?,'running',?)`,
+			runID, resolvedMode, startedAt,
+		)
+	}
 
 	var runErr error
 	switch resolvedMode {
@@ -306,15 +321,42 @@ func (s *Service) Run(ctx context.Context, mode string) (RunResult, error) {
 		res.Message = ""
 	}
 	res.ElapsedSeconds = s.elapsedSinceStart()
-	res.LastUpdatedAt = database.UTCNow()
 	finishedAt := database.UTCNow()
-	_, _ = s.db.Exec(ctx, `
-UPDATE sync_runs SET status=?, scanned=?, created=?, updated=?, skipped=?, failed=?, finished_at=?, message=?
+	res.LastUpdatedAt = finishedAt
+	if resolvedMode == "incremental" {
+		s.mu.Lock()
+		s.lastCheckedAt = finishedAt
+		s.mu.Unlock()
+		res.LastCheckedAt = finishedAt
+	}
+	shouldPersist := persistRun || runErr != nil || res.Scanned > 0 || res.Created > 0 || res.Updated > 0 || res.Deleted > 0 || res.Failed > 0
+	if shouldPersist {
+		if persistRun {
+			_, _ = s.db.Exec(ctx, `
+UPDATE sync_runs SET status=?, scanned=?, created=?, updated=?, skipped=?, deleted=?, failed=?, finished_at=?, message=?
 WHERE id=?`,
-		res.Status, res.Scanned, res.Created, res.Updated, res.Skipped, res.Failed, finishedAt, res.Message, runID,
-	)
+				res.Status, res.Scanned, res.Created, res.Updated, res.Skipped, res.Deleted, res.Failed, finishedAt, res.Message, runID,
+			)
+		} else {
+			_, _ = s.db.Exec(ctx, `
+INSERT INTO sync_runs(id, mode, status, scanned, created, updated, skipped, deleted, failed, started_at, finished_at, message)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+				runID, resolvedMode, res.Status, res.Scanned, res.Created, res.Updated, res.Skipped, res.Deleted, res.Failed, startedAt, finishedAt, res.Message,
+			)
+		}
+		s.pruneSyncRuns(ctx)
+	}
 	s.setStatus(res)
 	return res, runErr
+}
+
+const maxSyncRunsRetained = 500
+
+func (s *Service) pruneSyncRuns(ctx context.Context) {
+	_, _ = s.db.Exec(ctx, `
+DELETE FROM sync_runs WHERE id NOT IN (
+    SELECT id FROM sync_runs ORDER BY started_at DESC LIMIT ?
+)`, maxSyncRunsRetained)
 }
 
 // RunLoop periodically runs incremental life-event sync for configured watch directories.
@@ -648,10 +690,11 @@ func (s *Service) RunSTRMRule(ctx context.Context, rule STRMRule) (RunResult, er
 		}
 	}
 	_, _ = s.db.Exec(ctx, `
-UPDATE sync_runs SET status=?, scanned=?, created=?, updated=?, skipped=?, failed=?, finished_at=?, message=?
+UPDATE sync_runs SET status=?, scanned=?, created=?, updated=?, skipped=?, deleted=?, failed=?, finished_at=?, message=?
 WHERE id=?`,
-		res.Status, res.Scanned, res.Created, res.Updated, res.Skipped, res.Failed, finishedAt, res.Message, runID,
+		res.Status, res.Scanned, res.Created, res.Updated, res.Skipped, res.Deleted, res.Failed, finishedAt, res.Message, runID,
 	)
+	s.pruneSyncRuns(ctx)
 	s.setStatus(res)
 	return res, runErr
 }
@@ -659,7 +702,13 @@ WHERE id=?`,
 func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, account Account, cursor Cursor, res *RunResult) error {
 	events, err := client.LifeEvents(ctx, cursor.LastEventID, cursor.LastEventTime, time.Second)
 	if err != nil {
+		if s.notifier != nil && pan115.IsAuthError(err) {
+			s.notifier.ReportCredentialState(account.ID, account.Name, "115 凭据", true, err.Error())
+		}
 		return err
+	}
+	if s.notifier != nil {
+		s.notifier.ReportCredentialState(account.ID, account.Name, "115 凭据", false, "")
 	}
 	// Apply deletes first so replaced files at the same path clear before successors write.
 	sort.SliceStable(events, func(i, j int) bool {
@@ -679,6 +728,20 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 	newestID := cursor.LastEventID
 	newestTime := cursor.LastEventTime
 	handled := make(map[string]struct{})
+	var syncItems []notify.LifeSyncItem
+	recordItem := func(action, itemPath, detail, errMsg string) {
+		syncItems = append(syncItems, notify.LifeSyncItem{
+			Action: action,
+			Path:   itemPath,
+			Detail: detail,
+			Error:  errMsg,
+		})
+	}
+	lookupIndexedPath := func(fileID string) string {
+		var rp string
+		_ = s.db.QueryRow(ctx, `SELECT remote_path FROM media_files WHERE account_id=? AND file_id=?`, account.ID, fileID).Scan(&rp)
+		return rp
+	}
 
 	for _, ev := range events {
 		if ev.ID > newestID {
@@ -696,15 +759,25 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 				res.Skipped++
 				continue
 			}
+			indexedPath := lookupIndexedPath(ev.FileID)
+			if indexedPath == "" {
+				indexedPath = ev.FileName
+			}
 			s.dirCache(account.ID).InvalidateFolder(ctx, ev.FileID)
 			n, derr := s.lifecycle.DeleteMediaTree(ctx, account.ID, ev.FileID)
 			if derr != nil {
 				res.Failed++
+				recordItem("失败", indexedPath, "删除本地文件失败", derr.Error())
 				s.logger.Warn("事件删除失败", "file_id", ev.FileID, "event", ev.EventName, "error", derr)
 				continue
 			}
 			if n > 0 {
 				res.Deleted += n
+				detail := ""
+				if n > 1 {
+					detail = fmt.Sprintf("联动清理 %d 个条目", n)
+				}
+				recordItem("删除", indexedPath, detail, "")
 				s.logger.Info("生活事件同步删除本地文件", "event", ev.EventName, "file_id", ev.FileID, "removed", n)
 				changedDirs[s.cfg.STRMDir] = struct{}{}
 			}
@@ -729,12 +802,14 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 				continue
 			}
 			res.Failed++
+			recordItem("失败", ev.FileName, "查询文件信息失败", gerr.Error())
 			s.logger.Warn("事件查询文件失败", "file_id", ev.FileID, "event", ev.EventName, "error", gerr)
 			continue
 		}
 		if item.IsDir {
 			s.dirCache(account.ID).InvalidateFolder(ctx, item.FileID)
 		}
+		updateAction := lifeSyncUpdateAction(ev.EventName)
 
 		// When watch directories (or STRM rules) are configured, route rename/move/add events using matching rules;
 		// items moved outside all watched directories are deleted from local STRM storage and SQLite.
@@ -744,11 +819,17 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 				n, derr := s.lifecycle.DeleteMediaTree(ctx, account.ID, item.FileID)
 				if derr != nil {
 					res.Failed++
+					recordItem("失败", item.Path, "移出监控目录清理失败", derr.Error())
 					s.logger.Warn("移出监控目录清理失败", "file_id", item.FileID, "path", item.Path, "error", derr)
 					continue
 				}
 				if n > 0 {
 					res.Deleted += n
+					detail := ""
+					if n > 1 {
+						detail = fmt.Sprintf("联动清理 %d 个条目", n)
+					}
+					recordItem("移出清理", item.Path, detail, "")
 					s.logger.Info("生活事件移出监控目录，已清理本地文件", "event", ev.EventName, "file_id", item.FileID, "path", item.Path, "removed", n)
 					for _, r := range activeRules {
 						changedDirs[r.LocalDir] = struct{}{}
@@ -775,12 +856,19 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 						return nil
 					}
 					handled[child.FileID] = struct{}{}
-					s.applyUpsertTo(ctx, account.ID, child, rule.LocalDir, "overwrite", rule.RemotePath, res)
+					if act, uerr := s.applyUpsertToAction(ctx, account.ID, child, rule.LocalDir, "overwrite", rule.RemotePath, res); uerr != nil {
+						recordItem("失败", child.Path, "写入 STRM 失败", uerr.Error())
+					} else if act == "created" {
+						recordItem("新增", child.Path, "", "")
+					} else if act == "updated" {
+						recordItem(updateAction, child.Path, "", "")
+					}
 					changedDirs[rule.LocalDir] = struct{}{}
 					return nil
 				})
 				if err != nil {
 					res.Failed++
+					recordItem("失败", item.Path, "展开目录失败", err.Error())
 					s.logger.Warn("事件目录展开失败", "file_id", item.FileID, "error", err)
 				}
 				continue
@@ -799,7 +887,13 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 				continue
 			}
 			handled[item.FileID] = struct{}{}
-			s.applyUpsertTo(ctx, account.ID, *item, rule.LocalDir, "overwrite", rule.RemotePath, res)
+			if act, uerr := s.applyUpsertToAction(ctx, account.ID, *item, rule.LocalDir, "overwrite", rule.RemotePath, res); uerr != nil {
+				recordItem("失败", item.Path, "写入 STRM 失败", uerr.Error())
+			} else if act == "created" {
+				recordItem("新增", item.Path, "", "")
+			} else if act == "updated" {
+				recordItem(updateAction, item.Path, "", "")
+			}
 			changedDirs[rule.LocalDir] = struct{}{}
 			continue
 		}
@@ -809,9 +903,14 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 			n, derr := s.lifecycle.DeleteMediaTree(ctx, account.ID, item.FileID)
 			if derr != nil {
 				res.Failed++
+				recordItem("失败", item.Path, "移出根目录清理失败", derr.Error())
 				continue
 			}
-			res.Deleted += n
+			if n > 0 {
+				res.Deleted += n
+				recordItem("移出清理", item.Path, "", "")
+				changedDirs[s.cfg.STRMDir] = struct{}{}
+			}
 			continue
 		}
 		if item.IsDir {
@@ -833,12 +932,19 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 					return nil
 				}
 				handled[child.FileID] = struct{}{}
-				s.applyUpsert(ctx, account.ID, child, res)
+				if act, uerr := s.applyUpsertAction(ctx, account.ID, child, res); uerr != nil {
+					recordItem("失败", child.Path, "写入 STRM 失败", uerr.Error())
+				} else if act == "created" {
+					recordItem("新增", child.Path, "", "")
+				} else if act == "updated" {
+					recordItem(updateAction, child.Path, "", "")
+				}
 				changedDirs[s.cfg.STRMDir] = struct{}{}
 				return nil
 			})
 			if err != nil {
 				res.Failed++
+				recordItem("失败", item.Path, "展开目录失败", err.Error())
 				s.logger.Warn("事件目录展开失败", "file_id", item.FileID, "error", err)
 			}
 			continue
@@ -860,18 +966,42 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 			continue
 		}
 		handled[item.FileID] = struct{}{}
-		s.applyUpsert(ctx, account.ID, *item, res)
+		if act, uerr := s.applyUpsertAction(ctx, account.ID, *item, res); uerr != nil {
+			recordItem("失败", item.Path, "写入 STRM 失败", uerr.Error())
+		} else if act == "created" {
+			recordItem("新增", item.Path, "", "")
+		} else if act == "updated" {
+			recordItem(updateAction, item.Path, "", "")
+		}
 		changedDirs[s.cfg.STRMDir] = struct{}{}
 	}
 
-	if s.embyClient != nil && len(changedDirs) > 0 && (res.Created > 0 || res.Updated > 0 || res.Deleted > 0) {
-		dirs := make([]string, 0, len(changedDirs))
+	hasChanges := res.Created > 0 || res.Updated > 0 || res.Deleted > 0
+	var dirs []string
+	if len(changedDirs) > 0 && hasChanges {
+		dirs = make([]string, 0, len(changedDirs))
 		for d := range changedDirs {
 			dirs = append(dirs, d)
 		}
-		go func() {
-			s.embyClient.RefreshDirectories(context.Background(), dirs)
-		}()
+	}
+	syncEv := notify.LifeSyncEvent{
+		Created:    res.Created,
+		Updated:    res.Updated,
+		Deleted:    res.Deleted,
+		Failed:     res.Failed,
+		Items:      syncItems,
+		EmbyDirs:   dirs,
+		OccurredAt: time.Now(),
+	}
+	if s.embyClient != nil && len(dirs) > 0 {
+		go func(ev notify.LifeSyncEvent) {
+			ev.EmbyRefreshMode = s.embyClient.RefreshDirectories(context.Background(), dirs)
+			if s.notifier != nil && ev.HasActionableContent() {
+				s.notifier.EnqueueLifeSync(ev)
+			}
+		}(syncEv)
+	} else if s.notifier != nil && syncEv.HasActionableContent() {
+		s.notifier.EnqueueLifeSync(syncEv)
 	}
 
 	// Preserve previous cursor if any event failed so it is retried next cycle.
@@ -881,6 +1011,17 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 	cursor.LastEventID = newestID
 	cursor.LastEventTime = newestTime
 	return s.SaveCursor(ctx, cursor)
+}
+
+func lifeSyncUpdateAction(eventName string) string {
+	switch eventName {
+	case "folder_rename", "rename_file":
+		return "重命名"
+	case "move_file", "move_image_file":
+		return "移动"
+	default:
+		return "更新"
+	}
 }
 
 const maxSubtitleBytes = 50 * 1024 * 1024
@@ -1058,36 +1199,50 @@ func matchSTRMRule(item pan115.PanFile, rules []STRMRule) (STRMRule, bool) {
 func itemName(item *pan115.PanFile) *string { return &item.Name }
 
 func (s *Service) applyUpsert(ctx context.Context, accountID int64, item pan115.PanFile, res *RunResult) {
+	_, _ = s.applyUpsertAction(ctx, accountID, item, res)
+}
+
+func (s *Service) applyUpsertAction(ctx context.Context, accountID int64, item pan115.PanFile, res *RunResult) (string, error) {
 	created, updated, err := s.lifecycle.UpsertMediaAndSTRM(ctx, accountID, item, res.RunID)
 	if err != nil {
 		res.Failed++
 		s.logger.Warn("事件写入 STRM 失败", "file_id", item.FileID, "error", err)
-		return
+		return "failed", err
 	}
 	switch {
 	case created:
 		res.Created++
+		return "created", nil
 	case updated:
 		res.Updated++
+		return "updated", nil
 	default:
 		res.Skipped++
+		return "skipped", nil
 	}
 }
 
 func (s *Service) applyUpsertTo(ctx context.Context, accountID int64, item pan115.PanFile, targetDir, policy, stripPrefix string, res *RunResult) {
+	_, _ = s.applyUpsertToAction(ctx, accountID, item, targetDir, policy, stripPrefix, res)
+}
+
+func (s *Service) applyUpsertToAction(ctx context.Context, accountID int64, item pan115.PanFile, targetDir, policy, stripPrefix string, res *RunResult) (string, error) {
 	created, updated, err := s.lifecycle.UpsertMediaAndSTRMTo(ctx, accountID, item, res.RunID, targetDir, policy, stripPrefix)
 	if err != nil {
 		res.Failed++
 		s.logger.Warn("事件写入 STRM 失败", "file_id", item.FileID, "path", item.Path, "error", err)
-		return
+		return "failed", err
 	}
 	switch {
 	case created:
 		res.Created++
+		return "created", nil
 	case updated:
 		res.Updated++
+		return "updated", nil
 	default:
 		res.Skipped++
+		return "skipped", nil
 	}
 }
 

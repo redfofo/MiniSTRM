@@ -221,7 +221,7 @@ export default function AccountsView() {
       <Section
         id="accounts-list"
         title="已接入账号"
-        tip="同一账号可同时保存 Cookie 与 OpenAPI 凭据；缺少对应凭据的策略选项会被禁用。"
+        tip="支持同时保存 Cookie 与 OpenAPI。"
         action={
           <Button
             variant="outline"
@@ -237,7 +237,7 @@ export default function AccountsView() {
         {accountsQuery.isLoading ? (
           <LinesSkeleton rows={3} />
         ) : accounts.length === 0 ? (
-          <EmptyState description="尚未添加任何 115 账号，请在下方扫码或手动录入 Cookie。" />
+          <EmptyState description="暂无 115 账号。" />
         ) : (
           <div className="flex flex-col gap-3">
             {accounts.map((acc) => {
@@ -302,7 +302,7 @@ export default function AccountsView() {
       <Section
         id="accounts-add"
         title="添加或更新凭据"
-        tip="对已存在的主账号重新扫码或录入 Cookie，会自动保留原有 OpenAPI Token 及显式回退策略。"
+        tip="重扫主账号会保留原有 OpenAPI Token。"
         action={
           <ToggleGroup
             type="single"
@@ -444,7 +444,7 @@ export default function AccountsView() {
         )}
       </Section>
 
-      <Section id="emby-bindings" title="Emby 用户绑定" tip="将指定 Emby 用户绑定到 115 子账号，播放时自动走 SHA1 秒传转存。">
+      <Section id="emby-bindings" title="Emby 用户绑定" tip="绑定后播放自动秒传转存至子账号。">
         <form onSubmit={handleCreateBinding} className="flex flex-wrap items-end gap-3">
           <div className="flex min-w-48 flex-1 flex-col gap-1.5">
             <Label htmlFor="emby-user-id">Emby User ID</Label>
@@ -477,7 +477,7 @@ export default function AccountsView() {
         </form>
 
         {bindings.length === 0 ? (
-          <EmptyState description="暂无 Emby 用户绑定记录。" />
+          <EmptyState description="暂无绑定。" />
         ) : (
           <div className="flex flex-col gap-2">
             {bindings.map((b) => (

@@ -54,7 +54,7 @@ func (s *Server) handlePythonHealth(w http.ResponseWriter, _ *http.Request) {
 	running, _ := s.sync.Status()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"status":       "ok",
-		"version":      "0.1.3",
+		"version":      "0.1.4",
 		"sync_running": running,
 	})
 }
