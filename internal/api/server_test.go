@@ -215,3 +215,101 @@ func TestControlPlaneAuthProtection(t *testing.T) {
 		t.Fatalf("expected 401 after logout, got %d %s", recAfter.Code, recAfter.Body.String())
 	}
 }
+
+func TestInitialPasswordHintLifecycle(t *testing.T) {
+	ctx := context.Background()
+	configDir := t.TempDir()
+	db, err := database.Open(filepath.Join(configDir, "ministrm.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Initialize(ctx); err != nil {
+		t.Fatal(err)
+	}
+	authMgr := auth.NewManager(db)
+	pw, err := authMgr.Initialize(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := config.Config{ConfigDir: configDir, RequestTimeout: 5 * time.Second}
+	lc := lifecycle.NewService(cfg, db)
+	pb := playback.NewService(cfg, db, nil, nil)
+	sy := syncsvc.NewService(cfg, db, lc, nil, nil)
+	up := upload.NewService(cfg, db, lc, nil, nil)
+	srv, err := NewServer(cfg, db, observability.NewLiveLogBuffer(50), nil, pb, sy, up, pan115.NewQRLoginManager(nil, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.SetAuth(authMgr)
+
+	getStatus := func(cookie *http.Cookie) auth.Status {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/auth/status", nil)
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status failed: %d %s", rec.Code, rec.Body.String())
+		}
+		var st auth.Status
+		if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+
+	// No file on disk -> no hint.
+	if st := getStatus(nil); st.InitialPasswordHint || st.MustChange {
+		t.Fatalf("expected no hint without file, got %+v", st)
+	}
+
+	// File exists + must_change=1 + unauthenticated -> show hint.
+	if _, err := auth.WriteInitialPassword(configDir, pw); err != nil {
+		t.Fatal(err)
+	}
+	if st := getStatus(nil); !st.InitialPasswordHint || st.Authenticated || st.MustChange {
+		t.Fatalf("expected initial_password_hint=true unauthenticated, got %+v", st)
+	}
+
+	// Login -> authenticated status shows must_change=true and hides initial_password_hint.
+	loginBody, _ := json.Marshal(map[string]string{"username": "admin", "password": pw})
+	reqLogin := httptest.NewRequest(http.MethodPost, "/api/auth/login", bytes.NewReader(loginBody))
+	reqLogin.RemoteAddr = "127.0.0.1:1234"
+	recLogin := httptest.NewRecorder()
+	srv.ServeHTTP(recLogin, reqLogin)
+	if recLogin.Code != http.StatusOK {
+		t.Fatalf("login failed: %d %s", recLogin.Code, recLogin.Body.String())
+	}
+	cookie := recLogin.Result().Cookies()[0]
+	if st := getStatus(cookie); !st.Authenticated || !st.MustChange || st.InitialPasswordHint {
+		t.Fatalf("unexpected authenticated status: %+v", st)
+	}
+
+	// Change password -> removes initial password file and permanently hides hint.
+	pwBody, _ := json.Marshal(map[string]string{"current_password": pw, "new_password": "new-strong-password-123"})
+	reqPW := httptest.NewRequest(http.MethodPost, "/api/auth/password", bytes.NewReader(pwBody))
+	reqPW.AddCookie(cookie)
+	recPW := httptest.NewRecorder()
+	srv.ServeHTTP(recPW, reqPW)
+	if recPW.Code != http.StatusOK {
+		t.Fatalf("change password failed: %d %s", recPW.Code, recPW.Body.String())
+	}
+	if auth.HasInitialPasswordFile(configDir) {
+		t.Fatal("expected initial_admin_password file removed after password change")
+	}
+	if st := getStatus(nil); st.InitialPasswordHint || st.MustChange {
+		t.Fatalf("expected no hint after password change, got %+v", st)
+	}
+
+	// Even if a stale file reappears, must_change=0 prevents showing the hint.
+	if _, err := auth.WriteInitialPassword(configDir, "stale"); err != nil {
+		t.Fatal(err)
+	}
+	if st := getStatus(nil); st.InitialPasswordHint {
+		t.Fatalf("expected no hint when must_change=0 even if file exists, got %+v", st)
+	}
+}

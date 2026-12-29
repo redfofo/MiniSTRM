@@ -6,9 +6,18 @@ import { toast } from 'sonner';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Progress } from '@/components/ui/progress';
 import { Spinner } from '@/components/ui/spinner';
 import { cn } from '@/lib/utils';
-import { api, formatBytes, formatSyncSummary, formatTime, syncModeLabel, syncStatusLabel } from '../api';
+import {
+  api,
+  formatBytes,
+  formatCompactTime,
+  formatDuration,
+  formatTime,
+  syncModeParts,
+  syncStatusLabel,
+} from '../api';
 import { queryClient } from '../query';
 import {
   PlaybackSessionCard,
@@ -17,16 +26,13 @@ import {
   useActivity,
 } from '../components/ActivityCards';
 import { AuthStrategyBadge, CredentialStatusBadge } from '../components/AccountAuthBadges';
-import { EmptyState, LinesSkeleton, PageHeading, Section, StatePanel } from '../components/common';
+import { EmptyState, LinesSkeleton, Section, StatePanel } from '../components/common';
+import { RecordRow, SyncSummaryMetrics } from '../components/RecordRow';
 
 function UsageBar({ percent }: { percent: number }) {
   const pct = Math.max(0, Math.min(100, percent));
   const tone = pct >= 90 ? 'bg-destructive' : pct >= 75 ? 'bg-amber-500' : 'bg-[#FF5A36]';
-  return (
-    <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
-      <div className={cn('h-full rounded-full transition-all', tone)} style={{ width: `${pct}%` }} />
-    </div>
-  );
+  return <Progress value={pct} className="h-1.5" indicatorClassName={tone} />;
 }
 
 function formatUptime(seconds: number): string {
@@ -71,24 +77,16 @@ export default function OverviewView() {
   }
 
   if (bootstrap.isLoading) {
-    return (
-      <>
-        <PageHeading title="概览" />
-        <LinesSkeleton rows={6} />
-      </>
-    );
+    return <LinesSkeleton rows={6} />;
   }
 
   if (bootstrap.isError || !bootstrap.data) {
     return (
-      <>
-        <PageHeading title="概览" />
-        <StatePanel message={bootstrap.error instanceof Error ? bootstrap.error.message : '加载概览失败'}>
-          <Button variant="outline" size="sm" onClick={() => void bootstrap.refetch()}>
-            重试
-          </Button>
-        </StatePanel>
-      </>
+      <StatePanel message={bootstrap.error instanceof Error ? bootstrap.error.message : '加载概览失败'}>
+        <Button variant="outline" size="sm" onClick={() => void bootstrap.refetch()}>
+          重试
+        </Button>
+      </StatePanel>
     );
   }
 
@@ -107,11 +105,6 @@ export default function OverviewView() {
 
   return (
     <>
-      <PageHeading title="概览">
-        {syncRunning && <Badge variant="outline">STRM 同步中</Badge>}
-        {uploads.length > 0 && <Badge variant="outline">{uploads.length} 上传中</Badge>}
-      </PageHeading>
-
       <div className="grid grid-cols-2 gap-2.5 sm:gap-3 lg:grid-cols-4">
         <Card size="sm" className="col-span-2 gap-2 py-2.5 sm:col-span-1 sm:gap-3 sm:py-3">
           <CardHeader className="flex flex-row items-center justify-between gap-2 sm:grid sm:items-start sm:gap-1">
@@ -470,27 +463,40 @@ export default function OverviewView() {
             />
           ) : (
             <div className="flex flex-col gap-2">
-              {data.runs.slice(0, 5).map((run, idx) => (
-                <div key={run.id || run.run_id || idx} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border p-3">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2 text-sm font-medium">
-                      <Badge variant={run.status === 'failed' ? 'destructive' : run.status === 'completed' ? 'secondary' : 'outline'}>
-                        {syncStatusLabel(run.status)}
-                      </Badge>
-                      <span className="truncate">{syncModeLabel(run.mode)}</span>
-                    </div>
-                    <p className="mt-1 text-xs text-muted-foreground tabular-nums">
-                      {formatSyncSummary(run)}
-                    </p>
-                    {run.message && (
-                      <p className={run.status === 'failed' ? 'mt-1 truncate text-xs text-destructive' : 'mt-1 truncate text-xs text-amber-600 dark:text-amber-400'}>
-                        {run.message}
-                      </p>
-                    )}
-                  </div>
-                  <span className="shrink-0 text-xs text-muted-foreground tabular-nums">{formatTime(run.started_at)}</span>
-                </div>
-              ))}
+              {data.runs.slice(0, 5).map((run, idx) => {
+                const mode = syncModeParts(run.mode);
+                return (
+                  <RecordRow
+                    key={run.id || run.run_id || idx}
+                    title={
+                      <>
+                        <Badge variant={run.status === 'failed' ? 'destructive' : run.status === 'completed' ? 'secondary' : 'outline'}>
+                          {syncStatusLabel(run.status)}
+                        </Badge>
+                        <Badge variant="outline" className="font-normal">
+                          {mode.kind}
+                        </Badge>
+                        {mode.target && (
+                          <span className="min-w-0 truncate font-normal text-foreground/90" title={mode.target}>
+                            {mode.target}
+                          </span>
+                        )}
+                      </>
+                    }
+                    meta={<SyncSummaryMetrics run={run} />}
+                    error={run.message || undefined}
+                    errorTone={run.status === 'failed' ? 'error' : 'warning'}
+                    aside={
+                      <>
+                        {(run.elapsed_seconds ?? 0) > 0 && (
+                          <span className="font-mono text-[11px]">{formatDuration(run.elapsed_seconds)}</span>
+                        )}
+                        <span title={formatTime(run.started_at)}>{formatCompactTime(run.started_at)}</span>
+                      </>
+                    }
+                  />
+                );
+              })}
               {syncStatus?.last_checked_at && (
                 <p className="text-right text-[11px] text-muted-foreground tabular-nums">
                   上次增量检查 {formatTime(syncStatus.last_checked_at)}
@@ -516,13 +522,20 @@ export default function OverviewView() {
           ) : (
             <div className="flex flex-col gap-2">
               {data.media.slice(0, 5).map((item) => (
-                <div key={`${item.account_id}-${item.file_id}`} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border p-3">
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-sm font-medium">{item.source_name}</div>
-                    <div className="truncate text-xs text-muted-foreground">{item.remote_path}</div>
-                  </div>
-                  <span className="shrink-0 text-xs text-muted-foreground tabular-nums">{formatBytes(item.size)}</span>
-                </div>
+                <RecordRow
+                  key={`${item.account_id}-${item.file_id}`}
+                  title={
+                    <span className="min-w-0 truncate" title={item.source_name}>
+                      {item.source_name}
+                    </span>
+                  }
+                  detail={
+                    <div className="truncate font-mono text-[11px]" title={item.remote_path}>
+                      {item.remote_path}
+                    </div>
+                  }
+                  aside={<span>{formatBytes(item.size)}</span>}
+                />
               ))}
             </div>
           )}

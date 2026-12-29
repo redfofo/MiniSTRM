@@ -292,11 +292,31 @@ func (s *Service) DecideDelivery(ctx context.Context, pickCode, filePath string,
 	for attempt := range 2 {
 		target, err := s.resolveTarget(ctx, *source, pctx.EmbyUserID, pctx.PlaySessionID)
 		if err != nil {
+			s.logger.Error("115 播放副本准备失败",
+				"pickcode", pickCode,
+				"file", source.Name,
+				"account_id", source.AccountID,
+				"client", pctx.ClientName,
+				"emby_user_id", pctx.EmbyUserID,
+				"attempt", attempt+1,
+				"error", err,
+			)
 			return Delivery{}, &PlaybackError{StatusCode: 502, Message: fmt.Sprintf("115 播放副本准备失败: %v", err)}
 		}
 		link, err := s.resolveDirectLink(ctx, target, pctx.UserIdentity, pctx.UserAgent, forceRefresh)
 		if err != nil {
 			lastErr = err
+			s.logger.Warn("115 直链获取失败",
+				"pickcode", pickCode,
+				"file", source.Name,
+				"account_id", target.AccountID,
+				"is_sub", target.IsSub,
+				"is_copy", target.IsCopy,
+				"client", pctx.ClientName,
+				"attempt", attempt+1,
+				"duration_ms", time.Since(resolveStart).Milliseconds(),
+				"error", err,
+			)
 			if (target.IsSub || target.IsCopy) && attempt == 0 {
 				_ = s.invalidateTransfer(ctx, *source, target)
 				forceRefresh = true

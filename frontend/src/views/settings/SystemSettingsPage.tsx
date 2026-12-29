@@ -12,7 +12,7 @@ import { api } from '../../api';
 import { useAuth } from '../../auth';
 import { usePreferences, type ThemeMode } from '../../preferences';
 import { queryClient } from '../../query';
-import { Notice, PageHeading, Section, SettingRow } from '../../components/common';
+import { Notice, Section, SettingRow } from '../../components/common';
 import { PasswordInput } from '../../components/PasswordInput';
 
 const themeOptions: { value: ThemeMode; label: string }[] = [
@@ -88,8 +88,6 @@ export default function SystemSettingsPage() {
 
   return (
     <>
-      <PageHeading title="外观与安全" />
-
       <Section id="sys-theme" title="外观">
         <SettingRow label="界面主题">
           <ToggleGroup

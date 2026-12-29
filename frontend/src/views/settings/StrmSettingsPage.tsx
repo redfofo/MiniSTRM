@@ -8,9 +8,10 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Spinner } from '@/components/ui/spinner';
 import { Switch } from '@/components/ui/switch';
+import { cn } from '@/lib/utils';
 import { api } from '../../api';
 import { queryClient } from '../../query';
-import { InfoTip, LinesSkeleton, PageHeading, Section, SettingRow } from '../../components/common';
+import { InfoTip, LinesSkeleton, Section, SettingRow } from '../../components/common';
 
 export default function StrmSettingsPage() {
   const bootstrap = useQuery({ queryKey: ['bootstrap'], queryFn: api.bootstrap });
@@ -73,18 +74,11 @@ export default function StrmSettingsPage() {
   }
 
   if (bootstrap.isLoading) {
-    return (
-      <>
-        <PageHeading title="STRM 与直链" />
-        <LinesSkeleton rows={5} />
-      </>
-    );
+    return <LinesSkeleton rows={5} />;
   }
 
   return (
     <>
-      <PageHeading title="STRM 与直链" />
-
       <form onSubmit={save} className="flex flex-col gap-4">
         <Section id="strm-base" title="基础输出">
           <div className="grid gap-3 sm:grid-cols-2">
@@ -162,14 +156,16 @@ export default function StrmSettingsPage() {
           </div>
           <div className="flex flex-wrap gap-1.5 text-[11px] text-muted-foreground">
             {['{{redirect_base}}', '{{pick_code}}', '{{file_id}}', '{{filename}}', '{{encoded_filename}}', '{{cloud_path}}'].map((tok) => (
-              <button
+              <Button
                 key={tok}
                 type="button"
+                variant="outline"
+                size="xs"
                 onClick={() => setStrmTemplate((prev) => prev + tok)}
-                className="rounded border bg-background px-1.5 py-0.5 font-mono hover:bg-accent"
+                className="h-auto rounded px-1.5 py-0.5 font-mono text-[11px] font-normal"
               >
                 {tok}
-              </button>
+              </Button>
             ))}
           </div>
           {(bootstrap.data?.strm_template_presets ?? []).length > 0 && (
@@ -177,20 +173,22 @@ export default function StrmSettingsPage() {
               {(bootstrap.data?.strm_template_presets ?? []).map((preset) => {
                 const active = strmTemplate.trim() === preset.template || (strmTemplate.trim() === '' && preset.id === 'short_path');
                 return (
-                  <button
+                  <Button
                     key={preset.id}
                     type="button"
+                    variant="outline"
                     onClick={() => setStrmTemplate(preset.id === 'short_path' ? '' : preset.template)}
-                    className={`flex flex-col gap-1 rounded-lg border p-3 text-left transition-colors hover:bg-accent ${
-                      active ? 'border-foreground bg-accent/50' : ''
-                    }`}
+                    className={cn(
+                      'flex h-auto flex-col items-stretch justify-start gap-1 rounded-lg p-3 text-left font-normal whitespace-normal',
+                      active && 'border-foreground bg-accent/50',
+                    )}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-sm font-medium">{preset.label}</span>
                       {active && <Badge variant="secondary">当前</Badge>}
                     </div>
                     <code className="truncate rounded bg-muted px-1.5 py-0.5 font-mono text-[11px]">{preset.example}</code>
-                  </button>
+                  </Button>
                 );
               })}
             </div>

@@ -10,7 +10,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Spinner } from '@/components/ui/spinner';
 import { api } from '../../api';
 import { queryClient } from '../../query';
-import { InfoTip, LinesSkeleton, PageHeading, Section } from '../../components/common';
+import { InfoTip, LinesSkeleton, Section } from '../../components/common';
 import { PasswordInput } from '../../components/PasswordInput';
 
 export default function EmbySettingsPage() {
@@ -102,26 +102,26 @@ export default function EmbySettingsPage() {
   }
 
   if (bootstrap.isLoading) {
-    return (
-      <>
-        <PageHeading title="Emby 与播放" />
-        <LinesSkeleton rows={5} />
-      </>
-    );
+    return <LinesSkeleton rows={5} />;
   }
 
   return (
     <>
-      <PageHeading title="Emby 与播放">
-        <Badge variant={embyStatus.data?.available ? 'secondary' : 'outline'}>
-          {embyStatus.data?.available ? `在线${embyStatus.data.version ? ` v${embyStatus.data.version}` : ''}` : '离线'}
-        </Badge>
-        {embyStatus.data?.api_key_valid === true && <Badge variant="secondary">Key 有效</Badge>}
-        {embyStatus.data?.api_key_valid === false && <Badge variant="destructive">Key 无效</Badge>}
-      </PageHeading>
-
       <form onSubmit={save} className="flex flex-col gap-4">
-        <Section id="emby-conn" title="连接配置" tip="保存后立即生效。">
+        <Section
+          id="emby-conn"
+          title="连接配置"
+          tip="保存后立即生效。"
+          action={
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Badge variant={embyStatus.data?.available ? 'secondary' : 'outline'}>
+                {embyStatus.data?.available ? `在线${embyStatus.data.version ? ` v${embyStatus.data.version}` : ''}` : '离线'}
+              </Badge>
+              {embyStatus.data?.api_key_valid === true && <Badge variant="secondary">Key 有效</Badge>}
+              {embyStatus.data?.api_key_valid === false && <Badge variant="destructive">Key 无效</Badge>}
+            </div>
+          }
+        >
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="emby-url" className="flex items-center gap-1.5">

@@ -104,3 +104,59 @@ func TestClientCachesAndDeviceUserResolution(t *testing.T) {
 		t.Fatalf("expected 4 cleared entries, got %d", cleared)
 	}
 }
+
+func TestActiveSessionsAndFetchUserAvatar(t *testing.T) {
+	ctx := context.Background()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Emby-Token") != "KEY" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/emby/Sessions":
+			_ = json.NewEncoder(w).Encode([]any{
+				map[string]any{
+					"Id":                  "sess-1",
+					"Client":              "Plex for Apple TV",
+					"DeviceName":          "Apple TV",
+					"UserId":              "u-42",
+					"UserName":            "火火",
+					"UserPrimaryImageTag": "tag-abc",
+					"RemoteEndPoint":      "10.0.0.52",
+					"NowPlayingItem": map[string]any{
+						"Id":   "item-1",
+						"Name": "测试剧",
+						"Type": "Episode",
+					},
+				},
+			})
+		case "/emby/Users/u-42/Images/Primary":
+			if r.URL.Query().Get("tag") != "tag-abc" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write([]byte("fake-png"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cli := NewClient(srv.URL, "KEY", "", nil)
+	sessions, err := cli.ActiveSessions(ctx)
+	if err != nil {
+		t.Fatalf("ActiveSessions: %v", err)
+	}
+	if len(sessions) != 1 || sessions[0].UserID != "u-42" || sessions[0].UserAvatarTag != "tag-abc" {
+		t.Fatalf("unexpected sessions: %+v", sessions)
+	}
+
+	data, ct, err := cli.FetchUserAvatar(ctx, "u-42", "tag-abc")
+	if err != nil {
+		t.Fatalf("FetchUserAvatar: %v", err)
+	}
+	if ct != "image/png" || string(data) != "fake-png" {
+		t.Fatalf("unexpected avatar: ct=%q data=%q", ct, string(data))
+	}
+}

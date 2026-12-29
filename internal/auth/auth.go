@@ -40,9 +40,10 @@ var (
 
 // Status summarizes authentication state for the admin UI.
 type Status struct {
-	Authenticated bool   `json:"authenticated"`
-	Username      string `json:"username,omitempty"`
-	MustChange    bool   `json:"must_change"`
+	Authenticated       bool   `json:"authenticated"`
+	Username            string `json:"username,omitempty"`
+	MustChange          bool   `json:"must_change"`
+	InitialPasswordHint bool   `json:"initial_password_hint,omitempty"`
 }
 
 // Manager owns MiniSTRM's Python-compatible PBKDF2 admin credentials and session cookies.
@@ -90,12 +91,34 @@ func (m *Manager) Initialize(ctx context.Context) (string, error) {
 	return password, nil
 }
 
+// InitialPasswordPath returns the path to the one-time bootstrap password file.
+func InitialPasswordPath(configDir string) string {
+	return filepath.Join(configDir, "initial_admin_password")
+}
+
+// HasInitialPasswordFile reports whether the bootstrap password file currently exists.
+func HasInitialPasswordFile(configDir string) bool {
+	if strings.TrimSpace(configDir) == "" {
+		return false
+	}
+	info, err := os.Stat(InitialPasswordPath(configDir))
+	return err == nil && !info.IsDir()
+}
+
+// RemoveInitialPassword deletes the bootstrap password file if present.
+func RemoveInitialPassword(configDir string) {
+	if strings.TrimSpace(configDir) == "" {
+		return
+	}
+	_ = os.Remove(InitialPasswordPath(configDir))
+}
+
 // WriteInitialPassword persists a bootstrap password outside logs with 0600 permissions.
 func WriteInitialPassword(configDir, password string) (string, error) {
 	if err := os.MkdirAll(configDir, 0o755); err != nil {
 		return "", err
 	}
-	target := filepath.Join(configDir, "initial_admin_password")
+	target := InitialPasswordPath(configDir)
 	tmp, err := os.CreateTemp(configDir, ".initial_admin_password.*.tmp")
 	if err != nil {
 		return "", err
@@ -187,6 +210,15 @@ func (m *Manager) Status(ctx context.Context, token string) Status {
 		return Status{Authenticated: true, Username: AdminUsername}
 	}
 	return Status{Authenticated: true, Username: username, MustChange: mustChange != 0}
+}
+
+// NeedsPasswordChange reports whether the admin account still uses its bootstrap password.
+func (m *Manager) NeedsPasswordChange(ctx context.Context) bool {
+	var mustChange int
+	if err := m.db.QueryRow(ctx, `SELECT must_change FROM admin_auth WHERE id=1`).Scan(&mustChange); err != nil {
+		return false
+	}
+	return mustChange != 0
 }
 
 // Logout invalidates a session token.

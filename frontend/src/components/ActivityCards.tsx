@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { Fragment, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import * as m from 'motion/react-m';
 import {
@@ -18,6 +18,8 @@ import {
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import { Card } from '@/components/ui/card';
+import { Progress } from '@/components/ui/progress';
 import { cn } from '@/lib/utils';
 import {
   api,
@@ -85,7 +87,7 @@ function ProgressFooter({
         <span className="flex min-w-0 items-center gap-1.5 truncate">{left}</span>
         <span className="shrink-0 font-mono text-[11px] tabular-nums">{right}</span>
       </div>
-      <div className="relative h-1 w-full overflow-hidden rounded-full bg-muted">
+      <Progress value={indeterminate ? undefined : pct} className="h-1" indicatorClassName={barColor}>
         {indeterminate ? (
           <m.div
             className={cn('absolute inset-y-0 w-1/3 rounded-full', barColor)}
@@ -93,15 +95,8 @@ function ProgressFooter({
             animate={{ x: '320%' }}
             transition={{ repeat: Infinity, duration: 1.5, ease: 'easeInOut' }}
           />
-        ) : (
-          <m.div
-            className={cn('h-full rounded-full', barColor)}
-            initial={false}
-            animate={{ width: `${pct}%` }}
-            transition={{ duration: 0.25, ease: 'easeOut' }}
-          />
-        )}
-      </div>
+        ) : undefined}
+      </Progress>
     </div>
   );
 }
@@ -109,6 +104,7 @@ function ProgressFooter({
 export function PlaybackSessionCard({ session }: { session: ActiveSession }) {
   const [posterFailed, setPosterFailed] = useState(false);
   const [backdropFailed, setBackdropFailed] = useState(false);
+  const [failedAvatarURL, setFailedAvatarURL] = useState('');
   const fileName = session.media_path ? session.media_path.split(/[/\\]/).pop() || session.media_path : '';
   const playLabel =
     session.play_method === 'Transcode'
@@ -121,15 +117,31 @@ export function PlaybackSessionCard({ session }: { session: ActiveSession }) {
   const audioParts = [session.audio_language, [session.audio_codec, session.audio_channels].filter(Boolean).join(' ')]
     .filter(Boolean)
     .join(' ');
-  const meta = [
-    session.client,
-    session.device_name,
-    session.user_name,
-    session.remote_ip,
-    formatBitrate(session.bitrate),
-  ]
-    .filter(Boolean)
-    .join(' · ');
+  const avatarURL = session.user_id ? api.embyUserAvatarURL(session.user_id, session.user_avatar_tag) : '';
+  const showAvatar = Boolean(avatarURL && failedAvatarURL !== avatarURL);
+  const metaSegments: React.ReactNode[] = [];
+  if (session.client) metaSegments.push(session.client);
+  if (session.device_name) metaSegments.push(session.device_name);
+  if (session.user_name) {
+    metaSegments.push(
+      <span className="inline">
+        {showAvatar && (
+          <img
+            src={avatarURL}
+            alt=""
+            aria-hidden="true"
+            decoding="async"
+            className="mr-1 inline-block size-4 -translate-y-px rounded-full object-cover align-middle ring-1 ring-border/60"
+            onError={() => setFailedAvatarURL(avatarURL)}
+          />
+        )}
+        {session.user_name}
+      </span>,
+    );
+  }
+  if (session.remote_ip) metaSegments.push(session.remote_ip);
+  const bitrateLabel = formatBitrate(session.bitrate);
+  if (bitrateLabel) metaSegments.push(bitrateLabel);
 
   const hasBackdrop = Boolean(session.backdrop_item_id && session.backdrop_tag && !backdropFailed);
   const backdropURL = hasBackdrop
@@ -137,7 +149,7 @@ export function PlaybackSessionCard({ session }: { session: ActiveSession }) {
     : '';
 
   return (
-    <div className="relative flex h-full min-w-0 flex-col justify-between overflow-hidden rounded-xl border bg-card p-3 shadow-xs sm:p-4">
+    <Card className="relative h-full min-w-0 justify-between gap-0 p-3 sm:p-4">
       {hasBackdrop && (
         <div aria-hidden="true" className="pointer-events-none absolute inset-0 overflow-hidden">
           <img
@@ -177,7 +189,16 @@ export function PlaybackSessionCard({ session }: { session: ActiveSession }) {
             </Badge>
           </div>
 
-          {meta && <p className="truncate text-xs text-muted-foreground">{meta}</p>}
+          {metaSegments.length > 0 && (
+            <p className="truncate text-xs leading-5 text-muted-foreground">
+              {metaSegments.map((seg, idx) => (
+                <Fragment key={idx}>
+                  {idx > 0 && ' · '}
+                  {seg}
+                </Fragment>
+              ))}
+            </p>
+          )}
 
           <div className="mt-1 flex flex-col gap-1">
             <CardRow label="版本">
@@ -208,7 +229,7 @@ export function PlaybackSessionCard({ session }: { session: ActiveSession }) {
         percent={session.percent}
         tone={session.is_paused ? 'warning' : 'accent'}
       />
-    </div>
+    </Card>
   );
 }
 
@@ -225,7 +246,7 @@ export function StrmProgressCard({ running, status }: { running: boolean; status
       : '已完成';
 
   return (
-    <div className="flex min-w-0 flex-col justify-between overflow-hidden rounded-xl border bg-card p-3 shadow-xs sm:p-4">
+    <Card className="min-w-0 justify-between gap-0 p-3 sm:p-4">
       <div className="flex gap-3 sm:gap-3.5">
         <div className="flex aspect-[2/3] w-16 shrink-0 self-start flex-col items-center justify-center gap-1 rounded-lg border bg-muted/60 sm:w-20">
           <FileCode2 className={cn('size-7', isFail ? 'text-destructive' : isDone ? 'text-emerald-500' : 'text-[#FF5A36]')} />
@@ -280,7 +301,7 @@ export function StrmProgressCard({ running, status }: { running: boolean; status
         percent={isDone || isFail ? 100 : 0}
         tone={isFail ? 'danger' : isDone ? 'success' : 'accent'}
       />
-    </div>
+    </Card>
   );
 }
 
@@ -309,7 +330,7 @@ export function UploadProgressCard({ upload }: { upload: ActiveUpload }) {
       : `${upload.percent.toFixed(1)}%${upload.speed_bps > 0 ? ` · ${speedText}` : ''}`;
 
   return (
-    <div className="flex min-w-0 flex-col justify-between overflow-hidden rounded-xl border bg-card p-3 shadow-xs sm:p-4">
+    <Card className="min-w-0 justify-between gap-0 p-3 sm:p-4">
       <div className="flex gap-3 sm:gap-3.5">
         <div className="flex aspect-[2/3] w-16 shrink-0 self-start flex-col items-center justify-center gap-1 rounded-lg border bg-muted/60 sm:w-20">
           {upload.instant_hit ? (
@@ -364,7 +385,7 @@ export function UploadProgressCard({ upload }: { upload: ActiveUpload }) {
         indeterminate={indeterminate}
         tone={meta.tone}
       />
-    </div>
+    </Card>
   );
 }
 

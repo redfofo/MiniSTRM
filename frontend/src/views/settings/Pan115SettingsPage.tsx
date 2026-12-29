@@ -11,7 +11,7 @@ import { Spinner } from '@/components/ui/spinner';
 import { Switch } from '@/components/ui/switch';
 import { api } from '../../api';
 import { queryClient } from '../../query';
-import { InfoTip, LinesSkeleton, PageHeading, Section, SettingRow } from '../../components/common';
+import { InfoTip, LinesSkeleton, Section, SettingRow } from '../../components/common';
 import { PasswordInput } from '../../components/PasswordInput';
 
 const strategyOptions = [
@@ -122,18 +122,11 @@ export default function Pan115SettingsPage() {
   }
 
   if (bootstrap.isLoading) {
-    return (
-      <>
-        <PageHeading title="115 与上传" />
-        <LinesSkeleton rows={5} />
-      </>
-    );
+    return <LinesSkeleton rows={5} />;
   }
 
   return (
     <>
-      <PageHeading title="115 与上传" />
-
       <form onSubmit={save} className="flex flex-col gap-4">
         <Section id="p115-strategy" title="接口策略" tip="保存后立即生效。">
           <div className="grid gap-3 sm:grid-cols-2">

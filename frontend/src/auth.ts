@@ -8,6 +8,7 @@ interface AuthState {
   authenticated: boolean;
   username: string;
   mustChange: boolean;
+  initialPasswordHint: boolean;
   error: string;
   load: () => Promise<AuthStatus>;
   login: (username: string, password: string) => Promise<AuthStatus>;
@@ -21,6 +22,7 @@ export const useAuth = create<AuthState>()((set) => ({
   authenticated: false,
   username: '',
   mustChange: false,
+  initialPasswordHint: false,
   error: '',
   async load() {
     set({ loading: true, error: '' });
@@ -32,6 +34,7 @@ export const useAuth = create<AuthState>()((set) => ({
         authenticated: st.authenticated,
         username: st.username || '',
         mustChange: st.must_change,
+        initialPasswordHint: Boolean(st.initial_password_hint),
       });
       return st;
     } catch (err) {
@@ -50,6 +53,7 @@ export const useAuth = create<AuthState>()((set) => ({
       authenticated: st.authenticated,
       username: st.username || 'admin',
       mustChange: st.must_change,
+      initialPasswordHint: false,
       error: '',
     });
     return st;
@@ -57,10 +61,10 @@ export const useAuth = create<AuthState>()((set) => ({
   async logout() {
     await api.logout();
     queryClient.clear();
-    set({ authenticated: false, username: '', mustChange: false, error: '' });
+    set({ authenticated: false, username: '', mustChange: false, initialPasswordHint: false, error: '' });
   },
   markLoggedOut() {
     queryClient.clear();
-    set({ authenticated: false, username: '', mustChange: false });
+    set({ authenticated: false, username: '', mustChange: false, initialPasswordHint: false });
   },
 }));

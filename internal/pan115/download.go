@@ -4,16 +4,22 @@ import (
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"syscall"
 	"time"
 )
 
+const transientDownloadRetryDelay = 300 * time.Millisecond
+
 // DownloadLink resolves a direct CDN URL and required request headers for pickCode.
-// It applies shared per-mode rate limiting and backs off on 115 throttling errors (HTTP 405/429/503, API 770004).
+// It applies shared per-mode rate limiting, retries once on transient transport errors,
+// and backs off on 115 throttling errors (HTTP 405/429/503, API 770004).
 func (c *Client) DownloadLink(ctx context.Context, pickCode, userAgent string) (DownloadLink, error) {
 	link, err := c.downloadLinkWithRetry(ctx, pickCode, userAgent)
 	if err != nil && c.shouldFallback(ctx) {
@@ -22,9 +28,19 @@ func (c *Client) DownloadLink(ctx context.Context, pickCode, userAgent string) (
 				return DownloadLink{}, serr
 			}
 		}
-		if fbLink, fbErr := c.fallback.downloadLinkWithRetry(ctx, pickCode, userAgent); fbErr == nil {
+		fbLink, fbErr := c.fallback.downloadLinkWithRetry(ctx, pickCode, userAgent)
+		if fbErr == nil {
 			return fbLink, nil
 		}
+		primaryMode := "cookie"
+		if c.authMode == "open" {
+			primaryMode = "open"
+		}
+		fallbackMode := "cookie"
+		if c.fallback.authMode == "open" {
+			fallbackMode = "open"
+		}
+		return DownloadLink{}, fmt.Errorf("primary(%s): %w; fallback(%s): %v", primaryMode, err, fallbackMode, fbErr)
 	}
 	return link, err
 }
@@ -34,9 +50,54 @@ func (c *Client) downloadLinkWithRetry(ctx context.Context, pickCode, userAgent 
 	if c.isLive115Endpoint() {
 		backoffs = []time.Duration{5 * time.Second, 15 * time.Second, 30 * time.Second}
 	}
-	return withRateLimitRetry(ctx, c.rateLimiterFor(bucketDownURL), backoffs, isRateLimitError, func() (DownloadLink, error) {
+	link, err := withRateLimitRetry(ctx, c.rateLimiterFor(bucketDownURL), backoffs, isRateLimitError, func() (DownloadLink, error) {
 		return c.downloadLinkOnce(ctx, pickCode, userAgent)
 	})
+	if err != nil && ctx.Err() == nil && isTransientDownloadError(err) {
+		if c.isLive115Endpoint() {
+			if serr := sleepCtx(ctx, transientDownloadRetryDelay); serr != nil {
+				return DownloadLink{}, err
+			}
+		}
+		lim := c.rateLimiterFor(bucketDownURL)
+		if werr := lim.Wait(ctx); werr != nil {
+			return DownloadLink{}, err
+		}
+		rlink, rerr := c.downloadLinkOnce(ctx, pickCode, userAgent)
+		if rerr == nil {
+			lim.RecordSuccess()
+			return rlink, nil
+		}
+		return DownloadLink{}, rerr
+	}
+	return link, err
+}
+
+func isTransientDownloadError(err error) bool {
+	if err == nil || isRateLimitError(err) {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	if errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNABORTED) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) {
+		return true
+	}
+	var httpErr *HTTPError
+	if errors.As(err, &httpErr) {
+		switch httpErr.Code {
+		case http.StatusBadGateway, http.StatusGatewayTimeout, http.StatusInternalServerError:
+			return true
+		}
+	}
+	return false
 }
 
 func (c *Client) downloadLinkOnce(ctx context.Context, pickCode, userAgent string) (DownloadLink, error) {

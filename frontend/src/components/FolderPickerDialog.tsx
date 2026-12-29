@@ -92,15 +92,16 @@ export function CloudFolderPicker({
           ) : (
             <div className="flex flex-col gap-1">
               {items.map((item) => (
-                <button
+                <Button
                   key={item.id}
                   type="button"
+                  variant="ghost"
                   onClick={() => enter(item)}
-                  className="flex w-full items-center gap-2.5 rounded-lg border border-transparent px-3 py-2 text-left text-sm transition-colors hover:border-border hover:bg-accent"
+                  className="h-auto w-full justify-start gap-2.5 rounded-lg border border-transparent px-3 py-2 text-left text-sm font-normal hover:border-border hover:bg-accent"
                 >
                   <Folder className="size-4 shrink-0 text-muted-foreground" />
                   <span className="min-w-0 flex-1 truncate">{item.name}</span>
-                </button>
+                </Button>
               ))}
             </div>
           )}
@@ -205,15 +206,16 @@ export function CD2FolderPicker({
           ) : (
             <div className="flex flex-col gap-1">
               {items.map((item) => (
-                <button
+                <Button
                   key={item.path}
                   type="button"
+                  variant="ghost"
                   onClick={() => enter(item)}
-                  className="flex w-full items-center gap-2.5 rounded-lg border border-transparent px-3 py-2 text-left text-sm transition-colors hover:border-border hover:bg-accent"
+                  className="h-auto w-full justify-start gap-2.5 rounded-lg border border-transparent px-3 py-2 text-left text-sm font-normal hover:border-border hover:bg-accent"
                 >
                   <Folder className="size-4 shrink-0 text-muted-foreground" />
                   <span className="min-w-0 flex-1 truncate">{item.name}</span>
-                </button>
+                </Button>
               ))}
             </div>
           )}
@@ -324,16 +326,17 @@ export function LocalFolderPicker({
           ) : (
             <div className="flex flex-col gap-1">
               {items.map((item) => (
-                <button
+                <Button
                   key={item.path}
                   type="button"
+                  variant="ghost"
                   onClick={() => void load(item.path)}
-                  className="flex w-full items-center gap-2.5 rounded-lg border border-transparent px-3 py-2 text-left text-sm transition-colors hover:border-border hover:bg-accent"
+                  className="h-auto w-full justify-start gap-2.5 rounded-lg border border-transparent px-3 py-2 text-left text-sm font-normal hover:border-border hover:bg-accent"
                 >
                   <Folder className="size-4 shrink-0 text-muted-foreground" />
                   <span className="min-w-0 flex-1 truncate">{item.name}</span>
                   <span className="hidden truncate font-mono text-xs text-muted-foreground sm:inline">{item.path}</span>
-                </button>
+                </Button>
               ))}
             </div>
           )}

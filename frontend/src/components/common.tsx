@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import { CircleAlert, HelpCircle, Info, TriangleAlert } from 'lucide-react';
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
+import { Button } from '@/components/ui/button';
 import { Card, CardAction, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
 import { Empty, EmptyContent, EmptyDescription, EmptyHeader } from '@/components/ui/empty';
 import { Skeleton } from '@/components/ui/skeleton';
@@ -12,17 +13,19 @@ export function InfoTip({ content, className }: { content: ReactNode; className?
   return (
     <Tooltip delayDuration={120}>
       <TooltipTrigger asChild>
-        <button
+        <Button
           type="button"
+          variant="ghost"
+          size="icon-xs"
           tabIndex={-1}
           aria-label="说明"
           className={cn(
-            'inline-flex size-4 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:text-foreground',
+            'size-4 shrink-0 rounded-full text-muted-foreground hover:text-foreground',
             className,
           )}
         >
           <HelpCircle className="size-3.5" />
-        </button>
+        </Button>
       </TooltipTrigger>
       <TooltipContent side="top" className="max-w-xs text-xs leading-relaxed">
         {content}

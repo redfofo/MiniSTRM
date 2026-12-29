@@ -79,7 +79,7 @@ func TestStrategyClientFallback(t *testing.T) {
 	if err != nil || link.URL != "https://cdn.cookie/ok" {
 		t.Fatalf("DownloadLink fallback failed: %+v err=%v", link, err)
 	}
-	if openDownCalls.Load() != 1 || cookieDownCalls.Load() != 1 {
+	if openDownCalls.Load() != 2 || cookieDownCalls.Load() != 1 {
 		t.Fatalf("unexpected download calls open=%d cookie=%d", openDownCalls.Load(), cookieDownCalls.Load())
 	}
 
@@ -138,4 +138,76 @@ func TestNormalizeAndResolveStrategy(t *testing.T) {
 	if got := ResolveEffectiveStrategy(StrategyCookie, StrategyOpenFirst); got != StrategyCookie {
 		t.Fatalf("expected override cookie, got %q", got)
 	}
+}
+
+func TestDownloadLinkTransientRetryAndErrorDetail(t *testing.T) {
+	ctx := context.Background()
+	var transientCalls, permanentCalls, fallbackCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/app/chrome/downurl":
+			n := transientCalls.Add(1)
+			if n == 1 {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state": true,
+				"data":  map[string]any{"url": "https://cdn.retry/ok"},
+			})
+		case "/open/ufile/downurl":
+			permanentCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state":   false,
+				"errno":   99,
+				"message": "请重新登录",
+			})
+		default:
+			fallbackCalls.Add(1)
+			w.WriteHeader(http.StatusBadGateway)
+		}
+	}))
+	defer srv.Close()
+
+	ep := Endpoints{WebAPI: srv.URL, ProAPI: srv.URL, UplbAPI: srv.URL, QRAPI: srv.URL}
+	cookieCli := NewClient("UID=123_A1_1; CID=x; SEID=y", WithEndpoints(ep))
+	link, err := cookieCli.DownloadLink(ctx, "pc1", "Player/1")
+	if err != nil || link.URL != "https://cdn.retry/ok" || transientCalls.Load() != 2 {
+		t.Fatalf("expected transient retry recovery, link=%+v err=%v calls=%d", link, err, transientCalls.Load())
+	}
+
+	openCli := NewOpenClient("999", "tok", "", time.Now().Add(time.Hour).Unix(), WithEndpoints(ep))
+	if _, err := openCli.DownloadLink(ctx, "pc1", "Player/1"); err == nil || permanentCalls.Load() != 1 {
+		t.Fatalf("expected no retry on permanent API error, err=%v calls=%d", err, permanentCalls.Load())
+	}
+
+	badEP := Endpoints{WebAPI: srv.URL + "/bad", ProAPI: srv.URL + "/bad", UplbAPI: srv.URL, QRAPI: srv.URL}
+	p := NewOpenClient("999", "tok", "", time.Now().Add(time.Hour).Unix(), WithEndpoints(badEP))
+	f := NewClient("UID=123_A1_1; CID=x; SEID=y", WithEndpoints(badEP))
+	both := NewStrategyClient(StrategyOpenFirst, f, p)
+	_, err = both.DownloadLink(ctx, "pc1", "Player/1")
+	if err == nil {
+		t.Fatal("expected error when both primary and fallback fail")
+	}
+	msg := err.Error()
+	if msg == "" || !containsAll(msg, "primary(open)", "fallback(cookie)") {
+		t.Fatalf("expected combined primary+fallback error, got %q", msg)
+	}
+}
+
+func containsAll(s string, subs ...string) bool {
+	for _, sub := range subs {
+		found := false
+		for i := 0; i+len(sub) <= len(s); i++ {
+			if s[i:i+len(sub)] == sub {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
 }

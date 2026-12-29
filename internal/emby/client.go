@@ -374,7 +374,9 @@ type ActiveSession struct {
 	IsSTRM          bool    `json:"is_strm"`
 	Client          string  `json:"client"`
 	DeviceName      string  `json:"device_name"`
+	UserID          string  `json:"user_id,omitempty"`
 	UserName        string  `json:"user_name"`
+	UserAvatarTag   string  `json:"user_avatar_tag,omitempty"`
 	RemoteIP        string  `json:"remote_ip"`
 	IsLocal         bool    `json:"is_local"`
 	IsPaused        bool    `json:"is_paused"`
@@ -418,11 +420,13 @@ func (c *Client) ActiveSessions(ctx context.Context) ([]ActiveSession, error) {
 	}
 
 	var raw []struct {
-		ID                 string `json:"Id"`
-		Client             string `json:"Client"`
-		DeviceName         string `json:"DeviceName"`
-		UserName           string `json:"UserName"`
-		RemoteEndPoint     string `json:"RemoteEndPoint"`
+		ID                  string `json:"Id"`
+		Client              string `json:"Client"`
+		DeviceName          string `json:"DeviceName"`
+		UserID              string `json:"UserId"`
+		UserName            string `json:"UserName"`
+		UserPrimaryImageTag string `json:"UserPrimaryImageTag"`
+		RemoteEndPoint      string `json:"RemoteEndPoint"`
 		PlayState          struct {
 			IsPaused      bool   `json:"IsPaused"`
 			PositionTicks int64  `json:"PositionTicks"`
@@ -581,7 +585,9 @@ func (c *Client) ActiveSessions(ctx context.Context) ([]ActiveSession, error) {
 			IsSTRM:          strings.HasSuffix(strings.ToLower(mediaPath), ".strm"),
 			Client:          s.Client,
 			DeviceName:      s.DeviceName,
+			UserID:          s.UserID,
 			UserName:        s.UserName,
+			UserAvatarTag:   s.UserPrimaryImageTag,
 			RemoteIP:        s.RemoteEndPoint,
 			IsLocal:         isPrivateIP(s.RemoteEndPoint),
 			IsPaused:        s.PlayState.IsPaused,
@@ -637,6 +643,40 @@ func (c *Client) FetchItemImage(ctx context.Context, itemID, imageType, tag stri
 		return nil, "", fmt.Errorf("emby poster HTTP %d", resp.StatusCode)
 	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	if err != nil {
+		return nil, "", err
+	}
+	ct := resp.Header.Get("Content-Type")
+	if ct == "" {
+		ct = "image/jpeg"
+	}
+	return data, ct, nil
+}
+
+// FetchUserAvatar fetches an Emby user's Primary avatar thumbnail without exposing the API key.
+func (c *Client) FetchUserAvatar(ctx context.Context, userID, tag string) ([]byte, string, error) {
+	baseURL, apiKey := c.Config()
+	if baseURL == "" || apiKey == "" || userID == "" {
+		return nil, "", fmt.Errorf("emby unavailable")
+	}
+	endpoint := fmt.Sprintf("%s/emby/Users/%s/Images/Primary?maxWidth=96&quality=85", baseURL, url.PathEscape(userID))
+	if tag != "" {
+		endpoint += "&tag=" + url.QueryEscape(tag)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	req.Header.Set("X-Emby-Token", apiKey)
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 400 {
+		return nil, "", fmt.Errorf("emby user avatar HTTP %d", resp.StatusCode)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
 	if err != nil {
 		return nil, "", err
 	}

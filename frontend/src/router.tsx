@@ -22,9 +22,9 @@ export const router = createBrowserRouter([
     path: '/',
     element: <AppShell />,
     children: [
-      { id: 'overview', index: true, element: <OverviewView />, handle: { title: '概览' } satisfies RouteHandle },
-      { id: 'rules', path: 'rules', element: <RulesView />, handle: { title: '上传与 STRM' } satisfies RouteHandle },
-      { id: 'accounts', path: 'accounts', element: <AccountsView />, handle: { title: '115 账号与策略' } satisfies RouteHandle },
+      { id: 'overview', index: true, element: <OverviewView />, handle: { title: '运行概览' } satisfies RouteHandle },
+      { id: 'rules', path: 'rules', element: <RulesView />, handle: { title: '任务管理' } satisfies RouteHandle },
+      { id: 'accounts', path: 'accounts', element: <AccountsView />, handle: { title: '账号管理' } satisfies RouteHandle },
       { id: 'records', path: 'records', element: <RecordsView />, handle: { title: '记录中心' } satisfies RouteHandle },
       { path: 'records/sync-runs', element: <RecordsView defaultTab="runs" />, handle: { title: '同步记录' } satisfies RouteHandle },
       { path: 'records/playback', element: <RecordsView defaultTab="playback" />, handle: { title: '播放记录' } satisfies RouteHandle },

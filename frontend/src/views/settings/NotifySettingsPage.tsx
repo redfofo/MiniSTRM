@@ -11,7 +11,7 @@ import { Spinner } from '@/components/ui/spinner';
 import { Switch } from '@/components/ui/switch';
 import { api } from '../../api';
 import { queryClient } from '../../query';
-import { InfoTip, LinesSkeleton, PageHeading, Section, SettingRow } from '../../components/common';
+import { InfoTip, LinesSkeleton, Section, SettingRow } from '../../components/common';
 import { PasswordInput } from '../../components/PasswordInput';
 
 export default function NotifySettingsPage() {
@@ -108,24 +108,22 @@ export default function NotifySettingsPage() {
   }
 
   if (bootstrap.isLoading) {
-    return (
-      <>
-        <PageHeading title="消息通知" />
-        <LinesSkeleton rows={5} />
-      </>
-    );
+    return <LinesSkeleton rows={5} />;
   }
 
   return (
     <>
-      <PageHeading title="消息通知">
-        <Badge variant={enabled && tokenConfigured && chatID.trim() ? 'secondary' : 'outline'}>
-          {enabled && tokenConfigured && chatID.trim() ? '已启用' : '未启用'}
-        </Badge>
-      </PageHeading>
-
       <form onSubmit={save} className="flex flex-col gap-4">
-        <Section id="tg-bot" title="Telegram Bot" tip="推送上传/联动异常、Emby 删除联动、生活事件变更与凭据失效告警。">
+        <Section
+          id="tg-bot"
+          title="Telegram Bot"
+          tip="推送上传/联动异常、Emby 删除联动、生活事件变更与凭据失效告警。"
+          action={
+            <Badge variant={enabled && tokenConfigured && chatID.trim() ? 'secondary' : 'outline'}>
+              {enabled && tokenConfigured && chatID.trim() ? '已启用' : '未启用'}
+            </Badge>
+          }
+        >
           <SettingRow label="启用 Telegram 通知" tip="保存后立即生效。">
             <Switch checked={enabled} onCheckedChange={setEnabled} />
           </SettingRow>

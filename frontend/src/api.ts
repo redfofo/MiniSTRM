@@ -4,6 +4,7 @@ export interface AuthStatus {
   authenticated: boolean;
   username?: string;
   must_change: boolean;
+  initial_password_hint?: boolean;
 }
 
 export interface AccountItem {
@@ -89,11 +90,50 @@ export function syncStatusLabel(status?: string): string {
   }
 }
 
+export function syncModeParts(mode?: string): { kind: string; target?: string } {
+  if (!mode) return { kind: '同步' };
+  if (mode === 'incremental') return { kind: '增量' };
+  if (mode.startsWith('strm:')) return { kind: 'STRM', target: mode.slice(5) };
+  return { kind: mode };
+}
+
 export function syncModeLabel(mode?: string): string {
-  if (!mode) return '同步';
-  if (mode === 'incremental') return '增量';
-  if (mode.startsWith('strm:')) return `STRM · ${mode.slice(5)}`;
-  return mode;
+  const parts = syncModeParts(mode);
+  return parts.target ? `${parts.kind} · ${parts.target}` : parts.kind;
+}
+
+export function uploadStateLabel(state?: string): string {
+  switch (state) {
+    case 'completed':
+      return '已完成';
+    case 'failed':
+      return '失败';
+    case 'uploading':
+      return '上传中';
+    case 'pending':
+      return '等待中';
+    case 'hashing':
+      return '校验中';
+    case 'checking':
+      return '检测中';
+    case 'completing':
+      return '合并中';
+    case 'strm':
+      return '生成 STRM';
+    default:
+      return state || '—';
+  }
+}
+
+export function splitPath(path?: string): { name: string; dir: string } {
+  if (!path) return { name: '', dir: '' };
+  const trimmed = path.replace(/[\\/]+$/, '');
+  const idx = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+  if (idx < 0) return { name: trimmed, dir: '' };
+  return {
+    name: trimmed.slice(idx + 1) || trimmed,
+    dir: trimmed.slice(0, idx) || '/',
+  };
 }
 
 export function formatSyncSummary(run: Pick<SyncRunResult, 'scanned' | 'created' | 'updated' | 'skipped' | 'deleted' | 'subtitles' | 'failed'>): string {
@@ -138,7 +178,9 @@ export interface ActiveSession {
   is_strm: boolean;
   client: string;
   device_name: string;
+  user_id?: string;
   user_name: string;
+  user_avatar_tag?: string;
   remote_ip: string;
   is_local: boolean;
   is_paused: boolean;
@@ -536,6 +578,10 @@ export const api = {
     const qs = q.toString();
     return `/api/emby/items/${encodeURIComponent(itemId)}/poster${qs ? `?${qs}` : ''}`;
   },
+  embyUserAvatarURL: (userId: string, tag?: string) => {
+    const qs = tag ? `?tag=${encodeURIComponent(tag)}` : '';
+    return `/api/emby/users/${encodeURIComponent(userId)}/avatar${qs}`;
+  },
 
   uploadJobs: (limit = 100) =>
     request<{ items: UploadJob[]; stats?: UploadStats }>(`/api/upload/jobs?limit=${limit}`),
@@ -646,6 +692,18 @@ export function formatTime(iso?: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
   return d.toLocaleString('zh-CN', { hour12: false });
+}
+
+export function formatCompactTime(iso?: string): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const now = new Date();
+  const datePart = d.getFullYear() === now.getFullYear()
+    ? `${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+    : `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  return `${datePart} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
 export function formatLatency(ms?: number): string {

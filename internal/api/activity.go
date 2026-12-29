@@ -96,6 +96,7 @@ func (s *Server) registerActivityRoutes() {
 	s.mux.HandleFunc("GET /api/activity", s.requireAdmin(s.handleActivity))
 	s.mux.HandleFunc("GET /api/system/stats", s.requireAdmin(s.handleSystemStats))
 	s.mux.HandleFunc("GET /api/emby/items/{id}/poster", s.requireAdmin(s.handleEmbyItemPoster))
+	s.mux.HandleFunc("GET /api/emby/users/{id}/avatar", s.requireAdmin(s.handleEmbyUserAvatar))
 }
 
 func (s *Server) handleActivity(w http.ResponseWriter, r *http.Request) {
@@ -129,6 +130,23 @@ func (s *Server) handleEmbyItemPoster(w http.ResponseWriter, r *http.Request) {
 	tag := r.URL.Query().Get("tag")
 	imgType := r.URL.Query().Get("type")
 	data, ct, err := s.embyClient.FetchItemImage(r.Context(), itemID, imgType, tag)
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	_, _ = w.Write(data)
+}
+
+func (s *Server) handleEmbyUserAvatar(w http.ResponseWriter, r *http.Request) {
+	if s.embyClient == nil || !s.embyClient.Configured() {
+		http.NotFound(w, r)
+		return
+	}
+	userID := r.PathValue("id")
+	tag := r.URL.Query().Get("tag")
+	data, ct, err := s.embyClient.FetchUserAvatar(r.Context(), userID, tag)
 	if err != nil {
 		http.NotFound(w, r)
 		return

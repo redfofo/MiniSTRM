@@ -9,7 +9,7 @@ import { Spinner } from '@/components/ui/spinner';
 import { Switch } from '@/components/ui/switch';
 import { api } from '../../api';
 import { queryClient } from '../../query';
-import { InfoTip, LinesSkeleton, PageHeading, Section, SettingRow } from '../../components/common';
+import { InfoTip, LinesSkeleton, Section, SettingRow } from '../../components/common';
 
 export default function NetworkSettingsPage() {
   const bootstrap = useQuery({ queryKey: ['bootstrap'], queryFn: api.bootstrap });
@@ -50,18 +50,11 @@ export default function NetworkSettingsPage() {
   }
 
   if (bootstrap.isLoading) {
-    return (
-      <>
-        <PageHeading title="网络与代理" />
-        <LinesSkeleton rows={3} />
-      </>
-    );
+    return <LinesSkeleton rows={3} />;
   }
 
   return (
     <>
-      <PageHeading title="网络与代理" />
-
       <form onSubmit={save} className="flex flex-col gap-4">
         <Section id="net-proxy" title="出站代理" tip="仅作用于外部请求，重启生效。">
           <SettingRow label="启用系统代理">

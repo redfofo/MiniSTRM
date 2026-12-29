@@ -250,7 +250,11 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, auth.Status{Authenticated: true, Username: auth.AdminUsername})
 		return
 	}
-	writeJSON(w, http.StatusOK, s.auth.Status(r.Context(), sessionCookieValue(r)))
+	st := s.auth.Status(r.Context(), sessionCookieValue(r))
+	if !st.Authenticated && s.auth.NeedsPasswordChange(r.Context()) && auth.HasInitialPasswordFile(s.cfg.ConfigDir) {
+		st.InitialPasswordHint = true
+	}
+	writeJSON(w, http.StatusOK, st)
 }
 
 func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
@@ -326,6 +330,7 @@ func (s *Server) handleAuthPassword(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": err.Error()})
 		return
 	}
+	auth.RemoveInitialPassword(s.cfg.ConfigDir)
 	http.SetCookie(w, &http.Cookie{
 		Name:     auth.SessionCookieName,
 		Value:    "",

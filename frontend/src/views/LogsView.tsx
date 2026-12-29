@@ -7,7 +7,7 @@ import { Input } from '@/components/ui/input';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import { cn } from '@/lib/utils';
 import { api, type LogEntry } from '../api';
-import { EmptyState, PageHeading, Section } from '../components/common';
+import { EmptyState, Section } from '../components/common';
 
 const levelColors: Record<string, string> = {
   ERROR: 'text-destructive',
@@ -77,21 +77,23 @@ export default function LogsView() {
 
   return (
     <>
-      <PageHeading title="实时日志">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <Badge variant={connected ? 'secondary' : 'outline'}>{connected ? '已连接' : '连接中…'}</Badge>
-        <Button variant="outline" size="sm" onClick={() => setPaused((p) => !p)}>
-          {paused ? <Play /> : <Pause />}
-          {paused ? '继续滚动' : '暂停'}
-        </Button>
-        <Button variant="outline" size="sm" asChild>
-          <a href="/api/logs/download">
-            <Download /> 诊断包
-          </a>
-        </Button>
-        <Button variant="outline" size="sm" onClick={() => void handleClear()}>
-          <Trash2 /> 清空
-        </Button>
-      </PageHeading>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button variant="outline" size="sm" onClick={() => setPaused((p) => !p)}>
+            {paused ? <Play /> : <Pause />}
+            {paused ? '继续滚动' : '暂停'}
+          </Button>
+          <Button variant="outline" size="sm" asChild>
+            <a href="/api/logs/download">
+              <Download /> 诊断包
+            </a>
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => void handleClear()}>
+            <Trash2 /> 清空
+          </Button>
+        </div>
+      </div>
 
       <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:gap-3">
         <div className="relative w-full min-w-0 flex-1 sm:min-w-52">

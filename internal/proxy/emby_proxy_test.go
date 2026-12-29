@@ -1,8 +1,10 @@
 package proxy
 
 import (
+	"bytes"
 	"compress/gzip"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -179,5 +181,34 @@ func TestEmbyGatewayGzipCompression(t *testing.T) {
 	gw.ServeHTTP(nRec, nReq)
 	if nRec.Header().Get("Content-Encoding") != "" || nRec.Body.String() != bigJSON {
 		t.Fatalf("expected gzip;q=0 uncompressed, enc=%q", nRec.Header().Get("Content-Encoding"))
+	}
+}
+
+func TestEmbyGatewayLogsUpstreamProxyError(t *testing.T) {
+	// Point at a closed local server so ReverseProxy immediately fails with connection refused.
+	dead := httptest.NewServer(http.NewServeMux())
+	deadURL := dead.URL
+	dead.Close()
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	gw, err := NewEmbyGateway(deadURL, "", http.NotFoundHandler(), logger)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/emby/Items/1/Images/Primary?X-Emby-Token=secret-token", nil)
+	rec := httptest.NewRecorder()
+	gw.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("expected 502, got %d", rec.Code)
+	}
+	logged := logBuf.String()
+	if !strings.Contains(logged, "Emby 上游代理失败") {
+		t.Fatalf("expected upstream error log, got: %s", logged)
+	}
+	if strings.Contains(logged, "secret-token") {
+		t.Fatalf("expected token redacted from log, got: %s", logged)
 	}
 }

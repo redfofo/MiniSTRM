@@ -13,7 +13,7 @@ import { cn } from '@/lib/utils';
 import { api, type AccountItem, type AuthStrategy, type QRStartResponse } from '../api';
 import { queryClient } from '../query';
 import { CredentialStatusBadge } from '../components/AccountAuthBadges';
-import { EmptyState, LinesSkeleton, Notice, PageHeading, Section, SettingRow } from '../components/common';
+import { EmptyState, LinesSkeleton, Notice, Section, SettingRow } from '../components/common';
 
 const strategyOptions: { value: AuthStrategy; label: string; desc: string }[] = [
   { value: 'cookie', label: '仅 Cookie', desc: '只走 Cookie 接口' },
@@ -216,8 +216,6 @@ export default function AccountsView() {
 
   return (
     <>
-      <PageHeading title="115 账号与策略" />
-
       <Section
         id="accounts-list"
         title="已接入账号"

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"compress/gzip"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -103,6 +104,24 @@ func (g *EmbyGateway) SetUpstream(raw string) error {
 				}
 			}
 			return nil
+		}
+		rp.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+			pctx := playback.BuildContext(r, g.trustedProxies, "")
+			canceled := errors.Is(err, context.Canceled) || errors.Is(r.Context().Err(), context.Canceled)
+			lvl := slog.LevelError
+			msg := "Emby 上游代理失败"
+			if canceled {
+				lvl = slog.LevelWarn
+				msg = "Emby 请求已取消"
+			}
+			g.logger.Log(r.Context(), lvl, msg,
+				"method", r.Method,
+				"uri", observability.RedactURI(r.URL.RequestURI()),
+				"client_ip", pctx.Identity.ClientIP,
+				"canceled", canceled,
+				"error", err,
+			)
+			w.WriteHeader(http.StatusBadGateway)
 		}
 	}
 	g.mu.Lock()

@@ -1,4 +1,5 @@
 import { Badge } from '@/components/ui/badge';
+import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip';
 import { cn } from '@/lib/utils';
 import type { AccountCredentialStatus } from '../api';
 
@@ -36,7 +37,7 @@ const statusStyles: Record<
   invalid: {
     badge: 'border-destructive/35 bg-destructive/10 text-destructive dark:border-destructive/40 dark:bg-destructive/15',
     dot: 'bg-destructive',
-    text: '失效',
+    text: '失效或过期',
   },
   unknown: {
     badge: 'border-amber-500/35 bg-amber-500/10 text-amber-700 dark:border-amber-400/30 dark:bg-amber-400/10 dark:text-amber-300',
@@ -74,15 +75,26 @@ export function CredentialStatusBadge({
     ? 'unconfigured'
     : status ?? (loading ? 'loading' : 'unknown');
   const style = statusStyles[effective];
-  const title = message
-    ? `${label}：${style.text}（${message}）`
-    : `${label}：${style.text}`;
 
   return (
-    <Badge variant="outline" title={title} className={cn('gap-1.5', style.badge, className)}>
-      <span aria-hidden="true" className={cn('size-1.5 shrink-0 rounded-full', style.dot)} />
-      <span>{label}</span>
-      <span className="opacity-85">{style.text}</span>
-    </Badge>
+    <Tooltip delayDuration={150}>
+      <TooltipTrigger asChild>
+        <Badge
+          variant="outline"
+          tabIndex={0}
+          className={cn('cursor-default gap-1.5', style.badge, className)}
+        >
+          <span aria-hidden="true" className={cn('size-1.5 shrink-0 rounded-full', style.dot)} />
+          <span>{label}</span>
+          <span className="sr-only">：{style.text}</span>
+        </Badge>
+      </TooltipTrigger>
+      <TooltipContent side="top" className="max-w-xs text-xs leading-relaxed">
+        <div className="font-medium">
+          {label}：{style.text}
+        </div>
+        {message && <div className="mt-0.5 break-all opacity-85">{message}</div>}
+      </TooltipContent>
+    </Tooltip>
   );
 }

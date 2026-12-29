@@ -23,10 +23,22 @@ import {
 import { Input } from '@/components/ui/input';
 import { Spinner } from '@/components/ui/spinner';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
-import { api, formatBytes, formatLatency, formatSyncSummary, formatTime, syncModeLabel, syncStatusLabel } from '../api';
+import {
+  api,
+  formatBytes,
+  formatCompactTime,
+  formatDuration,
+  formatLatency,
+  formatTime,
+  splitPath,
+  syncModeParts,
+  syncStatusLabel,
+  uploadStateLabel,
+} from '../api';
 import { queryClient } from '../query';
 import { UploadProgressCard, useActivity } from '../components/ActivityCards';
-import { EmptyState, LinesSkeleton, PageHeading, Section } from '../components/common';
+import { EmptyState, LinesSkeleton, Section } from '../components/common';
+import { RecordRow, SyncSummaryMetrics } from '../components/RecordRow';
 
 type TabKey = 'runs' | 'uploads' | 'playback' | 'media';
 type UploadFilter = 'all' | 'rapid' | 'upload' | 'failed' | 'uploading' | 'completed';
@@ -216,12 +228,6 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
 
   return (
     <>
-      <PageHeading title="记录中心">
-        <Button variant="outline" size="sm" onClick={refreshCurrent}>
-          <RefreshCw /> 刷新
-        </Button>
-      </PageHeading>
-
       <div className="flex flex-wrap items-center justify-between gap-2">
         <ToggleGroup
           type="single"
@@ -234,17 +240,22 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
           <ToggleGroupItem value="playback">播放记录</ToggleGroupItem>
           <ToggleGroupItem value="media">媒体文件</ToggleGroupItem>
         </ToggleGroup>
-        {tab !== 'runs' && (
-          <div className="relative w-full sm:w-64">
-            <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
-            <Input
-              placeholder="筛选关键字…"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              className="h-8 pl-8 text-xs"
-            />
-          </div>
-        )}
+        <div className="flex w-full items-center gap-2 sm:w-auto">
+          {tab !== 'runs' && (
+            <div className="relative min-w-0 flex-1 sm:w-64 sm:flex-none">
+              <Search className="pointer-events-none absolute top-1/2 left-2.5 size-3.5 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                placeholder="筛选关键字…"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                className="h-8 pl-8 text-xs"
+              />
+            </div>
+          )}
+          <Button variant="outline" size="sm" onClick={refreshCurrent}>
+            <RefreshCw /> 刷新
+          </Button>
+        </div>
       </div>
 
       {tab === 'runs' && (
@@ -279,27 +290,38 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
               {bootstrap.data.runs.map((run, idx) => {
                 const runId = run.id || run.run_id || '';
                 const canDelete = Boolean(runId) && run.status !== 'running';
+                const mode = syncModeParts(run.mode);
                 return (
-                  <div key={runId || idx} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border p-3">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
+                  <RecordRow
+                    key={runId || idx}
+                    title={
+                      <>
                         <Badge variant={run.status === 'failed' ? 'destructive' : run.status === 'completed' ? 'secondary' : 'outline'}>
                           {syncStatusLabel(run.status)}
                         </Badge>
-                        <span>{syncModeLabel(run.mode)}</span>
-                      </div>
-                      <p className="mt-1 text-xs text-muted-foreground tabular-nums">
-                        {formatSyncSummary(run)}
-                      </p>
-                      {run.message && (
-                        <p className={run.status === 'failed' ? 'mt-1 text-xs text-destructive [overflow-wrap:anywhere]' : 'mt-1 text-xs text-amber-600 dark:text-amber-400 [overflow-wrap:anywhere]'}>
-                          {run.message}
-                        </p>
-                      )}
-                    </div>
-                    <div className="flex shrink-0 items-center gap-2">
-                      <span className="text-xs text-muted-foreground tabular-nums">{formatTime(run.started_at)}</span>
-                      {canDelete && (
+                        <Badge variant="outline" className="font-normal">
+                          {mode.kind}
+                        </Badge>
+                        {mode.target && (
+                          <span className="min-w-0 truncate font-normal text-foreground/90" title={mode.target}>
+                            {mode.target}
+                          </span>
+                        )}
+                      </>
+                    }
+                    meta={<SyncSummaryMetrics run={run} />}
+                    error={run.message || undefined}
+                    errorTone={run.status === 'failed' ? 'error' : 'warning'}
+                    aside={
+                      <>
+                        {(run.elapsed_seconds ?? 0) > 0 && (
+                          <span className="font-mono text-[11px]">{formatDuration(run.elapsed_seconds)}</span>
+                        )}
+                        <span title={formatTime(run.started_at)}>{formatCompactTime(run.started_at)}</span>
+                      </>
+                    }
+                    actions={
+                      canDelete ? (
                         <Button
                           variant="ghost"
                           size="icon-sm"
@@ -309,9 +331,9 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
                         >
                           {deletingKey === `run:${runId}` ? <Spinner /> : <Trash2 className="size-3.5 text-muted-foreground" />}
                         </Button>
-                      )}
-                    </div>
-                  </div>
+                      ) : undefined
+                    }
+                  />
                 );
               })}
             </div>
@@ -440,57 +462,91 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
             <EmptyState description={uploads.data?.items.length ? '没有符合筛选条件的上传任务。' : '暂无本地监控上传任务。'} />
           ) : (
             <div className="flex flex-col gap-2">
-              {filteredUploads.map((job) => (
-                <div key={job.id} className="flex flex-wrap items-center justify-between gap-3 rounded-lg border p-3">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
-                      <Badge variant={job.state === 'failed' ? 'destructive' : job.state === 'completed' ? 'secondary' : 'outline'}>
-                        {job.state}
-                      </Badge>
-                      {job.state === 'completed' && job.upload_mode === 'rapid' && (
-                        <Badge variant="secondary" className="gap-1">
-                          <Zap className="size-3 text-amber-500" />
-                          秒传
+              {filteredUploads.map((job) => {
+                const remote = splitPath(job.remote_path);
+                const local = splitPath(job.local_path);
+                const showAttempt = job.attempt > 1 || job.state === 'failed';
+                return (
+                  <RecordRow
+                    key={job.id}
+                    title={
+                      <>
+                        <span className="min-w-0 truncate" title={job.remote_path}>
+                          {remote.name || job.remote_path}
+                        </span>
+                        <Badge variant={job.state === 'failed' ? 'destructive' : job.state === 'completed' ? 'secondary' : 'outline'}>
+                          {uploadStateLabel(job.state)}
                         </Badge>
-                      )}
-                      {job.state === 'completed' && job.upload_mode === 'upload' && (
-                        <Badge variant="outline" className="gap-1">
-                          <Upload className="size-3 text-sky-500" />
-                          上传
-                        </Badge>
-                      )}
-                      {job.target_type === 'cd2' && <Badge variant="secondary">CD2</Badge>}
-                      <span className="truncate">{job.remote_path}</span>
-                    </div>
-                    <p className="mt-1 truncate text-xs text-muted-foreground">
-                      {job.local_path} · {formatBytes(job.size)} · 第 {job.attempt} 次
-                    </p>
-                    {job.last_error && <p className="mt-1 text-xs text-destructive [overflow-wrap:anywhere]">{job.last_error}</p>}
-                  </div>
-                  <div className="flex shrink-0 items-center gap-2">
-                    <span className="hidden text-xs text-muted-foreground tabular-nums sm:inline">
-                      {formatTime(job.updated_at)}
-                    </span>
-                    {job.state === 'failed' && (
-                      <Button variant="outline" size="sm" disabled={retryingId === job.id || retryingAll || deletingKey === `upload:${job.id}`} onClick={() => void retryJob(job.id)}>
-                        {retryingId === job.id ? <Spinner /> : <RotateCcw />}
-                        重试
-                      </Button>
-                    )}
-                    {(job.state === 'failed' || job.state === 'completed') && (
-                      <Button
-                        variant="ghost"
-                        size="icon-sm"
-                        title="清理该任务"
-                        disabled={deletingKey === `upload:${job.id}` || retryingId === job.id || retryingAll || clearing}
-                        onClick={() => void deleteUploadJob(job.id)}
-                      >
-                        {deletingKey === `upload:${job.id}` ? <Spinner /> : <Trash2 className="size-3.5 text-muted-foreground" />}
-                      </Button>
-                    )}
-                  </div>
-                </div>
-              ))}
+                        {job.state === 'completed' && job.upload_mode === 'rapid' && (
+                          <Badge variant="secondary" className="gap-1">
+                            <Zap className="size-3 text-amber-500" />
+                            秒传
+                          </Badge>
+                        )}
+                        {job.state === 'completed' && job.upload_mode === 'upload' && (
+                          <Badge variant="outline" className="gap-1">
+                            <Upload className="size-3 text-sky-500" />
+                            上传
+                          </Badge>
+                        )}
+                        {job.target_type === 'cd2' && <Badge variant="outline">CD2</Badge>}
+                      </>
+                    }
+                    meta={
+                      <>
+                        <span className="tabular-nums">{formatBytes(job.size)}</span>
+                        {showAttempt && (
+                          <span className={job.state === 'failed' ? 'text-destructive/90' : undefined}>
+                            第 {job.attempt} 次
+                          </span>
+                        )}
+                      </>
+                    }
+                    detail={
+                      <div className="flex flex-col gap-0.5 font-mono text-[11px]">
+                        <div className="truncate" title={`${job.local_path} → ${job.remote_path}`}>
+                          <span className="mr-1.5 font-sans text-muted-foreground/70">云端</span>
+                          {remote.dir || job.remote_path}
+                        </div>
+                        {local.dir && (
+                          <div className="truncate text-muted-foreground/80" title={job.local_path}>
+                            <span className="mr-1.5 font-sans text-muted-foreground/70">本地</span>
+                            {local.dir}
+                          </div>
+                        )}
+                      </div>
+                    }
+                    error={job.last_error || undefined}
+                    aside={<span title={formatTime(job.updated_at)}>{formatCompactTime(job.updated_at)}</span>}
+                    actions={
+                      <>
+                        {job.state === 'failed' && (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            disabled={retryingId === job.id || retryingAll || deletingKey === `upload:${job.id}`}
+                            onClick={() => void retryJob(job.id)}
+                          >
+                            {retryingId === job.id ? <Spinner /> : <RotateCcw />}
+                            重试
+                          </Button>
+                        )}
+                        {(job.state === 'failed' || job.state === 'completed') && (
+                          <Button
+                            variant="ghost"
+                            size="icon-sm"
+                            title="清理该任务"
+                            disabled={deletingKey === `upload:${job.id}` || retryingId === job.id || retryingAll || clearing}
+                            onClick={() => void deleteUploadJob(job.id)}
+                          >
+                            {deletingKey === `upload:${job.id}` ? <Spinner /> : <Trash2 className="size-3.5 text-muted-foreground" />}
+                          </Button>
+                        )}
+                      </>
+                    }
+                  />
+                );
+              })}
             </div>
           )}
         </Section>
@@ -526,34 +582,53 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
             <EmptyState description={playback.data?.items.length ? '没有匹配的播放记录。' : '暂无播放解析记录。'} />
           ) : (
             <div className="flex flex-col gap-2">
-              {filteredPlayback.map((rec) => (
-                <div key={rec.id} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border p-3">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
-                      <Badge variant="secondary">{rec.mode}</Badge>
-                      <Badge variant="outline" className="font-mono text-[11px] tabular-nums">
-                        {formatLatency(rec.resolve_ms)}
-                      </Badge>
-                      <span className="truncate">{rec.file_path || rec.pick_code}</span>
-                    </div>
-                    <p className="mt-1 text-xs text-muted-foreground">
-                      客户端 {rec.client || '未知'} · pickcode {rec.pick_code} · 复用 {rec.reuse_count} 次
-                    </p>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-2">
-                    <span className="text-xs text-muted-foreground tabular-nums">{formatTime(rec.last_played_at)}</span>
-                    <Button
-                      variant="ghost"
-                      size="icon-sm"
-                      title="删除记录"
-                      disabled={deletingKey === `playback:${rec.id}` || clearing}
-                      onClick={() => void deletePlaybackRecord(rec.id)}
-                    >
-                      {deletingKey === `playback:${rec.id}` ? <Spinner /> : <Trash2 className="size-3.5 text-muted-foreground" />}
-                    </Button>
-                  </div>
-                </div>
-              ))}
+              {filteredPlayback.map((rec) => {
+                const file = splitPath(rec.file_path);
+                return (
+                  <RecordRow
+                    key={rec.id}
+                    title={
+                      <span className="min-w-0 truncate" title={rec.file_path || rec.pick_code}>
+                        {file.name || rec.pick_code}
+                      </span>
+                    }
+                    meta={
+                      <>
+                        <Badge variant="secondary" className="font-normal">
+                          {rec.mode}
+                        </Badge>
+                        <span>{rec.client || '未知客户端'}</span>
+                        <span className="font-mono text-[11px] tabular-nums">{formatLatency(rec.resolve_ms)}</span>
+                        {rec.reuse_count > 0 && <span className="tabular-nums">复用 {rec.reuse_count} 次</span>}
+                      </>
+                    }
+                    detail={
+                      <div className="flex items-center gap-2 font-mono text-[11px]">
+                        {file.dir && file.dir !== '/' && (
+                          <span className="min-w-0 truncate" title={rec.file_path}>
+                            {file.dir}
+                          </span>
+                        )}
+                        <span className="shrink-0 text-muted-foreground/70" title={`pickcode: ${rec.pick_code}`}>
+                          #{rec.pick_code}
+                        </span>
+                      </div>
+                    }
+                    aside={<span title={formatTime(rec.last_played_at)}>{formatCompactTime(rec.last_played_at)}</span>}
+                    actions={
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        title="删除记录"
+                        disabled={deletingKey === `playback:${rec.id}` || clearing}
+                        onClick={() => void deletePlaybackRecord(rec.id)}
+                      >
+                        {deletingKey === `playback:${rec.id}` ? <Spinner /> : <Trash2 className="size-3.5 text-muted-foreground" />}
+                      </Button>
+                    }
+                  />
+                );
+              })}
             </div>
           )}
         </Section>
@@ -568,20 +643,33 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
           ) : (
             <div className="flex flex-col gap-2">
               {filteredMedia.map((m) => (
-                <div key={`${m.account_id}-${m.file_id}`} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border p-3">
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-sm font-medium">{m.source_name}</div>
-                    <p className="truncate text-xs text-muted-foreground">
-                      {m.remote_path} → {m.strm_path}
-                    </p>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-2">
-                    <Badge variant="outline">{formatBytes(m.size)}</Badge>
-                    <span className="hidden text-xs text-muted-foreground tabular-nums md:inline">
-                      {formatTime(m.updated_at)}
+                <RecordRow
+                  key={`${m.account_id}-${m.file_id}`}
+                  title={
+                    <span className="min-w-0 truncate" title={m.source_name}>
+                      {m.source_name}
                     </span>
-                  </div>
-                </div>
+                  }
+                  detail={
+                    <div className="flex flex-col gap-0.5 font-mono text-[11px]">
+                      <div className="truncate" title={m.remote_path}>
+                        <span className="mr-1.5 font-sans text-muted-foreground/70">云端</span>
+                        {m.remote_path}
+                      </div>
+                      <div className="truncate text-muted-foreground/80" title={m.strm_path}>
+                        <span className="mr-1.5 font-sans text-muted-foreground/70">STRM</span>
+                        {m.strm_path}
+                      </div>
+                    </div>
+                  }
+                  aside={
+                    <>
+                      <span>{formatBytes(m.size)}</span>
+                      <span className="text-muted-foreground/50">·</span>
+                      <span title={formatTime(m.updated_at)}>{formatCompactTime(m.updated_at)}</span>
+                    </>
+                  }
+                />
               ))}
             </div>
           )}

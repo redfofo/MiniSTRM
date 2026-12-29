@@ -68,9 +68,9 @@ interface NavigationItem {
 }
 
 const navigation: NavigationItem[] = [
-  { to: '/', title: '概览', short: '概览', icon: LayoutDashboard, ids: ['overview'] },
-  { to: '/rules', title: '上传与 STRM', short: '规则', icon: FolderSync, ids: ['rules'] },
-  { to: '/accounts', title: '115 账号与策略', short: '账号', icon: Cloud, ids: ['accounts'] },
+  { to: '/', title: '运行概览', short: '概览', icon: LayoutDashboard, ids: ['overview'] },
+  { to: '/rules', title: '任务管理', short: '任务', icon: FolderSync, ids: ['rules'] },
+  { to: '/accounts', title: '账号管理', short: '账号', icon: Cloud, ids: ['accounts'] },
   { to: '/records', title: '记录中心', short: '记录', icon: History, ids: ['records'] },
   { to: '/settings', title: '系统设置', short: '设置', icon: Settings, ids: ['settings'] },
 ];
@@ -93,17 +93,41 @@ function Brand({ className }: { className?: string }) {
   );
 }
 
-function StandalonePage({ children }: { children: React.ReactNode }) {
+function StandalonePage({ children, showBrand = true }: { children: React.ReactNode; showBrand?: boolean }) {
+  const theme = usePreferences((state) => state.theme);
+  const setTheme = usePreferences((state) => state.setTheme);
+  const dark = isDark(theme);
+
   return (
-    <main
-      id="main-content"
-      tabIndex={-1}
-      className="mx-auto flex min-h-dvh w-full max-w-sm flex-col justify-center gap-6 px-4 py-10 outline-none"
-    >
-      <Brand />
-      {children}
-      <Toaster position="top-center" />
-    </main>
+    <div className="relative flex min-h-dvh w-full items-center justify-center overflow-hidden bg-background">
+      {/* Subtle dual-tone ambient glow echoing the MiniSTRM logo (cloud blue + play coral) */}
+      <div aria-hidden="true" className="pointer-events-none fixed inset-0 overflow-hidden">
+        <div className="absolute -top-32 -left-32 size-[32rem] rounded-full bg-[#38bdf8]/[0.09] blur-[110px] dark:bg-[#38bdf8]/[0.13]" />
+        <div className="absolute -right-32 -bottom-32 size-[30rem] rounded-full bg-[#ff5a36]/[0.08] blur-[110px] dark:bg-[#ff5a36]/[0.12]" />
+        <div className="absolute inset-0 bg-[radial-gradient(color-mix(in_oklch,var(--foreground)_9%,transparent)_1px,transparent_1px)] [background-size:24px_24px] [mask-image:radial-gradient(ellipse_62%_56%_at_50%_50%,#000_25%,transparent_100%)]" />
+      </div>
+
+      <Button
+        type="button"
+        variant="ghost"
+        size="icon"
+        aria-label={dark ? '切换到浅色主题' : '切换到深色主题'}
+        onClick={() => setTheme(dark ? 'light' : 'dark')}
+        className="fixed top-4 right-4 z-10 size-9 rounded-full text-muted-foreground hover:bg-card/80 hover:text-foreground"
+      >
+        {dark ? <Sun className="size-4" /> : <Moon className="size-4" />}
+      </Button>
+
+      <main
+        id="main-content"
+        tabIndex={-1}
+        className="relative z-10 mx-auto flex w-full max-w-[424px] flex-col items-center justify-center gap-6 px-4 py-10 outline-none"
+      >
+        {showBrand && <Brand className="self-center" />}
+        <div className="w-full">{children}</div>
+        <Toaster position="top-center" />
+      </main>
+    </div>
   );
 }
 
@@ -118,7 +142,7 @@ function AccountMenu() {
     queryFn: api.bootstrap,
     staleTime: 60_000,
   });
-  const version = bootstrap.data?.version || '0.1.8';
+  const version = bootstrap.data?.version || '0.1.9';
 
   async function signOut() {
     if (loggingOut) return;
@@ -189,8 +213,8 @@ function AppSidebar({ routeIds }: { routeIds: string[] }) {
       <SidebarHeader>
         <SidebarMenu>
           <SidebarMenuItem>
-            <SidebarMenuButton asChild size="lg" tooltip="MiniSTRM 概览">
-              <Link to="/" aria-label="MiniSTRM 概览">
+            <SidebarMenuButton asChild size="lg" tooltip="MiniSTRM 运行概览">
+              <Link to="/" aria-label="MiniSTRM 运行概览">
                 <Brand />
               </Link>
             </SidebarMenuButton>
@@ -271,7 +295,7 @@ export function AppShell() {
   if (!ready) {
     return (
       <StandalonePage>
-        <p role="status" className="text-sm text-muted-foreground">
+        <p role="status" className="text-center text-sm text-muted-foreground">
           正在读取登录状态…
         </p>
       </StandalonePage>
@@ -292,7 +316,7 @@ export function AppShell() {
 
   if (!authenticated) {
     return (
-      <StandalonePage>
+      <StandalonePage showBrand={false}>
         <LoginView />
       </StandalonePage>
     );

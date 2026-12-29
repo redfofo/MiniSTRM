@@ -14,7 +14,7 @@ import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
 import { api, type LifeEventRule, type STRMRule, type UploadRule } from '../api';
 import { queryClient } from '../query';
 import { StrmProgressCard, UploadProgressCard, useActivity } from '../components/ActivityCards';
-import { EmptyState, LinesSkeleton, PageHeading, Section, SettingRow } from '../components/common';
+import { EmptyState, LinesSkeleton, Section, SettingRow } from '../components/common';
 import { CD2FolderPicker, CloudFolderPicker, LocalFolderPicker } from '../components/FolderPickerDialog';
 
 type RuleTab = 'upload' | 'strm' | 'life';
@@ -339,13 +339,13 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
 
   return (
     <>
-      <PageHeading title="上传与 STRM">
-        <ToggleGroup type="single" variant="outline" size="sm" value={tab} onValueChange={(v) => v && setTab(v as RuleTab)}>
+      <div className="flex flex-wrap items-center gap-2">
+        <ToggleGroup type="single" variant="outline" value={tab} onValueChange={(v) => v && setTab(v as RuleTab)}>
           <ToggleGroupItem value="upload">监控上传 ({uploadRules.length})</ToggleGroupItem>
           <ToggleGroupItem value="strm">STRM 生成 ({strmRules.length})</ToggleGroupItem>
           <ToggleGroupItem value="life">生活事件 ({lifeRules.length})</ToggleGroupItem>
         </ToggleGroup>
-      </PageHeading>
+      </div>
 
       {tab === 'upload' && (
         <>
