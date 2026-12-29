@@ -769,6 +769,7 @@ WHERE id=?`,
 		uploadMode, doneAt, res.SHA1, res.FileID, res.PickCode, doneAt, jobID,
 	)
 
+	skipDeleteLocal := false
 	if rule.GenerateSTRM && s.lifecycle != nil && res.PickCode != "" && isVideoFile(localPath) {
 		s.updateActiveUpload(activeKey, "strm", info.Size(), info.Size(), res.InstantHit, "")
 		panItem := pan115.PanFile{
@@ -831,8 +832,72 @@ WHERE id=?`,
 				})
 			}
 		}
+	} else if rule.GenerateSTRM && s.lifecycle != nil && res.PickCode != "" && lifecycle.IsSubtitleFile(localPath) {
+		const maxLocalSubtitleBytes = 50 * 1024 * 1024
+		panItem := pan115.PanFile{
+			FileID:     res.FileID,
+			ParentID:   parentID,
+			Name:       res.Name,
+			IsDir:      false,
+			PickCode:   res.PickCode,
+			Size:       res.Size,
+			SHA1:       res.SHA1,
+			ModifiedAt: info.ModTime().Unix(),
+			Path:       remotePath,
+		}
+		stripPrefix := ""
+		if strings.TrimSpace(rule.STRMDir) != "" {
+			stripPrefix = rule.RemotePath
+		}
+		targetDir := rule.STRMDir
+		if strings.TrimSpace(targetDir) == "" {
+			_, targetDir, _ = s.lifecycle.RuntimeConfig()
+		}
+		localRel := remotePath
+		if stripPrefix != "" && stripPrefix != "/" {
+			prefix := strings.TrimRight(config.NormalizeCloudPath(stripPrefix), "/")
+			if strings.HasPrefix(localRel, prefix+"/") {
+				localRel = strings.TrimPrefix(localRel, prefix+"/")
+			}
+		}
+		if tp, perr := strm.TargetCompanionPath(targetDir, localRel); perr == nil {
+			if absSrc, e1 := filepath.Abs(localPath); e1 == nil {
+				if absDst, e2 := filepath.Abs(tp); e2 == nil && absSrc == absDst {
+					skipDeleteLocal = true
+				}
+			}
+		}
+		dlFn := func(_ context.Context) ([]byte, error) {
+			if info.Size() > maxLocalSubtitleBytes {
+				return nil, fmt.Errorf("subtitle exceeds %d bytes", maxLocalSubtitleBytes)
+			}
+			return os.ReadFile(localPath)
+		}
+		if created, updated, serr := s.lifecycle.UpsertSubtitleFile(ctx, accountID, panItem, "upload", rule.STRMDir, "overwrite", dlFn, stripPrefix); serr != nil {
+			skipDeleteLocal = true
+			s.logger.Warn("上传字幕成功但保存到本地 STRM 目录失败，已保留原文件", "path", remotePath, "error", serr)
+			if s.notifier != nil {
+				s.notifier.EnqueueUploadLinkageFailure(notify.UploadLinkageFailureEvent{
+					FileName:   res.Name,
+					RemotePath: remotePath,
+					RuleName:   rule.Name,
+					Stage:      "subtitle",
+					Error:      serr.Error(),
+					OccurredAt: time.Now(),
+				})
+			}
+		} else {
+			if created || updated {
+				s.logger.Info("上传字幕已同步到本地 STRM 目录", "name", res.Name, "target_dir", targetDir, "created", created, "updated", updated)
+				if s.embyClient != nil {
+					go func() {
+						s.embyClient.RefreshDirectories(context.Background(), []string{targetDir})
+					}()
+				}
+			}
+		}
 	}
-	if rule.DeleteLocal {
+	if rule.DeleteLocal && !skipDeleteLocal {
 		if rerr := os.Remove(localPath); rerr != nil {
 			s.logger.Warn("上传成功但删除本地文件失败", "path", localPath, "error", rerr)
 			if s.notifier != nil && !os.IsNotExist(rerr) {
@@ -1268,6 +1333,9 @@ func shouldInclude(rule config.WatchRule, path string) bool {
 		if strings.ToLower(allowed) == ext {
 			return true
 		}
+	}
+	if rule.GenerateSTRM && config.NormalizeUploadTargetType(rule.TargetType) == "115" && lifecycle.IsSubtitleFile(base) {
+		return true
 	}
 	return false
 }

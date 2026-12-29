@@ -255,6 +255,9 @@ export function StrmProgressCard({ running, status }: { running: boolean; status
             </CardRow>
             <CardRow label="统计">
               扫描 {status.scanned} · 新增 <span className="text-emerald-600 dark:text-emerald-400">{status.created}</span> · 更新 {status.updated} · 跳过 {status.skipped}
+              {(status.subtitles ?? 0) > 0 && (
+                <> · 字幕 <span className="text-emerald-600 dark:text-emerald-400">{status.subtitles}</span></>
+              )}
               {status.failed > 0 && <span className="text-destructive"> · 失败 {status.failed}</span>}
             </CardRow>
             <CardRow label="速率">
@@ -272,7 +275,7 @@ export function StrmProgressCard({ running, status }: { running: boolean; status
 
       <ProgressFooter
         left={<span>{phaseLabel}</span>}
-        right={`已扫 ${status.scanned} · 新增 ${status.created}${status.failed ? ` · 失败 ${status.failed}` : ''}`}
+        right={`已扫 ${status.scanned} · 新增 ${status.created}${(status.subtitles ?? 0) > 0 ? ` · 字幕 ${status.subtitles}` : ''}${status.failed ? ` · 失败 ${status.failed}` : ''}`}
         indeterminate={running}
         percent={isDone || isFail ? 100 : 0}
         tone={isFail ? 'danger' : isDone ? 'success' : 'accent'}

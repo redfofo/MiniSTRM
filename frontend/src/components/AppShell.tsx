@@ -118,7 +118,7 @@ function AccountMenu() {
     queryFn: api.bootstrap,
     staleTime: 60_000,
   });
-  const version = bootstrap.data?.version || '0.1.7';
+  const version = bootstrap.data?.version || '0.1.8';
 
   async function signOut() {
     if (loggingOut) return;

@@ -483,7 +483,9 @@ export default function OverviewView() {
                       {formatSyncSummary(run)}
                     </p>
                     {run.message && (
-                      <p className="mt-1 truncate text-xs text-destructive">{run.message}</p>
+                      <p className={run.status === 'failed' ? 'mt-1 truncate text-xs text-destructive' : 'mt-1 truncate text-xs text-amber-600 dark:text-amber-400'}>
+                        {run.message}
+                      </p>
                     )}
                   </div>
                   <span className="shrink-0 text-xs text-muted-foreground tabular-nums">{formatTime(run.started_at)}</span>

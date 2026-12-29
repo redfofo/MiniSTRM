@@ -291,7 +291,11 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
                       <p className="mt-1 text-xs text-muted-foreground tabular-nums">
                         {formatSyncSummary(run)}
                       </p>
-                      {run.message && <p className="mt-1 text-xs text-destructive [overflow-wrap:anywhere]">{run.message}</p>}
+                      {run.message && (
+                        <p className={run.status === 'failed' ? 'mt-1 text-xs text-destructive [overflow-wrap:anywhere]' : 'mt-1 text-xs text-amber-600 dark:text-amber-400 [overflow-wrap:anywhere]'}>
+                          {run.message}
+                        </p>
+                      )}
                     </div>
                     <div className="flex shrink-0 items-center gap-2">
                       <span className="text-xs text-muted-foreground tabular-nums">{formatTime(run.started_at)}</span>

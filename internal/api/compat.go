@@ -74,16 +74,16 @@ FROM accounts WHERE enabled=1 OR role<>'main' ORDER BY id`); err == nil {
 
 	runs := make([]map[string]any, 0)
 	if rows, err := s.db.Query(ctx, `
-SELECT id, mode, status, scanned, created, updated, skipped, deleted, failed, started_at, COALESCE(finished_at,''), message
+SELECT id, mode, status, scanned, created, updated, skipped, deleted, subtitles, failed, started_at, COALESCE(finished_at,''), message
 FROM sync_runs ORDER BY started_at DESC LIMIT 20`); err == nil {
 		for rows.Next() {
 			var id, mode, status, startedAt, finishedAt, msg string
-			var scanned, created, updated, skipped, deleted, failed int
-			if rows.Scan(&id, &mode, &status, &scanned, &created, &updated, &skipped, &deleted, &failed, &startedAt, &finishedAt, &msg) == nil {
+			var scanned, created, updated, skipped, deleted, subtitles, failed int
+			if rows.Scan(&id, &mode, &status, &scanned, &created, &updated, &skipped, &deleted, &subtitles, &failed, &startedAt, &finishedAt, &msg) == nil {
 				runs = append(runs, map[string]any{
 					"id": id, "mode": mode, "status": status,
 					"scanned": scanned, "created": created, "updated": updated,
-					"skipped": skipped, "deleted": deleted, "failed": failed,
+					"skipped": skipped, "deleted": deleted, "subtitles": subtitles, "failed": failed,
 					"started_at": startedAt, "finished_at": finishedAt, "message": msg,
 				})
 			}
@@ -162,7 +162,7 @@ FROM media_files ORDER BY updated_at DESC LIMIT 100`); err == nil {
 
 	running, last := s.sync.Status()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version":               "0.1.7",
+		"version":               "0.1.8",
 		"accounts":                       accounts,
 		"emby_bindings":                  bindings,
 		"qr_clients":                     qrClients,
@@ -307,7 +307,7 @@ func (s *Server) handleLogsDownload(w http.ResponseWriter, _ *http.Request) {
 	mw, err := zw.Create("meta.json")
 	if err == nil {
 		meta, _ := json.Marshal(map[string]any{
-			"version":      "0.1.7",
+			"version":      "0.1.8",
 			"exported_at":  time.Now().UTC().Format(time.RFC3339),
 			"runtime":      "go",
 		})

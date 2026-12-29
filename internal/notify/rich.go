@@ -782,6 +782,8 @@ func FormatUploadLinkageFailureRichMessages(events []UploadLinkageFailureEvent) 
 		switch ev.Stage {
 		case "strm":
 			stage = "生成 STRM"
+		case "subtitle":
+			stage = "保存字幕"
 		case "delete_local":
 			stage = "删除本地"
 		}

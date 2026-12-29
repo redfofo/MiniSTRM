@@ -68,6 +68,7 @@ type RunResult struct {
 	Updated        int     `json:"updated"`
 	Skipped        int     `json:"skipped"`
 	Deleted        int     `json:"deleted"`
+	Subtitles      int     `json:"subtitles"`
 	Failed         int     `json:"failed"`
 	StartedAt      string  `json:"started_at,omitempty"`
 	ElapsedSeconds float64 `json:"elapsed_seconds,omitempty"`
@@ -356,19 +357,19 @@ func (s *Service) Run(ctx context.Context, mode string) (RunResult, error) {
 		s.mu.Unlock()
 		res.LastCheckedAt = finishedAt
 	}
-	shouldPersist := persistRun || runErr != nil || res.Scanned > 0 || res.Created > 0 || res.Updated > 0 || res.Deleted > 0 || res.Failed > 0
+	shouldPersist := persistRun || runErr != nil || res.Scanned > 0 || res.Created > 0 || res.Updated > 0 || res.Deleted > 0 || res.Subtitles > 0 || res.Failed > 0
 	if shouldPersist {
 		if persistRun {
 			_, _ = s.db.Exec(ctx, `
-UPDATE sync_runs SET status=?, scanned=?, created=?, updated=?, skipped=?, deleted=?, failed=?, finished_at=?, message=?
+UPDATE sync_runs SET status=?, scanned=?, created=?, updated=?, skipped=?, deleted=?, subtitles=?, failed=?, finished_at=?, message=?
 WHERE id=?`,
-				res.Status, res.Scanned, res.Created, res.Updated, res.Skipped, res.Deleted, res.Failed, finishedAt, res.Message, runID,
+				res.Status, res.Scanned, res.Created, res.Updated, res.Skipped, res.Deleted, res.Subtitles, res.Failed, finishedAt, res.Message, runID,
 			)
 		} else {
 			_, _ = s.db.Exec(ctx, `
-INSERT INTO sync_runs(id, mode, status, scanned, created, updated, skipped, deleted, failed, started_at, finished_at, message)
-VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
-				runID, resolvedMode, res.Status, res.Scanned, res.Created, res.Updated, res.Skipped, res.Deleted, res.Failed, startedAt, finishedAt, res.Message,
+INSERT INTO sync_runs(id, mode, status, scanned, created, updated, skipped, deleted, subtitles, failed, started_at, finished_at, message)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+				runID, resolvedMode, res.Status, res.Scanned, res.Created, res.Updated, res.Skipped, res.Deleted, res.Subtitles, res.Failed, startedAt, finishedAt, res.Message,
 			)
 		}
 		s.pruneSyncRuns(ctx)
@@ -561,7 +562,11 @@ func (s *Service) RunSTRMRule(ctx context.Context, rule STRMRule) (RunResult, er
 				} else {
 					item.Path = "/" + relPath
 				}
-				_, rl := s.syncSubtitle(ctx, account.ID, item, runID, rule.LocalDir, policy, remoteBase)
+				changed, rl := s.syncSubtitle(ctx, account.ID, item, runID, rule.LocalDir, policy, remoteBase)
+				if changed {
+					res.Subtitles++
+					s.setStatus(res)
+				}
 				if rl {
 					subRateLimited = true
 					s.logger.Warn("触发 115 持续限流，已暂停本轮剩余字幕下载，请稍后重新运行规则补齐", "run", shortID(runID), "rule", rule.Name)
@@ -609,6 +614,7 @@ func (s *Service) RunSTRMRule(ctx context.Context, rule STRMRule) (RunResult, er
 				"created", res.Created,
 				"updated", res.Updated,
 				"skipped", res.Skipped,
+				"subtitles", res.Subtitles,
 				"failed", res.Failed,
 				"current", item.Name,
 			)
@@ -632,9 +638,10 @@ func (s *Service) RunSTRMRule(ctx context.Context, rule STRMRule) (RunResult, er
 		res.Phase = "completed"
 		res.Message = ""
 		if subSkippedRateLimit > 0 {
+			res.Message = fmt.Sprintf("因 115 限流跳过 %d 个字幕，稍后重跑规则可补齐", subSkippedRateLimit)
 			s.logger.Warn("本轮因 115 限流跳过了部分字幕下载，稍后重跑规则可补齐", "run", shortID(runID), "remote", remoteBase, "skipped_subtitles", subSkippedRateLimit)
 		}
-		s.logger.Info("STRM 规则扫描完成", "run", shortID(runID), "remote", remoteBase, "scanned", res.Scanned, "created", res.Created, "updated", res.Updated, "skipped", res.Skipped)
+		s.logger.Info("STRM 规则扫描完成", "run", shortID(runID), "remote", remoteBase, "scanned", res.Scanned, "created", res.Created, "updated", res.Updated, "skipped", res.Skipped, "subtitles", res.Subtitles)
 	}
 	res.ElapsedSeconds = s.elapsedSinceStart()
 	res.LastUpdatedAt = database.UTCNow()
@@ -661,9 +668,9 @@ func (s *Service) RunSTRMRule(ctx context.Context, rule STRMRule) (RunResult, er
 		}
 	}
 	_, _ = s.db.Exec(ctx, `
-UPDATE sync_runs SET status=?, scanned=?, created=?, updated=?, skipped=?, deleted=?, failed=?, finished_at=?, message=?
+UPDATE sync_runs SET status=?, scanned=?, created=?, updated=?, skipped=?, deleted=?, subtitles=?, failed=?, finished_at=?, message=?
 WHERE id=?`,
-		res.Status, res.Scanned, res.Created, res.Updated, res.Skipped, res.Deleted, res.Failed, finishedAt, res.Message, runID,
+		res.Status, res.Scanned, res.Created, res.Updated, res.Skipped, res.Deleted, res.Subtitles, res.Failed, finishedAt, res.Message, runID,
 	)
 	s.pruneSyncRuns(ctx)
 	s.setStatus(res)
@@ -842,6 +849,7 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 				if s.isEligibleSubtitle(child.Name, child.Size) {
 					handled[child.FileID] = struct{}{}
 					if changed, _ := s.syncSubtitle(ctx, account.ID, child, res.RunID, rule.LocalDir, "overwrite", rule.RemotePath); changed {
+						res.Subtitles++
 						if d := localSTRMDirForPath(rule.LocalDir, rule.RemotePath, child.Path); d != "" {
 							changedDirs[d] = struct{}{}
 						}
@@ -880,6 +888,7 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 		if s.isEligibleSubtitle(item.Name, item.Size) {
 			handled[item.FileID] = struct{}{}
 			if changed, _ := s.syncSubtitle(ctx, account.ID, *item, res.RunID, rule.LocalDir, "overwrite", rule.RemotePath); changed {
+				res.Subtitles++
 				if d := localSTRMDirForPath(rule.LocalDir, rule.RemotePath, item.Path); d != "" {
 					changedDirs[d] = struct{}{}
 				}

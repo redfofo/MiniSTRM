@@ -331,8 +331,12 @@ func TestSubtitleDownloadAndLifeEventRenameMoveDelete(t *testing.T) {
 		ID: 1, Name: "Library", RemotePath: "/qplay/媒体库", RemoteFolderID: "100",
 		LocalDir: strmDir, OverwritePolicy: "overwrite", Enabled: true,
 	})
-	if err != nil || res1.Created != 1 {
+	if err != nil || res1.Created != 1 || res1.Subtitles != 1 {
 		t.Fatalf("RunSTRMRule failed: %+v err=%v", res1, err)
+	}
+	var savedSubs int
+	if err := db.QueryRow(ctx, `SELECT subtitles FROM sync_runs WHERE id=?`, res1.RunID).Scan(&savedSubs); err != nil || savedSubs != 1 {
+		t.Fatalf("expected sync_runs.subtitles=1, got %d err=%v", savedSubs, err)
 	}
 	oldSTRM := filepath.Join(strmDir, "OldShow.S01E01.strm")
 	oldSub := filepath.Join(strmDir, "OldShow.S01E01.srt")
@@ -1090,5 +1094,8 @@ func TestSubtitleRateLimitPausesRemainingDownloadsInRun(t *testing.T) {
 	}
 	if downurlCalls.Load() != 1 {
 		t.Fatalf("expected circuit breaker to pause remaining subtitles after first 770004, got %d downurl calls", downurlCalls.Load())
+	}
+	if res.Subtitles != 0 || res.Message == "" {
+		t.Fatalf("expected rate-limit skip message with subtitles=0, got subtitles=%d message=%q", res.Subtitles, res.Message)
 	}
 }

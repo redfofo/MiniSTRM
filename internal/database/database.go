@@ -109,12 +109,40 @@ func (db *DB) Initialize(ctx context.Context) error {
 	if _, err := db.sqlDB.ExecContext(ctx, uploadSchema); err != nil {
 		return fmt.Errorf("apply upload schema: %w", err)
 	}
+	if err := ensureColumn(ctx, db.sqlDB, "sync_runs", "subtitles", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("migrate sync_runs.subtitles: %w", err)
+	}
 	if currentVersion == 0 {
 		if _, err := db.sqlDB.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d;", SchemaVersion)); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func ensureColumn(ctx context.Context, sqlDB *sql.DB, table, column, definition string) error {
+	rows, err := sqlDB.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s)", table))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt any
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			return err
+		}
+		if name == column {
+			return nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	_, err = sqlDB.ExecContext(ctx, fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", table, column, definition))
+	return err
 }
 
 const baseSchema = `
@@ -260,6 +288,7 @@ CREATE TABLE IF NOT EXISTS sync_runs (
     updated INTEGER NOT NULL DEFAULT 0,
     skipped INTEGER NOT NULL DEFAULT 0,
     deleted INTEGER NOT NULL DEFAULT 0,
+    subtitles INTEGER NOT NULL DEFAULT 0,
     failed INTEGER NOT NULL DEFAULT 0,
     started_at TEXT NOT NULL,
     finished_at TEXT,

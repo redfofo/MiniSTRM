@@ -510,3 +510,150 @@ func TestFlushStableDeduplicatesQueuedFile(t *testing.T) {
 		t.Fatalf("expected queue length to stay 1 when file already queued, got %d", len(svc.queue))
 	}
 }
+
+func TestShouldIncludeAutoIncludesSubtitlesFor115GenerateSTRM(t *testing.T) {
+	baseRule := config.WatchRule{
+		TargetType:   "115",
+		GenerateSTRM: true,
+		IncludeExts:  config.DefaultVideoExts,
+	}
+	if !shouldInclude(baseRule, "/link/Movie/Demo.zh-cn.srt") {
+		t.Fatal("expected .srt auto-included when GenerateSTRM=true on 115 rule")
+	}
+	if !shouldInclude(baseRule, "/link/Movie/Demo.ASS") {
+		t.Fatal("expected .ASS auto-included when GenerateSTRM=true on 115 rule")
+	}
+	if shouldInclude(baseRule, "/link/Movie/Demo.nfo") {
+		t.Fatal("expected .nfo excluded")
+	}
+
+	ignored := baseRule
+	ignored.IgnorePatterns = []string{"*.srt"}
+	if shouldInclude(ignored, "/link/Movie/Demo.srt") {
+		t.Fatal("expected ignore pattern *.srt to exclude subtitle")
+	}
+
+	noSTRM := baseRule
+	noSTRM.GenerateSTRM = false
+	if shouldInclude(noSTRM, "/link/Movie/Demo.srt") {
+		t.Fatal("expected .srt excluded when GenerateSTRM=false and not in IncludeExts")
+	}
+
+	cd2Rule := baseRule
+	cd2Rule.TargetType = "cd2"
+	if shouldInclude(cd2Rule, "/link/Movie/Demo.srt") {
+		t.Fatal("expected .srt excluded automatically for CD2 target")
+	}
+}
+
+func TestUploadSubtitleMovesOrCopiesToSTRMDirAndRegistersCompanion(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		deleteLocal bool
+	}{
+		{name: "move_when_delete_local", deleteLocal: true},
+		{name: "copy_when_keep_local", deleteLocal: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			tmp := t.TempDir()
+			watchDir := filepath.Join(tmp, "link")
+			strmDir := filepath.Join(tmp, "strm")
+			showDir := filepath.Join(watchDir, "tv", "Show", "Season 1")
+			if err := os.MkdirAll(showDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			subFile := filepath.Join(showDir, "Show.S01E01.zh.srt")
+			subBytes := []byte("1\n00:00:01,000 --> 00:00:02,000\n你好\n")
+			if err := os.WriteFile(subFile, subBytes, 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			db, err := database.Open(filepath.Join(tmp, "ministrm.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if err := db.Initialize(ctx); err != nil {
+				t.Fatal(err)
+			}
+			now := database.UTCNow()
+			if _, err := db.Exec(ctx,
+				`INSERT INTO accounts(name, client_type, cookie_path, role, enabled, created_at, updated_at) VALUES('Main','web','UID=1_A_1','main',1,?,?)`,
+				now, now,
+			); err != nil {
+				t.Fatal(err)
+			}
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/files":
+					_ = json.NewEncoder(w).Encode(map[string]any{"state": true, "count": 0, "data": []any{}})
+				case "/files/add":
+					_ = r.ParseForm()
+					_ = json.NewEncoder(w).Encode(map[string]any{"state": true, "cid": "cid_" + r.FormValue("cname")})
+				case "/4.0/initupload.php":
+					_ = json.NewEncoder(w).Encode(map[string]any{"status": 2, "fileid": "f_sub_1", "pickcode": "pc_sub_1"})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			cfg := config.Config{
+				STRMDir:              strmDir,
+				STRMBaseURL:          "http://127.0.0.1:8090",
+				UploadChunkSize:      1024 * 1024,
+				UploadStableDuration: 50 * time.Millisecond,
+			}
+			lc := lifecycle.NewService(cfg, db)
+			svc := NewService(cfg, db, lc, func(cookie string) *pan115.Client {
+				return pan115.NewClient(cookie, pan115.WithEndpoints(pan115.Endpoints{WebAPI: srv.URL, UplbAPI: srv.URL}))
+			}, nil)
+
+			rule := config.WatchRule{
+				Name:         "tv",
+				LocalDir:     watchDir,
+				RemotePath:   "/CloudMedia",
+				STRMDir:      strmDir,
+				GenerateSTRM: true,
+				DeleteLocal:  tc.deleteLocal,
+				IncludeExts:  config.DefaultVideoExts,
+			}
+			if _, err := svc.ProcessFile(ctx, rule, subFile); err != nil {
+				t.Fatalf("ProcessFile subtitle: %v", err)
+			}
+
+			wantTarget := filepath.Join(strmDir, "tv", "Show", "Season 1", "Show.S01E01.zh.srt")
+			got, err := os.ReadFile(wantTarget)
+			if err != nil {
+				t.Fatalf("expected subtitle saved to %s: %v", wantTarget, err)
+			}
+			if string(got) != string(subBytes) {
+				t.Fatalf("subtitle content mismatch: got %q want %q", string(got), string(subBytes))
+			}
+
+			// Verify companion_files row was registered so life events manage it later.
+			var targetPath, kind string
+			if err := db.QueryRow(ctx, `SELECT target_path, kind FROM companion_files WHERE account_id=1 AND file_id='f_sub_1'`).Scan(&targetPath, &kind); err != nil {
+				t.Fatalf("expected companion_files record: %v", err)
+			}
+			if targetPath != wantTarget || kind != "subtitle" {
+				t.Fatalf("unexpected companion row: target=%s kind=%s", targetPath, kind)
+			}
+
+			// No stray .strm file should be created for subtitle.
+			if _, err := os.Stat(filepath.Join(strmDir, "tv", "Show", "Season 1", "Show.S01E01.zh.strm")); !os.IsNotExist(err) {
+				t.Fatalf("subtitle must not create .strm file, got err=%v", err)
+			}
+
+			_, srcErr := os.Stat(subFile)
+			if tc.deleteLocal && !os.IsNotExist(srcErr) {
+				t.Fatalf("expected source subtitle moved/removed when DeleteLocal=true, got err=%v", srcErr)
+			}
+			if !tc.deleteLocal && srcErr != nil {
+				t.Fatalf("expected source subtitle retained when DeleteLocal=false, got err=%v", srcErr)
+			}
+		})
+	}
+}

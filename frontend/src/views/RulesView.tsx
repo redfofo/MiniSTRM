@@ -230,7 +230,10 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
       const runPromise = api.runSTRMRule(rule.id);
       window.setTimeout(() => void queryClient.invalidateQueries({ queryKey: ['activity'] }), 150);
       const res = await runPromise;
-      toast.success(`生成完成：扫描 ${res.scanned}，新增 ${res.created}，更新 ${res.updated}，跳过 ${res.skipped}`);
+      const subCount = res.subtitles ?? 0;
+      toast.success(
+        `生成完成：扫描 ${res.scanned}，新增 ${res.created}，更新 ${res.updated}，跳过 ${res.skipped}${subCount > 0 ? `，下载字幕 ${subCount}` : ''}`,
+      );
       void queryClient.invalidateQueries({ queryKey: ['bootstrap'] });
       void queryClient.invalidateQueries({ queryKey: ['activity'] });
     } catch (err) {
@@ -502,7 +505,7 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
                   )}
                 </div>
                 <div className="flex flex-col gap-1.5">
-                  <Label htmlFor="up-exts">包含后缀（逗号分隔，留空默认视频格式）</Label>
+                  <Label htmlFor="up-exts">包含后缀（逗号分隔，留空默认视频；开启生成 STRM 时自动包含字幕）</Label>
                   <Input id="up-exts" placeholder=".mkv,.mp4,.iso" value={upExts} onChange={(e) => setUpExts(e.target.value)} />
                 </div>
                 <div className="flex flex-col gap-1.5">

@@ -65,6 +65,7 @@ export interface SyncRunResult {
   updated: number;
   skipped: number;
   deleted?: number;
+  subtitles?: number;
   failed: number;
   started_at?: string;
   finished_at?: string;
@@ -95,13 +96,14 @@ export function syncModeLabel(mode?: string): string {
   return mode;
 }
 
-export function formatSyncSummary(run: Pick<SyncRunResult, 'scanned' | 'created' | 'updated' | 'skipped' | 'deleted' | 'failed'>): string {
+export function formatSyncSummary(run: Pick<SyncRunResult, 'scanned' | 'created' | 'updated' | 'skipped' | 'deleted' | 'subtitles' | 'failed'>): string {
   const parts: string[] = [];
   if (run.scanned > 0) parts.push(`扫描 ${run.scanned}`);
   if (run.created > 0) parts.push(`新增 ${run.created}`);
   if (run.updated > 0) parts.push(`更新 ${run.updated}`);
   if ((run.deleted ?? 0) > 0) parts.push(`删除 ${run.deleted}`);
   if (run.skipped > 0) parts.push(`跳过 ${run.skipped}`);
+  if ((run.subtitles ?? 0) > 0) parts.push(`字幕 ${run.subtitles}`);
   if (run.failed > 0) parts.push(`失败 ${run.failed}`);
   return parts.length > 0 ? parts.join(' · ') : '无变动';
 }
