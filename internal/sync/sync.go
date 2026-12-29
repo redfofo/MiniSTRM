@@ -538,6 +538,8 @@ func (s *Service) RunSTRMRule(ctx context.Context, rule STRMRule) (RunResult, er
 
 	seen := make(map[string]struct{})
 	lastLogAt := time.Now()
+	subRateLimited := false
+	subSkippedRateLimit := 0
 	s.logger.Info("STRM 规则扫描开始", "run", shortID(runID), "rule", rule.Name, "remote", remoteBase, "cid", rootID, "local", rule.LocalDir, "policy", policy)
 	runErr := s.walkTree(ctx, client, account.ID, rootID, &res, func(item pan115.PanFile) error {
 		if _, dup := seen[item.FileID]; dup {
@@ -546,6 +548,10 @@ func (s *Service) RunSTRMRule(ctx context.Context, rule STRMRule) (RunResult, er
 		seen[item.FileID] = struct{}{}
 		if !s.isEligibleVideo(item.Name, item.Size) {
 			if s.isEligibleSubtitle(item.Name, item.Size) {
+				if subRateLimited {
+					subSkippedRateLimit++
+					return nil
+				}
 				relPath := strings.TrimLeft(strings.ReplaceAll(item.Path, "\\", "/"), "/")
 				if relPath == "" {
 					relPath = item.Name
@@ -555,7 +561,11 @@ func (s *Service) RunSTRMRule(ctx context.Context, rule STRMRule) (RunResult, er
 				} else {
 					item.Path = "/" + relPath
 				}
-				s.syncSubtitle(ctx, account.ID, item, runID, rule.LocalDir, policy, remoteBase)
+				_, rl := s.syncSubtitle(ctx, account.ID, item, runID, rule.LocalDir, policy, remoteBase)
+				if rl {
+					subRateLimited = true
+					s.logger.Warn("触发 115 持续限流，已暂停本轮剩余字幕下载，请稍后重新运行规则补齐", "run", shortID(runID), "rule", rule.Name)
+				}
 			}
 			return nil
 		}
@@ -621,6 +631,9 @@ func (s *Service) RunSTRMRule(ctx context.Context, rule STRMRule) (RunResult, er
 		res.Status = "completed"
 		res.Phase = "completed"
 		res.Message = ""
+		if subSkippedRateLimit > 0 {
+			s.logger.Warn("本轮因 115 限流跳过了部分字幕下载，稍后重跑规则可补齐", "run", shortID(runID), "remote", remoteBase, "skipped_subtitles", subSkippedRateLimit)
+		}
 		s.logger.Info("STRM 规则扫描完成", "run", shortID(runID), "remote", remoteBase, "scanned", res.Scanned, "created", res.Created, "updated", res.Updated, "skipped", res.Skipped)
 	}
 	res.ElapsedSeconds = s.elapsedSinceStart()
@@ -828,7 +841,7 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 				child.AncestorIDs = append(append([]string{}, item.AncestorIDs...), child.AncestorIDs...)
 				if s.isEligibleSubtitle(child.Name, child.Size) {
 					handled[child.FileID] = struct{}{}
-					if s.syncSubtitle(ctx, account.ID, child, res.RunID, rule.LocalDir, "overwrite", rule.RemotePath) {
+					if changed, _ := s.syncSubtitle(ctx, account.ID, child, res.RunID, rule.LocalDir, "overwrite", rule.RemotePath); changed {
 						if d := localSTRMDirForPath(rule.LocalDir, rule.RemotePath, child.Path); d != "" {
 							changedDirs[d] = struct{}{}
 						}
@@ -866,7 +879,7 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 		}
 		if s.isEligibleSubtitle(item.Name, item.Size) {
 			handled[item.FileID] = struct{}{}
-			if s.syncSubtitle(ctx, account.ID, *item, res.RunID, rule.LocalDir, "overwrite", rule.RemotePath) {
+			if changed, _ := s.syncSubtitle(ctx, account.ID, *item, res.RunID, rule.LocalDir, "overwrite", rule.RemotePath); changed {
 				if d := localSTRMDirForPath(rule.LocalDir, rule.RemotePath, item.Path); d != "" {
 					changedDirs[d] = struct{}{}
 				}
@@ -1098,13 +1111,14 @@ func localSTRMDirForPath(targetDir, stripPrefix, remotePath string) string {
 
 const maxSubtitleBytes = 50 * 1024 * 1024
 
-func (s *Service) syncSubtitle(ctx context.Context, accountID int64, item pan115.PanFile, runID, targetDir, policy, stripPrefix string) bool {
+func (s *Service) syncSubtitle(ctx context.Context, accountID int64, item pan115.PanFile, runID, targetDir, policy, stripPrefix string) (bool, bool) {
 	if item.PickCode == "" {
-		return false
+		return false, false
 	}
 	dlFn := func(dctx context.Context) ([]byte, error) {
 		dlClient := s.clientFactory(pan115.FormatAccountRef(accountID, pan115.OpDownload))
-		link, err := dlClient.DownloadLink(dctx, item.PickCode, "")
+		ua := dlClient.UserAgent()
+		link, err := dlClient.DownloadLink(dctx, item.PickCode, ua)
 		if err != nil {
 			return nil, err
 		}
@@ -1114,6 +1128,9 @@ func (s *Service) syncSubtitle(ctx context.Context, accountID int64, item pan115
 		req, err := http.NewRequestWithContext(dctx, http.MethodGet, link.URL, nil)
 		if err != nil {
 			return nil, err
+		}
+		if ua != "" {
+			req.Header.Set("User-Agent", ua)
 		}
 		for k, v := range link.Headers {
 			if v != "" {
@@ -1141,13 +1158,13 @@ func (s *Service) syncSubtitle(ctx context.Context, accountID int64, item pan115
 	created, updated, err := s.lifecycle.UpsertSubtitleFile(ctx, accountID, item, runID, targetDir, policy, dlFn, stripPrefix)
 	if err != nil {
 		s.logger.Warn("字幕同步失败", "file_id", item.FileID, "name", item.Name, "error", err)
-		return false
+		return false, pan115.IsRateLimitError(err)
 	}
 	if created || updated {
 		s.logger.Info("字幕已同步到本地 STRM 目录", "name", item.Name, "created", created, "updated", updated)
-		return true
+		return true, false
 	}
-	return false
+	return false, false
 }
 
 func (s *Service) loadEnabledSTRMRules(ctx context.Context) ([]STRMRule, error) {

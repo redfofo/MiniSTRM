@@ -2,6 +2,8 @@
 /config/
 /media/
 /watch/
+/strm/
+/link/
 /logs/
 *.db
 *.db-wal

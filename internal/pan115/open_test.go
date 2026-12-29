@@ -2,6 +2,7 @@ package pan115
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/base64"
@@ -414,4 +415,71 @@ func TestUploadOSSCompleteErrorIncludesDetailsAndIgnoresMismatchedResume(t *test
 	if !strings.Contains(err.Error(), "SecurityTokenExpired") || !strings.Contains(err.Error(), "token expired") {
 		t.Fatalf("expected parsed OSS XML error details, got: %v", err)
 	}
+	if IsAuthError(err) {
+		t.Fatalf("OSS error must not be classified as 115 account auth error: %v", err)
+	}
 }
+
+func TestSignOSSRequestSortsHeadersByName(t *testing.T) {
+	req, err := http.NewRequest(http.MethodPost, "https://bkt.oss.example/obj?uploadId=abc", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/xml")
+	cb := base64.StdEncoding.EncodeToString([]byte(`{"callbackUrl":"https://cb.example"}`))
+	cbVar := base64.StdEncoding.EncodeToString([]byte(`{"x:user_id":"1"}`))
+	req.Header.Set("x-oss-callback", cb)
+	req.Header.Set("x-oss-callback-var", cbVar)
+
+	creds := OSSCredentials{
+		AccessKeyID:     "ak",
+		AccessKeySecret: "sk",
+		SecurityToken:   "st",
+	}
+	signOSSRequest(req, creds, "/bkt/obj?uploadId=abc", "application/xml")
+
+	// Per Aliyun OSS V1 spec, header names must sort strictly by lowercase name:
+	// x-oss-callback < x-oss-callback-var < x-oss-security-token.
+	canonOSS := "x-oss-callback:" + cb + "\n" +
+		"x-oss-callback-var:" + cbVar + "\n" +
+		"x-oss-security-token:st\n"
+	stringToSign := "POST\n\napplication/xml\n" + req.Header.Get("Date") + "\n" + canonOSS + "/bkt/obj?uploadId=abc"
+	mac := hmac.New(sha1.New, []byte("sk"))
+	_, _ = mac.Write([]byte(stringToSign))
+	wantAuth := "OSS ak:" + base64.StdEncoding.EncodeToString(mac.Sum(nil))
+	if got := req.Header.Get("Authorization"); got != wantAuth {
+		t.Fatalf("Authorization mismatch:\n got: %s\nwant: %s", got, wantAuth)
+	}
+}
+
+func TestIsAuthErrorIgnoresOSSErrors(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"oss signature mismatch", &HTTPError{Code: http.StatusForbidden, Message: "OSS complete multipart failed [SignatureDoesNotMatch]: mismatch"}, false},
+		{"oss security token expired", &HTTPError{Code: http.StatusForbidden, Message: "OSS complete multipart failed [SecurityTokenExpired]: token expired"}, false},
+		{"wrapped oss error with fallback", func() error {
+			return errWrap(&HTTPError{Code: http.StatusForbidden, Message: "OSS complete multipart failed [SignatureDoesNotMatch]: mismatch"}, "fallback failed: 115 upload init failed (status=4 msg=sig invalid)")
+		}(), false},
+		{"real 115 403", &HTTPError{Code: http.StatusForbidden, Message: "Forbidden"}, true},
+	}
+	for _, tc := range cases {
+		if got := IsAuthError(tc.err); got != tc.want {
+			t.Fatalf("%s: IsAuthError(%v)=%v want %v", tc.name, tc.err, got, tc.want)
+		}
+	}
+}
+
+func errWrap(err error, suffix string) error {
+	return &wrappedTestErr{err: err, suffix: suffix}
+}
+
+type wrappedTestErr struct {
+	err    error
+	suffix string
+}
+
+func (e *wrappedTestErr) Error() string { return e.err.Error() + " (" + e.suffix + ")" }
+func (e *wrappedTestErr) Unwrap() error { return e.err }

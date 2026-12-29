@@ -7,7 +7,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
-import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet';
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Spinner } from '@/components/ui/spinner';
 import { Switch } from '@/components/ui/switch';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
@@ -406,21 +406,21 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
             )}
           </Section>
 
-          <Sheet
+          <Dialog
             open={upDrawerOpen}
             onOpenChange={(open) => {
               setUpDrawerOpen(open);
               if (!open) resetUploadForm();
             }}
           >
-            <SheetContent side="right" className="w-full overflow-y-auto sm:max-w-lg">
-              <SheetHeader>
-                <SheetTitle>{upEditId ? `编辑监控规则 #${upEditId}` : '新建监控上传规则'}</SheetTitle>
-                <SheetDescription>
+            <DialogContent className="sm:max-w-lg">
+              <DialogHeader>
+                <DialogTitle>{upEditId ? `编辑监控规则 #${upEditId}` : '新建监控上传规则'}</DialogTitle>
+                <DialogDescription>
                   115 目标走 SHA1 秒传与 OSS 分片；CD2 API 目标走 gRPC 流式上传。
-                </SheetDescription>
-              </SheetHeader>
-              <form onSubmit={submitUploadRule} className="flex flex-col gap-4 px-4 pb-6">
+                </DialogDescription>
+              </DialogHeader>
+              <form onSubmit={submitUploadRule} className="flex flex-col gap-4">
                 <div className="flex flex-col gap-1.5">
                   <Label htmlFor="up-name">规则名称（可选）</Label>
                   <Input id="up-name" placeholder="例如：电影下载监控" value={upName} onChange={(e) => setUpName(e.target.value)} />
@@ -475,13 +475,13 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
                 </div>
                 <div className="flex flex-col gap-1.5">
                   <Label htmlFor="up-strm-dir">
-                    {upTargetType === 'cd2' ? 'STRM 输出目录（CD2 上传不自动生成）' : 'STRM 输出本地目录（留空则用全局默认）'}
+                    {upTargetType === 'cd2' ? 'STRM 输出目录（由 115 生活事件自动生成）' : 'STRM 输出本地目录（留空则用全局默认）'}
                   </Label>
                   <div className="flex gap-2">
                     <Input
                       id="up-strm-dir"
                       disabled={upTargetType === 'cd2'}
-                      placeholder={upTargetType === 'cd2' ? 'CD2 API 不返回 115 pick_code，已跳过自动 STRM' : '留空则写入全局 STRM 目录'}
+                      placeholder={upTargetType === 'cd2' ? '由对应生活事件监控 / STRM 规则的本地目录决定' : '留空则写入全局 STRM 目录'}
                       value={upSTRMDir}
                       onChange={(e) => setUpSTRMDir(e.target.value)}
                       className="font-mono text-xs"
@@ -495,6 +495,11 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
                       <FolderOpen /> 选择
                     </Button>
                   </div>
+                  {upTargetType === 'cd2' && (
+                    <p className="text-xs text-muted-foreground">
+                      CD2 上传完成后不直接生成 STRM；请确保对应 115 真实目录已加入「生活事件监控」或「STRM 生成规则」，并已开启 Cookie 定时生活事件同步。
+                    </p>
+                  )}
                 </div>
                 <div className="flex flex-col gap-1.5">
                   <Label htmlFor="up-exts">包含后缀（逗号分隔，留空默认视频格式）</Label>
@@ -532,8 +537,8 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
                   </Button>
                 </div>
               </form>
-            </SheetContent>
-          </Sheet>
+            </DialogContent>
+          </Dialog>
         </>
       )}
 
@@ -597,19 +602,19 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
             )}
           </Section>
 
-          <Sheet
+          <Dialog
             open={strmDrawerOpen}
             onOpenChange={(open) => {
               setStrmDrawerOpen(open);
               if (!open) resetSTRMForm();
             }}
           >
-            <SheetContent side="right" className="w-full overflow-y-auto sm:max-w-lg">
-              <SheetHeader>
-                <SheetTitle>{strmEditId ? `编辑 STRM 规则 #${strmEditId}` : '新建 STRM 生成规则'}</SheetTitle>
-                <SheetDescription>选择云盘源目录时会自动记录目录 ID，生成时保留其下级文件夹结构。</SheetDescription>
-              </SheetHeader>
-              <form onSubmit={submitSTRMRule} className="flex flex-col gap-4 px-4 pb-6">
+            <DialogContent className="sm:max-w-lg">
+              <DialogHeader>
+                <DialogTitle>{strmEditId ? `编辑 STRM 规则 #${strmEditId}` : '新建 STRM 生成规则'}</DialogTitle>
+                <DialogDescription>选择云盘源目录时会自动记录目录 ID，生成时保留其下级文件夹结构。</DialogDescription>
+              </DialogHeader>
+              <form onSubmit={submitSTRMRule} className="flex flex-col gap-4">
                 <div className="flex flex-col gap-1.5">
                   <Label htmlFor="strm-name">规则名称（可选）</Label>
                   <Input id="strm-name" placeholder="例如：电影库 STRM" value={strmName} onChange={(e) => setStrmName(e.target.value)} />
@@ -679,8 +684,8 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
                   </Button>
                 </div>
               </form>
-            </SheetContent>
-          </Sheet>
+            </DialogContent>
+          </Dialog>
         </>
       )}
 
@@ -738,19 +743,19 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
             )}
           </Section>
 
-          <Sheet
+          <Dialog
             open={lifeDrawerOpen}
             onOpenChange={(open) => {
               setLifeDrawerOpen(open);
               if (!open) resetLifeForm();
             }}
           >
-            <SheetContent side="right" className="w-full overflow-y-auto sm:max-w-lg">
-              <SheetHeader>
-                <SheetTitle>{lifeEditId ? `编辑监控目录 #${lifeEditId}` : '添加生活事件监控目录'}</SheetTitle>
-                <SheetDescription>配置后仅处理该 115 目录及其子目录内的生活事件（新增、移动、重命名、删除），无需先执行全量同步。</SheetDescription>
-              </SheetHeader>
-              <form onSubmit={submitLifeRule} className="flex flex-col gap-4 px-4 pb-6">
+            <DialogContent className="sm:max-w-lg">
+              <DialogHeader>
+                <DialogTitle>{lifeEditId ? `编辑监控目录 #${lifeEditId}` : '添加生活事件监控目录'}</DialogTitle>
+                <DialogDescription>配置后仅处理该 115 目录及其子目录内的生活事件（新增、移动、重命名、删除），无需先执行全量同步。</DialogDescription>
+              </DialogHeader>
+              <form onSubmit={submitLifeRule} className="flex flex-col gap-4">
                 <div className="flex flex-col gap-1.5">
                   <Label htmlFor="life-name">规则名称（可选）</Label>
                   <Input id="life-name" placeholder="例如：电影库事件监控" value={lifeName} onChange={(e) => setLifeName(e.target.value)} />
@@ -811,8 +816,8 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
                   </Button>
                 </div>
               </form>
-            </SheetContent>
-          </Sheet>
+            </DialogContent>
+          </Dialog>
         </>
       )}
 

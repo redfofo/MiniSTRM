@@ -485,3 +485,28 @@ func TestDeleteLocalRemovesEmptyMovieAndShowFolders(t *testing.T) {
 		t.Fatalf("watchDir root must remain: %v", err)
 	}
 }
+
+func TestFlushStableDeduplicatesQueuedFile(t *testing.T) {
+	dir := t.TempDir()
+	f := filepath.Join(dir, "ep.mkv")
+	if err := os.WriteFile(f, []byte("data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{UploadStableDuration: 50 * time.Millisecond}
+	svc := NewService(cfg, nil, nil, nil, nil)
+	rule := config.WatchRule{LocalDir: dir, RemotePath: "/Media", IncludeExts: config.DefaultVideoExts}
+
+	svc.scanRule(rule)
+	t0 := time.Now().Add(time.Second)
+	svc.flushStable(t0)
+	if len(svc.queue) != 1 {
+		t.Fatalf("expected 1 queued candidate after first flush, got %d", len(svc.queue))
+	}
+
+	// Polling again while the file is still waiting in s.queue must not enqueue a duplicate.
+	svc.scanRule(rule)
+	svc.flushStable(t0.Add(time.Second))
+	if len(svc.queue) != 1 {
+		t.Fatalf("expected queue length to stay 1 when file already queued, got %d", len(svc.queue))
+	}
+}

@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { ArrowUp, Check, Folder, RefreshCw } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetTitle } from '@/components/ui/sheet';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Spinner } from '@/components/ui/spinner';
 import { api, type CD2FolderItem, type CloudFolderItem, type LocalFolderItem } from '../api';
 import { EmptyState, Notice } from './common';
@@ -65,14 +65,14 @@ export function CloudFolderPicker({
   }
 
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent className="flex w-full flex-col sm:max-w-md">
-        <SheetHeader>
-          <SheetTitle>{title}</SheetTitle>
-          <SheetDescription className="font-mono text-xs break-all">当前路径：{current.path}</SheetDescription>
-        </SheetHeader>
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="flex max-h-[min(36rem,calc(100dvh-2rem))] flex-col gap-3 overflow-hidden sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+          <DialogDescription className="font-mono text-xs break-all">当前路径：{current.path}</DialogDescription>
+        </DialogHeader>
 
-        <div className="flex items-center gap-2 px-4">
+        <div className="flex items-center gap-2">
           <Button variant="outline" size="sm" disabled={stack.length <= 1 || loading} onClick={goUp}>
             <ArrowUp /> 上级
           </Button>
@@ -81,7 +81,7 @@ export function CloudFolderPicker({
           </Button>
         </div>
 
-        <div className="flex-1 overflow-y-auto px-4 py-2">
+        <div className="min-h-[14rem] flex-1 overflow-y-auto rounded-lg border bg-muted/20 p-2">
           {error && <Notice title={error} className="mb-2" />}
           {loading ? (
             <div className="flex items-center justify-center py-10 text-sm text-muted-foreground">
@@ -106,21 +106,22 @@ export function CloudFolderPicker({
           )}
         </div>
 
-        <SheetFooter className="border-t">
+        <DialogFooter className="border-t pt-3">
           <Button variant="outline" onClick={() => onOpenChange(false)}>
             取消
           </Button>
           <Button
+            className="max-w-full min-w-0"
             onClick={() => {
               onSelect(current);
               onOpenChange(false);
             }}
           >
-            <Check /> 选择 {current.path}
+            <Check className="shrink-0" /> <span className="truncate">选择 {current.path}</span>
           </Button>
-        </SheetFooter>
-      </SheetContent>
-    </Sheet>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -177,14 +178,14 @@ export function CD2FolderPicker({
   }
 
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent className="flex w-full flex-col sm:max-w-md">
-        <SheetHeader>
-          <SheetTitle>{title}</SheetTitle>
-          <SheetDescription className="font-mono text-xs break-all">当前路径：{current}</SheetDescription>
-        </SheetHeader>
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="flex max-h-[min(36rem,calc(100dvh-2rem))] flex-col gap-3 overflow-hidden sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+          <DialogDescription className="font-mono text-xs break-all">当前路径：{current}</DialogDescription>
+        </DialogHeader>
 
-        <div className="flex items-center gap-2 px-4">
+        <div className="flex items-center gap-2">
           <Button variant="outline" size="sm" disabled={stack.length <= 1 || loading} onClick={goUp}>
             <ArrowUp /> 上级
           </Button>
@@ -193,7 +194,7 @@ export function CD2FolderPicker({
           </Button>
         </div>
 
-        <div className="flex-1 overflow-y-auto px-4 py-2">
+        <div className="min-h-[14rem] flex-1 overflow-y-auto rounded-lg border bg-muted/20 p-2">
           {error && <Notice title={error} className="mb-2" />}
           {loading ? (
             <div className="flex items-center justify-center py-10 text-sm text-muted-foreground">
@@ -218,22 +219,23 @@ export function CD2FolderPicker({
           )}
         </div>
 
-        <SheetFooter className="border-t">
+        <DialogFooter className="border-t pt-3">
           <Button variant="outline" onClick={() => onOpenChange(false)}>
             取消
           </Button>
           <Button
+            className="max-w-full min-w-0"
             disabled={current === '/'}
             onClick={() => {
               onSelect(current);
               onOpenChange(false);
             }}
           >
-            <Check /> 选择 {current}
+            <Check className="shrink-0" /> <span className="truncate">选择 {current}</span>
           </Button>
-        </SheetFooter>
-      </SheetContent>
-    </Sheet>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -282,14 +284,14 @@ export function LocalFolderPicker({
   }, [open]);
 
   return (
-    <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent className="flex w-full flex-col sm:max-w-md">
-        <SheetHeader>
-          <SheetTitle>{title}</SheetTitle>
-          <SheetDescription className="text-xs">可浏览容器挂载目录（如 /link、/strm）或直接输入路径。</SheetDescription>
-        </SheetHeader>
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="flex max-h-[min(36rem,calc(100dvh-2rem))] flex-col gap-3 overflow-hidden sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+          <DialogDescription className="text-xs">可浏览容器挂载目录（如 /link、/strm）或直接输入路径。</DialogDescription>
+        </DialogHeader>
 
-        <div className="flex flex-col gap-2 px-4">
+        <div className="flex flex-col gap-2">
           <div className="flex gap-2">
             <Input
               placeholder="/link 或 /strm/Movies"
@@ -311,7 +313,7 @@ export function LocalFolderPicker({
           </div>
         </div>
 
-        <div className="flex-1 overflow-y-auto px-4 py-2">
+        <div className="min-h-[14rem] flex-1 overflow-y-auto rounded-lg border bg-muted/20 p-2">
           {error && <Notice title={error} className="mb-2" />}
           {loading ? (
             <div className="flex items-center justify-center py-10 text-sm text-muted-foreground">
@@ -337,7 +339,7 @@ export function LocalFolderPicker({
           )}
         </div>
 
-        <SheetFooter className="border-t">
+        <DialogFooter className="border-t pt-3">
           <Button variant="outline" onClick={() => onOpenChange(false)}>
             取消
           </Button>
@@ -350,8 +352,8 @@ export function LocalFolderPicker({
           >
             <Check /> 确定
           </Button>
-        </SheetFooter>
-      </SheetContent>
-    </Sheet>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }

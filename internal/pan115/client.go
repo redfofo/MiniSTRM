@@ -164,6 +164,11 @@ func (c *Client) Cookie() string {
 	return c.cookie
 }
 
+// UserAgent returns the default User-Agent configured on this client.
+func (c *Client) UserAgent() string {
+	return c.userAgent
+}
+
 // SanitizeCookie strips newlines and trims whitespace from a cookie string.
 func SanitizeCookie(raw string) string {
 	s := strings.ReplaceAll(raw, "\r", "")

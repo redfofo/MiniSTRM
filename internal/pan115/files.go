@@ -104,6 +104,9 @@ func IsAuthError(err error) bool {
 	}
 	var httpErr *HTTPError
 	if errors.As(err, &httpErr) {
+		if strings.HasPrefix(httpErr.Message, "OSS ") {
+			return false
+		}
 		return httpErr.Code == http.StatusUnauthorized || httpErr.Code == http.StatusForbidden
 	}
 	var apiErr *APIError
@@ -146,26 +149,6 @@ func (c *Client) isLive115Endpoint() bool {
 	return strings.Contains(c.endpoints.WebAPI, ".115.com") || strings.Contains(c.endpoints.ProAPI, ".115.com")
 }
 
-func (c *Client) listCooldown() time.Duration {
-	if !c.isLive115Endpoint() {
-		return 0
-	}
-	if c.authMode == "open" {
-		return 450 * time.Millisecond
-	}
-	return 300 * time.Millisecond
-}
-
-func (c *Client) getInfoCooldown() time.Duration {
-	if !c.isLive115Endpoint() {
-		return 0
-	}
-	if c.authMode == "open" {
-		return 250 * time.Millisecond
-	}
-	return 150 * time.Millisecond
-}
-
 func sleepCtx(ctx context.Context, d time.Duration) error {
 	if d <= 0 {
 		return nil
@@ -198,27 +181,19 @@ func (c *Client) ListFolder(ctx context.Context, folderID string, offset, limit 
 }
 
 func (c *Client) listFolderWithRetry(ctx context.Context, folderID string, offset, limit int) ([]PanFile, int, error) {
+	type listResult struct {
+		items []PanFile
+		total int
+	}
 	var backoffs []time.Duration
 	if c.isLive115Endpoint() {
-		backoffs = []time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Second, 12 * time.Second}
+		backoffs = []time.Duration{3 * time.Second, 6 * time.Second, 12 * time.Second, 24 * time.Second}
 	}
-	var lastErr error
-	for attempt := 0; attempt <= len(backoffs); attempt++ {
-		if attempt > 0 {
-			if err := sleepCtx(ctx, backoffs[attempt-1]); err != nil {
-				return nil, 0, err
-			}
-		}
+	res, err := withRateLimitRetry(ctx, c.rateLimiterFor(bucketFiles), backoffs, isRateLimitError, func() (listResult, error) {
 		items, total, err := c.listFolderOnce(ctx, folderID, offset, limit)
-		if err == nil {
-			return items, total, nil
-		}
-		lastErr = err
-		if !isRateLimitError(err) {
-			return nil, 0, err
-		}
-	}
-	return nil, 0, lastErr
+		return listResult{items: items, total: total}, err
+	})
+	return res.items, res.total, err
 }
 
 func (c *Client) listFolderOnce(ctx context.Context, folderID string, offset, limit int) ([]PanFile, int, error) {
@@ -280,27 +255,19 @@ func (c *Client) ListFilesFlat(ctx context.Context, folderID string, offset, lim
 }
 
 func (c *Client) listFilesFlatWithRetry(ctx context.Context, folderID string, offset, limit int) ([]PanFile, int, error) {
+	type listResult struct {
+		items []PanFile
+		total int
+	}
 	var backoffs []time.Duration
 	if c.isLive115Endpoint() {
-		backoffs = []time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Second, 12 * time.Second}
+		backoffs = []time.Duration{3 * time.Second, 6 * time.Second, 12 * time.Second, 24 * time.Second}
 	}
-	var lastErr error
-	for attempt := 0; attempt <= len(backoffs); attempt++ {
-		if attempt > 0 {
-			if err := sleepCtx(ctx, backoffs[attempt-1]); err != nil {
-				return nil, 0, err
-			}
-		}
+	res, err := withRateLimitRetry(ctx, c.rateLimiterFor(bucketFiles), backoffs, isRateLimitError, func() (listResult, error) {
 		items, total, err := c.listFilesFlatOnce(ctx, folderID, offset, limit)
-		if err == nil {
-			return items, total, nil
-		}
-		lastErr = err
-		if !isRateLimitError(err) {
-			return nil, 0, err
-		}
-	}
-	return nil, 0, lastErr
+		return listResult{items: items, total: total}, err
+	})
+	return res.items, res.total, err
 }
 
 func (c *Client) listFilesFlatOnce(ctx context.Context, folderID string, offset, limit int) ([]PanFile, int, error) {
@@ -506,25 +473,13 @@ func (c *Client) GetFile(ctx context.Context, fileID string) (*PanFile, error) {
 func (c *Client) getFileWithRetry(ctx context.Context, fileID string) (*PanFile, error) {
 	var backoffs []time.Duration
 	if c.isLive115Endpoint() {
-		backoffs = []time.Duration{2 * time.Second, 4 * time.Second, 8 * time.Second, 12 * time.Second}
+		backoffs = []time.Duration{3 * time.Second, 6 * time.Second, 12 * time.Second, 24 * time.Second}
 	}
-	var lastErr error
-	for attempt := 0; attempt <= len(backoffs); attempt++ {
-		if attempt > 0 {
-			if err := sleepCtx(ctx, backoffs[attempt-1]); err != nil {
-				return nil, err
-			}
-		}
-		item, err := c.getFileOnce(ctx, fileID)
-		if err == nil {
-			return item, nil
-		}
-		lastErr = err
-		if errors.Is(err, ErrNotFound) || !isRateLimitError(err) {
-			return nil, err
-		}
-	}
-	return nil, lastErr
+	return withRateLimitRetry(ctx, c.rateLimiterFor(bucketGetInfo), backoffs, func(err error) bool {
+		return !errors.Is(err, ErrNotFound) && isRateLimitError(err)
+	}, func() (*PanFile, error) {
+		return c.getFileOnce(ctx, fileID)
+	})
 }
 
 func (c *Client) getFileOnce(ctx context.Context, fileID string) (*PanFile, error) {

@@ -212,6 +212,8 @@ func TestSubtitleDownloadAndLifeEventRenameMoveDelete(t *testing.T) {
 
 	var subDownloads atomic.Int32
 	var phase atomic.Int32
+	var signedUA atomic.Value
+	signedUA.Store("")
 	var srvURL string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -228,11 +230,17 @@ func TestSubtitleDownloadAndLifeEventRenameMoveDelete(t *testing.T) {
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"state": true, "count": 0, "data": []any{}})
 		case "/app/chrome/downurl":
+			signedUA.Store(r.Header.Get("User-Agent"))
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"state": true,
 				"data":  map[string]any{"url": srvURL + "/sub-bytes"},
 			})
 		case "/sub-bytes":
+			wantUA, _ := signedUA.Load().(string)
+			if wantUA == "" || r.Header.Get("User-Agent") != wantUA {
+				http.Error(w, "ua mismatch", http.StatusForbidden)
+				return
+			}
 			subDownloads.Add(1)
 			_, _ = w.Write([]byte("1\n00:00:01 --> 2"))
 		case "/behavior/detail":
@@ -1009,5 +1017,78 @@ func TestSubtitleExtensionsConfigurable(t *testing.T) {
 	svc.SetSubtitleExtensions("")
 	if !svc.isEligibleSubtitle("a.vtt", 10) {
 		t.Fatal("expected empty subtitle extension setting to fall back to defaults")
+	}
+}
+
+func TestSubtitleRateLimitPausesRemainingDownloadsInRun(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	strmDir := filepath.Join(tmp, "media")
+	db, err := database.Open(filepath.Join(tmp, "ministrm.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Initialize(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := database.UTCNow()
+	_, _ = db.Exec(ctx,
+		`INSERT INTO accounts(name, client_type, cookie_path, role, enabled, created_at, updated_at) VALUES('Main','web','UID=99_A_1','main',1,?,?)`,
+		now, now,
+	)
+
+	var downurlCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/files":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state": true, "count": 4,
+				"data": []any{
+					map[string]any{"fid": "vid1", "pid": "100", "n": "Ep1.mkv", "pc": "pc_v1", "s": 1024, "sha": "SHAV1"},
+					map[string]any{"fid": "sub1", "pid": "100", "n": "Ep1.srt", "pc": "pc_s1", "s": 16, "sha": "SHAS1"},
+					map[string]any{"fid": "sub2", "pid": "100", "n": "Ep2.srt", "pc": "pc_s2", "s": 16, "sha": "SHAS2"},
+					map[string]any{"fid": "sub3", "pid": "100", "n": "Ep3.srt", "pc": "pc_s3", "s": 16, "sha": "SHAS3"},
+				},
+			})
+		case "/app/chrome/downurl":
+			downurlCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state": false,
+				"code":  770004,
+				"error": "已达到当前访问上限，请稍后再试",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.Config{STRMDir: strmDir, PublicURL: "http://127.0.0.1:3005"}
+	lc := lifecycle.NewService(cfg, db)
+	factory := func(cookie string) *pan115.Client {
+		return pan115.NewClient("UID=99_A_1", pan115.WithEndpoints(pan115.Endpoints{
+			WebAPI: srv.URL,
+			ProAPI: srv.URL,
+		}))
+	}
+	svc := NewService(cfg, db, lc, factory, nil)
+	res, err := svc.RunSTRMRule(ctx, STRMRule{
+		ID:              1,
+		Name:            "RLTest",
+		RemotePath:      "/tv",
+		RemoteFolderID:  "100",
+		LocalDir:        strmDir,
+		OverwritePolicy: "overwrite",
+		Enabled:         true,
+	})
+	if err != nil {
+		t.Fatalf("expected RunSTRMRule to finish video STRM generation despite subtitle rate limit: %v", err)
+	}
+	if res.Created != 1 {
+		t.Fatalf("expected 1 video STRM created, got %d", res.Created)
+	}
+	if downurlCalls.Load() != 1 {
+		t.Fatalf("expected circuit breaker to pause remaining subtitles after first 770004, got %d downurl calls", downurlCalls.Load())
 	}
 }

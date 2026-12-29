@@ -9,17 +9,34 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 )
 
 // DownloadLink resolves a direct CDN URL and required request headers for pickCode.
+// It applies shared per-mode rate limiting and backs off on 115 throttling errors (HTTP 405/429/503, API 770004).
 func (c *Client) DownloadLink(ctx context.Context, pickCode, userAgent string) (DownloadLink, error) {
-	link, err := c.downloadLinkOnce(ctx, pickCode, userAgent)
+	link, err := c.downloadLinkWithRetry(ctx, pickCode, userAgent)
 	if err != nil && c.shouldFallback(ctx) {
-		if fbLink, fbErr := c.fallback.DownloadLink(ctx, pickCode, userAgent); fbErr == nil {
+		if isRateLimitError(err) && c.isLive115Endpoint() {
+			if serr := sleepCtx(ctx, time.Second); serr != nil {
+				return DownloadLink{}, serr
+			}
+		}
+		if fbLink, fbErr := c.fallback.downloadLinkWithRetry(ctx, pickCode, userAgent); fbErr == nil {
 			return fbLink, nil
 		}
 	}
 	return link, err
+}
+
+func (c *Client) downloadLinkWithRetry(ctx context.Context, pickCode, userAgent string) (DownloadLink, error) {
+	var backoffs []time.Duration
+	if c.isLive115Endpoint() {
+		backoffs = []time.Duration{5 * time.Second, 15 * time.Second, 30 * time.Second}
+	}
+	return withRateLimitRetry(ctx, c.rateLimiterFor(bucketDownURL), backoffs, isRateLimitError, func() (DownloadLink, error) {
+		return c.downloadLinkOnce(ctx, pickCode, userAgent)
+	})
 }
 
 func (c *Client) downloadLinkOnce(ctx context.Context, pickCode, userAgent string) (DownloadLink, error) {

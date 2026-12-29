@@ -115,6 +115,7 @@ type Service struct {
 	folderMu             sync.Mutex
 	rules                []config.WatchRule
 	candidates           map[string]*pendingCandidate
+	queued               map[string]struct{}
 	inFlight             map[string]struct{}
 	inFlightLocal        map[string]int
 	active               map[string]*activeUploadState
@@ -150,6 +151,7 @@ func NewService(
 		clientFactory:        clientFactory,
 		logger:               logger.With("logger", "ministrm.upload"),
 		candidates:           make(map[string]*pendingCandidate),
+		queued:               make(map[string]struct{}),
 		inFlight:             make(map[string]struct{}),
 		inFlightLocal:        make(map[string]int),
 		active:               make(map[string]*activeUploadState),
@@ -1090,12 +1092,19 @@ func (s *Service) worker(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case cand := <-s.queue:
-			if _, err := s.ProcessFile(ctx, cand.rule, cand.localPath); err != nil {
-				if errors.Is(err, ErrAlreadyUploading) {
-					continue
+			func() {
+				defer func() {
+					s.mu.Lock()
+					delete(s.queued, cand.localPath)
+					s.mu.Unlock()
+				}()
+				if _, err := s.ProcessFile(ctx, cand.rule, cand.localPath); err != nil {
+					if errors.Is(err, ErrAlreadyUploading) {
+						return
+					}
+					s.logger.Warn("上传任务失败", "local", cand.localPath, "error", err)
 				}
-				s.logger.Warn("上传任务失败", "local", cand.localPath, "error", err)
-			}
+			}()
 		}
 	}
 }
@@ -1138,6 +1147,10 @@ func (s *Service) trackCandidate(rule config.WatchRule, path string, info fs.Fil
 		delete(s.candidates, path)
 		return
 	}
+	if _, q := s.queued[path]; q {
+		delete(s.candidates, path)
+		return
+	}
 	now := time.Now()
 	size := info.Size()
 	mtime := info.ModTime().Unix()
@@ -1167,6 +1180,10 @@ func (s *Service) flushStable(now time.Time) {
 			delete(s.candidates, path)
 			continue
 		}
+		if _, q := s.queued[path]; q {
+			delete(s.candidates, path)
+			continue
+		}
 		info, err := os.Stat(path)
 		if err != nil {
 			delete(s.candidates, path)
@@ -1185,9 +1202,17 @@ func (s *Service) flushStable(now time.Time) {
 	}
 	s.mu.Unlock()
 	for _, cand := range ready {
+		s.mu.Lock()
+		if _, dup := s.queued[cand.localPath]; dup || s.inFlightLocal[cand.localPath] > 0 {
+			s.mu.Unlock()
+			continue
+		}
 		select {
 		case s.queue <- cand:
+			s.queued[cand.localPath] = struct{}{}
+			s.mu.Unlock()
 		default:
+			s.mu.Unlock()
 			s.logger.Warn("上传队列已满，等待下轮扫描", "local", cand.localPath)
 		}
 	}

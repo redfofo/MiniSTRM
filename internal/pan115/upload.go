@@ -651,19 +651,28 @@ func signOSSRequest(req *http.Request, creds OSSCredentials, canonicalResource, 
 	if creds.SecurityToken != "" {
 		req.Header.Set("x-oss-security-token", creds.SecurityToken)
 	}
-	var ossHeaders []string
+	ossHeaderMap := make(map[string]string)
+	var ossKeys []string
 	for k, vals := range req.Header {
 		lk := strings.ToLower(k)
 		if strings.HasPrefix(lk, "x-oss-") {
-			ossHeaders = append(ossHeaders, lk+":"+strings.TrimSpace(strings.Join(vals, ",")))
+			if _, exists := ossHeaderMap[lk]; !exists {
+				ossKeys = append(ossKeys, lk)
+			}
+			ossHeaderMap[lk] = strings.TrimSpace(strings.Join(vals, ","))
 		}
 	}
-	sort.Strings(ossHeaders)
-	canonOSS := ""
-	if len(ossHeaders) > 0 {
-		canonOSS = strings.Join(ossHeaders, "\n") + "\n"
+	// Aliyun OSS V1 requires sorting strictly by lowercase header name; sorting "name:value"
+	// puts '-' (45) before ':' (58), incorrectly ordering x-oss-callback-var before x-oss-callback.
+	sort.Strings(ossKeys)
+	var canonOSS strings.Builder
+	for _, lk := range ossKeys {
+		canonOSS.WriteString(lk)
+		canonOSS.WriteByte(':')
+		canonOSS.WriteString(ossHeaderMap[lk])
+		canonOSS.WriteByte('\n')
 	}
-	stringToSign := req.Method + "\n\n" + contentType + "\n" + date + "\n" + canonOSS + canonicalResource
+	stringToSign := req.Method + "\n\n" + contentType + "\n" + date + "\n" + canonOSS.String() + canonicalResource
 	mac := hmac.New(sha1.New, []byte(creds.AccessKeySecret))
 	_, _ = mac.Write([]byte(stringToSign))
 	sig := base64.StdEncoding.EncodeToString(mac.Sum(nil))

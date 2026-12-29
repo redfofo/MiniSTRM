@@ -37,18 +37,10 @@ func (c *Client) WalkTree(ctx context.Context, rootID string, fn func(PanFile) e
 		ancestors []string
 	}
 	queue := []node{{id: rootID, prefix: "", ancestors: nil}}
-	first := true
-	cooldown := c.listCooldown()
 	for len(queue) > 0 {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if !first && cooldown > 0 {
-			if err := sleepCtx(ctx, cooldown); err != nil {
-				return err
-			}
-		}
-		first = false
 		cur := queue[0]
 		queue = queue[1:]
 
@@ -93,18 +85,12 @@ func (c *Client) WalkTreeFlat(ctx context.Context, rootID string, opts FlatScanO
 		rootID = "0"
 	}
 	const pageSize = 1150
-	listCooldown := c.listCooldown()
 	seen := make(map[string]struct{})
 	var files []PanFile
 	offset := 0
-	for pageNum := 0; ; pageNum++ {
+	for ; ; {
 		if err := ctx.Err(); err != nil {
 			return err
-		}
-		if pageNum > 0 && listCooldown > 0 {
-			if err := sleepCtx(ctx, listCooldown); err != nil {
-				return err
-			}
 		}
 		page, total, err := c.ListFilesFlat(ctx, rootID, offset, pageSize)
 		if err != nil {
@@ -158,17 +144,11 @@ func (c *Client) WalkTreeFlat(ctx context.Context, rootID string, opts FlatScanO
 
 	totalDirs := len(pidSeen)
 	resolved := cachedHits
-	infoCooldown := c.getInfoCooldown()
 	if opts.OnProgress != nil && totalDirs > 0 {
 		opts.OnProgress("resolving", resolved, totalDirs, cachedHits)
 	}
 
-	fetchAndCache := func(pid string, wait bool) (DirMeta, bool, error) {
-		if wait && infoCooldown > 0 {
-			if err := sleepCtx(ctx, infoCooldown); err != nil {
-				return DirMeta{}, false, err
-			}
-		}
+	fetchAndCache := func(pid string) (DirMeta, bool, error) {
 		info, err := c.GetFile(ctx, pid)
 		if err != nil {
 			if errors.Is(err, ErrNotFound) {
@@ -191,7 +171,7 @@ func (c *Client) WalkTreeFlat(ctx context.Context, rootID string, opts FlatScanO
 		return entries[len(entries)-1], true, nil
 	}
 
-	for i, pid := range missing {
+	for _, pid := range missing {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -204,7 +184,7 @@ func (c *Client) WalkTreeFlat(ctx context.Context, rootID string, opts FlatScanO
 			}
 			continue
 		}
-		if _, _, err := fetchAndCache(pid, i > 0); err != nil {
+		if _, _, err := fetchAndCache(pid); err != nil {
 			return err
 		}
 		resolved++
@@ -234,7 +214,7 @@ func (c *Client) WalkTreeFlat(ctx context.Context, rootID string, opts FlatScanO
 		relDir, inRoot := relativeDirForRoot(dm, rootID)
 		if !inRoot {
 			// Cache entry may be stale after a move into rootID; refresh once.
-			refreshed, found, err := fetchAndCache(f.ParentID, true)
+			refreshed, found, err := fetchAndCache(f.ParentID)
 			if err != nil {
 				return err
 			}
