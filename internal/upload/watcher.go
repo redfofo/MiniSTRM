@@ -143,20 +143,12 @@ func NewService(
 	if logger == nil {
 		logger = slog.Default()
 	}
-	rules := make([]config.WatchRule, len(cfg.UploadWatchRules))
-	copy(rules, cfg.UploadWatchRules)
-	for i := range rules {
-		if rules[i].ID == 0 {
-			rules[i].Enabled = true
-		}
-	}
 	return &Service{
-		cfg:           cfg,
-		db:            db,
-		lifecycle:     lc,
-		clientFactory: clientFactory,
-		logger:        logger.With("logger", "ministrm.upload"),
-		rules:                rules,
+		cfg:                  cfg,
+		db:                   db,
+		lifecycle:            lc,
+		clientFactory:        clientFactory,
+		logger:               logger.With("logger", "ministrm.upload"),
 		candidates:           make(map[string]*pendingCandidate),
 		inFlight:             make(map[string]struct{}),
 		inFlightLocal:        make(map[string]int),
@@ -340,46 +332,6 @@ func (s *Service) SetEmbyClient(c *emby.Client) {
 // SetNotifier attaches the Telegram notifier for merged upload+STRM completion notifications.
 func (s *Service) SetNotifier(n *notify.Notifier) {
 	s.notifier = n
-}
-
-// SeedEnvRules imports env-configured UPLOAD_WATCH_DIR into upload_watch_rules only when the table is empty.
-func (s *Service) SeedEnvRules(ctx context.Context) error {
-	var count int
-	if err := s.db.QueryRow(ctx, `SELECT COUNT(*) FROM upload_watch_rules`).Scan(&count); err != nil {
-		return err
-	}
-	if count > 0 || len(s.cfg.UploadWatchRules) == 0 {
-		return nil
-	}
-	now := database.UTCNow()
-	for _, r := range s.cfg.UploadWatchRules {
-		name := r.Name
-		if name == "" {
-			name = "默认上传规则"
-		}
-		exts := strings.Join(r.IncludeExts, ",")
-		if exts == "" {
-			exts = strings.Join(config.DefaultVideoExts, ",")
-		}
-		ignores := strings.Join(r.IgnorePatterns, ",")
-		del := 0
-		if r.DeleteLocal {
-			del = 1
-		}
-		gen := 0
-		if r.GenerateSTRM {
-			gen = 1
-		}
-		_, err := s.db.Exec(ctx, `
-INSERT INTO upload_watch_rules(name, local_dir, remote_path, strm_dir, delete_local, generate_strm, include_exts, ignore_patterns, enabled, created_at, updated_at)
-VALUES(?,?,?,?,?,?,?,?,1,?,?)`,
-			name, r.LocalDir, config.NormalizeCloudPath(r.RemotePath), r.STRMDir, del, gen, exts, ignores, now, now,
-		)
-		if err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 // LoadRulesFromDB refreshes active watch rules from SQLite.
@@ -641,17 +593,6 @@ func parseTimestamp(raw string) (time.Time, error) {
 	return time.Parse(time.RFC3339, raw)
 }
 
-// FindRuleForRemote locates the first active watch rule configured for remoteRoot.
-func (s *Service) FindRuleForRemote(remoteRoot string) (config.WatchRule, bool) {
-	norm := config.NormalizeCloudPath(remoteRoot)
-	for _, r := range s.activeRules() {
-		if config.NormalizeCloudPath(r.RemotePath) == norm {
-			return r, true
-		}
-	}
-	return config.WatchRule{}, false
-}
-
 // FindRuleForTarget locates an active watch rule matching remoteRoot and targetType ("115" or "cd2").
 func (s *Service) FindRuleForTarget(remoteRoot, targetType string) (config.WatchRule, bool) {
 	norm := config.NormalizeCloudPath(remoteRoot)
@@ -661,7 +602,7 @@ func (s *Service) FindRuleForTarget(remoteRoot, targetType string) (config.Watch
 			return r, true
 		}
 	}
-	return s.FindRuleForRemote(remoteRoot)
+	return config.WatchRule{}, false
 }
 
 // ProcessFile uploads one local file synchronously under rule (used by workers and tests).

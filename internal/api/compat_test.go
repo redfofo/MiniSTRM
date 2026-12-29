@@ -34,7 +34,7 @@ func TestFrontendStaticBootstrapAndDiagnosticZip(t *testing.T) {
 	}
 	_ = os.WriteFile(filepath.Join(staticDir, "react-app", "index.html"), []byte("<html>MiniSTRM-SPA</html>"), 0o644)
 	_ = os.WriteFile(filepath.Join(assetsDir, "main.js"), []byte("console.log('ok')"), 0o644)
-	_ = os.WriteFile(filepath.Join(staticDir, "service-worker.js"), []byte("// sw"), 0o644)
+	_ = os.WriteFile(filepath.Join(staticDir, "secret.txt"), []byte("nope"), 0o644)
 
 	db, err := database.Open(filepath.Join(tmp, "ministrm.db"))
 	if err != nil {
@@ -61,7 +61,7 @@ func TestFrontendStaticBootstrapAndDiagnosticZip(t *testing.T) {
 
 	// SPA route fallback
 	recSPA := httptest.NewRecorder()
-	srv.ServeHTTP(recSPA, httptest.NewRequest(http.MethodGet, "/settings/accounts", nil))
+	srv.ServeHTTP(recSPA, httptest.NewRequest(http.MethodGet, "/settings/system", nil))
 	if recSPA.Code != http.StatusOK || !strings.Contains(recSPA.Body.String(), "MiniSTRM-SPA") {
 		t.Fatalf("unexpected SPA response: %d %s", recSPA.Code, recSPA.Body.String())
 	}
@@ -73,21 +73,14 @@ func TestFrontendStaticBootstrapAndDiagnosticZip(t *testing.T) {
 		t.Fatalf("unexpected asset response: %d cc=%q", recAsset.Code, recAsset.Header().Get("Cache-Control"))
 	}
 	recTrav := httptest.NewRecorder()
-	srv.ServeHTTP(recTrav, httptest.NewRequest(http.MethodGet, "/app-assets/../../service-worker.js", nil))
+	srv.ServeHTTP(recTrav, httptest.NewRequest(http.MethodGet, "/app-assets/../../secret.txt", nil))
 	if recTrav.Code != http.StatusNotFound && recTrav.Code != http.StatusMovedPermanently {
 		t.Fatalf("expected 404 or 301 redirect on traversal, got %d", recTrav.Code)
 	}
 	recEncTrav := httptest.NewRecorder()
-	srv.ServeHTTP(recEncTrav, httptest.NewRequest(http.MethodGet, "/app-assets/%2e%2e/%2e%2e/service-worker.js", nil))
+	srv.ServeHTTP(recEncTrav, httptest.NewRequest(http.MethodGet, "/app-assets/%2e%2e/%2e%2e/secret.txt", nil))
 	if recEncTrav.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 on encoded traversal, got %d", recEncTrav.Code)
-	}
-
-	// /health (Python contract)
-	recH := httptest.NewRecorder()
-	srv.ServeHTTP(recH, httptest.NewRequest(http.MethodGet, "/health", nil))
-	if recH.Code != http.StatusOK || !strings.Contains(recH.Body.String(), `"status":"ok"`) {
-		t.Fatalf("unexpected /health response: %d %s", recH.Code, recH.Body.String())
 	}
 
 	// /api/bootstrap (returns saved emby_webhook_secret to admin for full webhook URL)
@@ -97,7 +90,7 @@ func TestFrontendStaticBootstrapAndDiagnosticZip(t *testing.T) {
 	recB := httptest.NewRecorder()
 	srv.ServeHTTP(recB, httptest.NewRequest(http.MethodGet, "/api/bootstrap", nil))
 	var boot map[string]any
-	if err := json.Unmarshal(recB.Body.Bytes(), &boot); err != nil || boot["version"] != "0.1.4" {
+	if err := json.Unmarshal(recB.Body.Bytes(), &boot); err != nil || boot["version"] != "0.1.5" {
 		t.Fatalf("unexpected bootstrap payload: %d %s", recB.Code, recB.Body.String())
 	}
 	settingsMap, _ := boot["settings"].(map[string]any)

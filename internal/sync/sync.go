@@ -218,7 +218,8 @@ func (s *Service) Status() (bool, RunResult) {
 	return s.running, res
 }
 
-// Run executes "auto", "full", or "incremental" sync for the enabled main account.
+// Run executes incremental life-event sync ("incremental") for the enabled main account.
+// Per-directory initial/full scans are performed via RunSTRMRule instead of scanning the 115 root.
 func (s *Service) Run(ctx context.Context, mode string) (RunResult, error) {
 	s.mu.Lock()
 	if s.running {
@@ -255,12 +256,14 @@ func (s *Service) Run(ctx context.Context, mode string) (RunResult, error) {
 		return RunResult{}, err
 	}
 	resolvedMode := mode
-	if resolvedMode == "" || resolvedMode == "auto" {
-		if !client.SupportsLifeEvents() || cursor == nil || cursor.LastFullAt == "" || (uid != "" && cursor.Pan115UID != "" && cursor.Pan115UID != uid) {
-			resolvedMode = "full"
-		} else {
-			resolvedMode = "incremental"
-		}
+	if resolvedMode == "" {
+		resolvedMode = "incremental"
+	}
+	if resolvedMode != "incremental" {
+		return RunResult{}, fmt.Errorf("不支持的同步模式 %q，仅支持 incremental（按目录扫描请使用 STRM 规则）", mode)
+	}
+	if !client.SupportsLifeEvents() {
+		return RunResult{}, fmt.Errorf("当前凭据不支持 115 生活事件同步；请配置 STRM 规则按目录扫描，或提供有效的 Cookie")
 	}
 	if resolvedMode == "incremental" && (cursor == nil || (cursor.LastEventTime == 0 && cursor.LastEventID == 0 && cursor.LastFullAt == "") || (uid != "" && cursor.Pan115UID != "" && cursor.Pan115UID != uid)) {
 		// Initialize a fresh incremental cursor starting from now without scanning history or running full sync.
@@ -299,17 +302,10 @@ func (s *Service) Run(ctx context.Context, mode string) (RunResult, error) {
 	}
 
 	var runErr error
-	switch resolvedMode {
-	case "full":
-		runErr = s.runFull(ctx, client, *account, uid, &res)
-	case "incremental":
-		if cursor == nil {
-			cursor = &Cursor{AccountID: account.ID, Pan115UID: uid}
-		}
-		runErr = s.runIncremental(ctx, client, *account, *cursor, &res)
-	default:
-		runErr = fmt.Errorf("unsupported sync mode: %s", mode)
+	if cursor == nil {
+		cursor = &Cursor{AccountID: account.ID, Pan115UID: uid}
 	}
+	runErr = s.runIncremental(ctx, client, *account, *cursor, &res)
 
 	if runErr != nil {
 		res.Status = "failed"
@@ -409,8 +405,7 @@ func (s *Service) runScheduled(ctx context.Context) (RunResult, error) {
 	}
 	lifeRules, _ := s.loadEnabledLifeEventRules(ctx)
 	strmRules, _ := s.loadEnabledSTRMRules(ctx)
-	hasExplicitLegacyRoot := s.cfg.LibraryRootID != "" && s.cfg.LibraryRootID != "0"
-	if len(lifeRules) == 0 && len(strmRules) == 0 && !hasExplicitLegacyRoot {
+	if len(lifeRules) == 0 && len(strmRules) == 0 {
 		return RunResult{}, nil
 	}
 	if account.AuthMode != pan115.StrategyCookie || account.HasOpen || s.cfg.EffectivePan115Strategy(pan115.OpFile) != pan115.StrategyAuto {
@@ -421,74 +416,6 @@ func (s *Service) runScheduled(ctx context.Context) (RunResult, error) {
 		return RunResult{}, nil
 	}
 	return s.Run(ctx, "incremental")
-}
-
-func (s *Service) runFull(ctx context.Context, client *pan115.Client, account Account, uid string, res *RunResult) error {
-	baselineTime := time.Now().Unix()
-	seen := make(map[string]struct{})
-	lastLogAt := time.Now()
-	s.logger.Info("全量扫描开始", "run", shortID(res.RunID), "account", account.Name, "root_id", s.cfg.LibraryRootID)
-
-	err := s.walkTree(ctx, client, account.ID, s.cfg.LibraryRootID, res, func(item pan115.PanFile) error {
-		if _, dup := seen[item.FileID]; dup {
-			return nil
-		}
-		seen[item.FileID] = struct{}{}
-		if !s.isEligibleVideo(item.Name, item.Size) {
-			if lifecycle.IsSubtitleFile(item.Name) && item.Size <= maxSubtitleBytes {
-				s.syncSubtitle(ctx, account.ID, item, res.RunID, s.cfg.STRMDir, "overwrite", "")
-			}
-			return nil
-		}
-		res.Scanned++
-		res.Phase = "processing"
-		res.Message = ""
-		res.CurrentFile = item.Name
-		res.CurrentPath = item.Path
-		res.LastUpdatedAt = database.UTCNow()
-		created, updated, err := s.lifecycle.UpsertMediaAndSTRM(ctx, account.ID, item, res.RunID)
-		if err != nil {
-			res.Failed++
-			s.logger.Warn("全量文件写入失败", "file_id", item.FileID, "name", item.Name, "error", err)
-			s.setStatus(*res)
-			return nil
-		}
-		switch {
-		case created:
-			res.Created++
-		case updated:
-			res.Updated++
-		default:
-			res.Skipped++
-		}
-		s.setStatus(*res)
-		if res.Scanned == 1 || res.Scanned%10 == 0 || time.Since(lastLogAt) >= 2*time.Second {
-			lastLogAt = time.Now()
-			s.logger.Info("STRM 生成进度",
-				"run", shortID(res.RunID),
-				"scanned", res.Scanned,
-				"created", res.Created,
-				"updated", res.Updated,
-				"skipped", res.Skipped,
-				"failed", res.Failed,
-				"current", item.Name,
-			)
-		}
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	if res.Failed > 0 {
-		return fmt.Errorf("全量扫描有 %d 个文件处理失败，已保留旧游标", res.Failed)
-	}
-	return s.SaveCursor(ctx, Cursor{
-		AccountID:     account.ID,
-		Pan115UID:     uid,
-		LastEventID:   0,
-		LastEventTime: baselineTime,
-		LastFullAt:    database.UTCNow(),
-	})
 }
 
 // STRMRule describes a configured cloud-to-local STRM generation mapping.
@@ -716,13 +643,11 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 	})
 	lifeRules, _ := s.loadEnabledLifeEventRules(ctx)
 	strmRules, _ := s.loadEnabledSTRMRules(ctx)
-	// Prefer explicit life-event watch directories; fall back to enabled STRM rules regardless of full-sync state.
+	// Prefer explicit life-event watch directories; fall back to enabled STRM rules.
 	activeRules := lifeRules
 	if len(activeRules) == 0 {
 		activeRules = strmRules
 	}
-	hasExplicitLegacyRoot := len(activeRules) == 0 && s.cfg.LibraryRootID != "" && s.cfg.LibraryRootID != "0"
-	roots := map[string]struct{}{s.cfg.LibraryRootID: {}}
 	warnedNoScope := false
 	changedDirs := make(map[string]struct{})
 	newestID := cursor.LastEventID
@@ -783,8 +708,8 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 			}
 			continue
 		}
-		// Never apply add/update events against the default 115 root "/".
-		if len(activeRules) == 0 && !hasExplicitLegacyRoot {
+		// Never apply add/update events without configured life-event watch directories or STRM rules.
+		if len(activeRules) == 0 {
 			if !warnedNoScope {
 				warnedNoScope = true
 				s.logger.Info("增量事件已跳过：未配置生活事件监控目录或 STRM 规则")
@@ -813,103 +738,26 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 
 		// When watch directories (or STRM rules) are configured, route rename/move/add events using matching rules;
 		// items moved outside all watched directories are deleted from local STRM storage and SQLite.
-		if len(activeRules) > 0 {
-			rule, matched := matchSTRMRule(*item, activeRules)
-			if !matched {
-				n, derr := s.lifecycle.DeleteMediaTree(ctx, account.ID, item.FileID)
-				if derr != nil {
-					res.Failed++
-					recordItem("失败", item.Path, "移出监控目录清理失败", derr.Error())
-					s.logger.Warn("移出监控目录清理失败", "file_id", item.FileID, "path", item.Path, "error", derr)
-					continue
-				}
-				if n > 0 {
-					res.Deleted += n
-					detail := ""
-					if n > 1 {
-						detail = fmt.Sprintf("联动清理 %d 个条目", n)
-					}
-					recordItem("移出清理", item.Path, detail, "")
-					s.logger.Info("生活事件移出监控目录，已清理本地文件", "event", ev.EventName, "file_id", item.FileID, "path", item.Path, "removed", n)
-					for _, r := range activeRules {
-						changedDirs[r.LocalDir] = struct{}{}
-					}
-				}
-				continue
-			}
-			if item.IsDir {
-				prefix := strings.TrimRight(item.Path, "/")
-				err := client.WalkTree(ctx, item.FileID, func(child pan115.PanFile) error {
-					if _, dup := handled[child.FileID]; dup {
-						return nil
-					}
-					if prefix != "" {
-						child.Path = prefix + "/" + strings.TrimLeft(child.Path, "/")
-					}
-					child.AncestorIDs = append(append([]string{}, item.AncestorIDs...), child.AncestorIDs...)
-					if lifecycle.IsSubtitleFile(child.Name) && child.Size <= maxSubtitleBytes {
-						handled[child.FileID] = struct{}{}
-						s.syncSubtitle(ctx, account.ID, child, res.RunID, rule.LocalDir, "overwrite", rule.RemotePath)
-						return nil
-					}
-					if !s.isEligibleVideo(child.Name, child.Size) {
-						return nil
-					}
-					handled[child.FileID] = struct{}{}
-					if act, uerr := s.applyUpsertToAction(ctx, account.ID, child, rule.LocalDir, "overwrite", rule.RemotePath, res); uerr != nil {
-						recordItem("失败", child.Path, "写入 STRM 失败", uerr.Error())
-					} else if act == "created" {
-						recordItem("新增", child.Path, "", "")
-					} else if act == "updated" {
-						recordItem(updateAction, child.Path, "", "")
-					}
-					changedDirs[rule.LocalDir] = struct{}{}
-					return nil
-				})
-				if err != nil {
-					res.Failed++
-					recordItem("失败", item.Path, "展开目录失败", err.Error())
-					s.logger.Warn("事件目录展开失败", "file_id", item.FileID, "error", err)
-				}
-				continue
-			}
-			if _, dup := handled[item.FileID]; dup {
-				continue
-			}
-			if lifecycle.IsSubtitleFile(item.Name) && item.Size <= maxSubtitleBytes {
-				handled[item.FileID] = struct{}{}
-				s.syncSubtitle(ctx, account.ID, *item, res.RunID, rule.LocalDir, "overwrite", rule.RemotePath)
-				changedDirs[rule.LocalDir] = struct{}{}
-				continue
-			}
-			if !s.isEligibleVideo(item.Name, item.Size) {
-				res.Skipped++
-				continue
-			}
-			handled[item.FileID] = struct{}{}
-			if act, uerr := s.applyUpsertToAction(ctx, account.ID, *item, rule.LocalDir, "overwrite", rule.RemotePath, res); uerr != nil {
-				recordItem("失败", item.Path, "写入 STRM 失败", uerr.Error())
-			} else if act == "created" {
-				recordItem("新增", item.Path, "", "")
-			} else if act == "updated" {
-				recordItem(updateAction, item.Path, "", "")
-			}
-			changedDirs[rule.LocalDir] = struct{}{}
-			continue
-		}
-
-		// Legacy single-root mode (no strm_rules configured).
-		if !pan115.IsBelow(*item, roots) {
+		rule, matched := matchSTRMRule(*item, activeRules)
+		if !matched {
 			n, derr := s.lifecycle.DeleteMediaTree(ctx, account.ID, item.FileID)
 			if derr != nil {
 				res.Failed++
-				recordItem("失败", item.Path, "移出根目录清理失败", derr.Error())
+				recordItem("失败", item.Path, "移出监控目录清理失败", derr.Error())
+				s.logger.Warn("移出监控目录清理失败", "file_id", item.FileID, "path", item.Path, "error", derr)
 				continue
 			}
 			if n > 0 {
 				res.Deleted += n
-				recordItem("移出清理", item.Path, "", "")
-				changedDirs[s.cfg.STRMDir] = struct{}{}
+				detail := ""
+				if n > 1 {
+					detail = fmt.Sprintf("联动清理 %d 个条目", n)
+				}
+				recordItem("移出清理", item.Path, detail, "")
+				s.logger.Info("生活事件移出监控目录，已清理本地文件", "event", ev.EventName, "file_id", item.FileID, "path", item.Path, "removed", n)
+				for _, r := range activeRules {
+					changedDirs[r.LocalDir] = struct{}{}
+				}
 			}
 			continue
 		}
@@ -925,21 +773,21 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 				child.AncestorIDs = append(append([]string{}, item.AncestorIDs...), child.AncestorIDs...)
 				if lifecycle.IsSubtitleFile(child.Name) && child.Size <= maxSubtitleBytes {
 					handled[child.FileID] = struct{}{}
-					s.syncSubtitle(ctx, account.ID, child, res.RunID, s.cfg.STRMDir, "overwrite", "")
+					s.syncSubtitle(ctx, account.ID, child, res.RunID, rule.LocalDir, "overwrite", rule.RemotePath)
 					return nil
 				}
 				if !s.isEligibleVideo(child.Name, child.Size) {
 					return nil
 				}
 				handled[child.FileID] = struct{}{}
-				if act, uerr := s.applyUpsertAction(ctx, account.ID, child, res); uerr != nil {
+				if act, uerr := s.applyUpsertToAction(ctx, account.ID, child, rule.LocalDir, "overwrite", rule.RemotePath, res); uerr != nil {
 					recordItem("失败", child.Path, "写入 STRM 失败", uerr.Error())
 				} else if act == "created" {
 					recordItem("新增", child.Path, "", "")
 				} else if act == "updated" {
 					recordItem(updateAction, child.Path, "", "")
 				}
-				changedDirs[s.cfg.STRMDir] = struct{}{}
+				changedDirs[rule.LocalDir] = struct{}{}
 				return nil
 			})
 			if err != nil {
@@ -949,31 +797,28 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 			}
 			continue
 		}
-		if lifecycle.IsSubtitleFile(item.Name) && item.Size <= maxSubtitleBytes {
-			if _, dup := handled[item.FileID]; dup {
-				continue
-			}
-			handled[item.FileID] = struct{}{}
-			s.syncSubtitle(ctx, account.ID, *item, res.RunID, s.cfg.STRMDir, "overwrite", "")
-			changedDirs[s.cfg.STRMDir] = struct{}{}
-			continue
-		}
-		if !s.isEligibleVideo(*itemName(item), item.Size) {
-			res.Skipped++
-			continue
-		}
 		if _, dup := handled[item.FileID]; dup {
 			continue
 		}
+		if lifecycle.IsSubtitleFile(item.Name) && item.Size <= maxSubtitleBytes {
+			handled[item.FileID] = struct{}{}
+			s.syncSubtitle(ctx, account.ID, *item, res.RunID, rule.LocalDir, "overwrite", rule.RemotePath)
+			changedDirs[rule.LocalDir] = struct{}{}
+			continue
+		}
+		if !s.isEligibleVideo(item.Name, item.Size) {
+			res.Skipped++
+			continue
+		}
 		handled[item.FileID] = struct{}{}
-		if act, uerr := s.applyUpsertAction(ctx, account.ID, *item, res); uerr != nil {
+		if act, uerr := s.applyUpsertToAction(ctx, account.ID, *item, rule.LocalDir, "overwrite", rule.RemotePath, res); uerr != nil {
 			recordItem("失败", item.Path, "写入 STRM 失败", uerr.Error())
 		} else if act == "created" {
 			recordItem("新增", item.Path, "", "")
 		} else if act == "updated" {
 			recordItem(updateAction, item.Path, "", "")
 		}
-		changedDirs[s.cfg.STRMDir] = struct{}{}
+		changedDirs[rule.LocalDir] = struct{}{}
 	}
 
 	hasChanges := res.Created > 0 || res.Updated > 0 || res.Deleted > 0
@@ -1194,36 +1039,6 @@ func matchSTRMRule(item pan115.PanFile, rules []STRMRule) (STRMRule, bool) {
 		}
 	}
 	return best, bestLen >= 0
-}
-
-func itemName(item *pan115.PanFile) *string { return &item.Name }
-
-func (s *Service) applyUpsert(ctx context.Context, accountID int64, item pan115.PanFile, res *RunResult) {
-	_, _ = s.applyUpsertAction(ctx, accountID, item, res)
-}
-
-func (s *Service) applyUpsertAction(ctx context.Context, accountID int64, item pan115.PanFile, res *RunResult) (string, error) {
-	created, updated, err := s.lifecycle.UpsertMediaAndSTRM(ctx, accountID, item, res.RunID)
-	if err != nil {
-		res.Failed++
-		s.logger.Warn("事件写入 STRM 失败", "file_id", item.FileID, "error", err)
-		return "failed", err
-	}
-	switch {
-	case created:
-		res.Created++
-		return "created", nil
-	case updated:
-		res.Updated++
-		return "updated", nil
-	default:
-		res.Skipped++
-		return "skipped", nil
-	}
-}
-
-func (s *Service) applyUpsertTo(ctx context.Context, accountID int64, item pan115.PanFile, targetDir, policy, stripPrefix string, res *RunResult) {
-	_, _ = s.applyUpsertToAction(ctx, accountID, item, targetDir, policy, stripPrefix, res)
 }
 
 func (s *Service) applyUpsertToAction(ctx context.Context, accountID int64, item pan115.PanFile, targetDir, policy, stripPrefix string, res *RunResult) (string, error) {

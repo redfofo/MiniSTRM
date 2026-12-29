@@ -90,16 +90,6 @@ func (p *progressReader) Read(buf []byte) (int, error) {
 	return n, err
 }
 
-// ComputeFileSHA1 streams a local file and returns its uppercase hex SHA1 and total size.
-func ComputeFileSHA1(localPath string) (string, int64, error) {
-	return computeFileSHA1WithProgress(localPath, nil)
-}
-
-func computeFileSHA1WithProgress(localPath string, onProgress func(done, total int64)) (string, int64, error) {
-	fileSHA1, _, size, err := computeFileSHA1AndPreIDWithProgress(localPath, onProgress)
-	return fileSHA1, size, err
-}
-
 const preIDMaxBytes = 128 * 1024
 
 // preIDWriter hashes at most the first 128 KiB written to it (115 upload preid).

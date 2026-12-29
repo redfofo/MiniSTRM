@@ -3,9 +3,11 @@ package api
 import (
 	"archive/zip"
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -21,8 +23,6 @@ func (s *Server) registerCompatRoutes() {
 	// Frontend bootstrap & status endpoints (matching frontend/src/*.ts contracts)
 	s.mux.HandleFunc("GET /api/bootstrap", s.requireAdmin(s.handleBootstrap))
 	s.mux.HandleFunc("GET /api/emby/status", s.requireAdmin(s.handleEmbyStatus))
-	s.mux.HandleFunc("GET /api/accounts/overview", s.requireAdmin(s.handleAccountsOverview))
-	s.mux.HandleFunc("GET /api/license/status", s.handleLicenseStatus)
 
 	// Account Emby bindings
 	s.mux.HandleFunc("GET /api/emby-bindings", s.requireAdmin(s.handleListBindings))
@@ -33,8 +33,14 @@ func (s *Server) registerCompatRoutes() {
 	s.mux.HandleFunc("POST /api/logs/clear", s.requireAdmin(s.handleLogsClear))
 	s.mux.HandleFunc("GET /api/logs/download", s.requireAdmin(s.handleLogsDownload))
 
-	// Upload job retry
+	// Upload job retry & record cleanup
 	s.mux.HandleFunc("POST /api/upload/jobs/{id}/retry", s.requireAdmin(s.handleRetryUploadJob))
+	s.mux.HandleFunc("DELETE /api/upload/jobs/{id}", s.requireAdmin(s.handleDeleteUploadJob))
+	s.mux.HandleFunc("POST /api/upload/jobs/clear", s.requireAdmin(s.handleClearUploadJobs))
+	s.mux.HandleFunc("DELETE /api/sync/runs/{id}", s.requireAdmin(s.handleDeleteSyncRun))
+	s.mux.HandleFunc("POST /api/sync/runs/clear", s.requireAdmin(s.handleClearSyncRuns))
+	s.mux.HandleFunc("DELETE /api/playback/records/{id}", s.requireAdmin(s.handleDeletePlaybackRecord))
+	s.mux.HandleFunc("POST /api/playback/records/clear", s.requireAdmin(s.handleClearPlaybackRecords))
 }
 
 func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
@@ -60,9 +66,6 @@ FROM accounts WHERE enabled=1 OR role<>'main' ORDER BY id`); err == nil {
 	}
 
 	bindings, _ := s.playback.ListBindings(ctx)
-	if bindings == nil {
-		bindings = nil
-	}
 	qrClients := make([]map[string]string, 0, len(pan115.QRClients))
 	for k, v := range pan115.QRClients {
 		qrClients = append(qrClients, map[string]string{"value": k, "label": v})
@@ -154,12 +157,11 @@ FROM media_files ORDER BY updated_at DESC LIMIT 100`); err == nil {
 
 	running, last := s.sync.Status()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version":                        "0.1.4",
+		"version":               "0.1.5",
 		"accounts":                       accounts,
 		"emby_bindings":                  bindings,
 		"qr_clients":                     qrClients,
-		"strm_template_presets":          strm.STRMTemplatePresets,
-		"automatic_organization_enabled": false,
+		"strm_template_presets": strm.STRMTemplatePresets,
 		"settings": map[string]any{
 			"strm_dir":                        strmDir,
 			"public_url":                      s.cfg.PublicURL,
@@ -172,7 +174,6 @@ FROM media_files ORDER BY updated_at DESC LIMIT 100`); err == nil {
 			"emby_delete_mappings":            embyMappings,
 			"emby_delete_mode":                embyDeleteMode,
 			"emby_webhook_secret":             embyWebhookSecret,
-			"library_root_id":                 s.cfg.LibraryRootID,
 			"temp_folder_path":                settingOr("temp_folder_path", s.cfg.TempFolderPath),
 			"playback_copy_retention_minutes": intSetting("playback_copy_retention_minutes", s.cfg.PlaybackCopyRetentionMinutes),
 			"direct_link_cache_ttl_seconds":   intSetting("direct_link_cache_ttl_seconds", int(s.cfg.DirectLinkCacheTTL.Seconds())),
@@ -278,36 +279,6 @@ func (s *Server) handleEmbyStatus(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) handleAccountsOverview(w http.ResponseWriter, r *http.Request) {
-	items := make([]map[string]any, 0)
-	if rows, err := s.db.Query(r.Context(), `
-SELECT id, name, client_type, role, temp_folder_path, enabled, auth_mode, (cookie_path<>''), (access_token<>'' OR refresh_token<>'') FROM accounts ORDER BY role DESC, id`); err == nil {
-		for rows.Next() {
-			var id int64
-			var name, clientType, role, tempPath, authMode string
-			var enabled, hasCookie, hasOpen int
-			if rows.Scan(&id, &name, &clientType, &role, &tempPath, &enabled, &authMode, &hasCookie, &hasOpen) == nil {
-				items = append(items, map[string]any{
-					"id": id, "name": name, "client_type": clientType, "role": role,
-					"temp_folder_path": tempPath, "enabled": enabled != 0,
-					"auth_mode": authMode, "has_cookie": hasCookie != 0, "has_open": hasOpen != 0,
-				})
-			}
-		}
-		_ = rows.Close()
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": items})
-}
-
-func (s *Server) handleLicenseStatus(w http.ResponseWriter, _ *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
-		"configured": false,
-		"active":     true,
-		"status":     "unrestricted",
-		"message":    "Go self-hosted build",
-	})
-}
-
 func (s *Server) handleLogsClear(w http.ResponseWriter, _ *http.Request) {
 	if s.logs != nil {
 		s.logs.Clear()
@@ -330,7 +301,7 @@ func (s *Server) handleLogsDownload(w http.ResponseWriter, _ *http.Request) {
 	mw, err := zw.Create("meta.json")
 	if err == nil {
 		meta, _ := json.Marshal(map[string]any{
-			"version":      "0.1.4",
+			"version":      "0.1.5",
 			"exported_at":  time.Now().UTC().Format(time.RFC3339),
 			"runtime":      "go",
 		})
@@ -373,4 +344,138 @@ func (s *Server) handleRetryUploadJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleDeleteUploadJob(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "invalid job id"})
+		return
+	}
+	var state string
+	err = s.db.QueryRow(r.Context(), `SELECT state FROM upload_jobs WHERE id=?`, id).Scan(&state)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeJSON(w, http.StatusNotFound, map[string]any{"detail": "upload job not found"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
+		return
+	}
+	if state != "failed" && state != "completed" {
+		writeJSON(w, http.StatusConflict, map[string]any{"detail": "进行中的任务暂不支持删除"})
+		return
+	}
+	res, err := s.db.Exec(r.Context(), `DELETE FROM upload_jobs WHERE id=? AND state IN ('failed','completed')`, id)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
+		return
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		writeJSON(w, http.StatusConflict, map[string]any{"detail": "任务状态已变更，请刷新后重试"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": n})
+}
+
+func (s *Server) handleClearUploadJobs(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Scope string `json:"scope"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "invalid json"})
+		return
+	}
+	scope := strings.ToLower(strings.TrimSpace(body.Scope))
+	if scope == "" {
+		scope = "failed"
+	}
+	var query string
+	switch scope {
+	case "failed":
+		query = `DELETE FROM upload_jobs WHERE state='failed'`
+	case "completed":
+		query = `DELETE FROM upload_jobs WHERE state='completed'`
+	case "all":
+		query = `DELETE FROM upload_jobs WHERE state IN ('failed','completed')`
+	default:
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "invalid scope"})
+		return
+	}
+	res, err := s.db.Exec(r.Context(), query)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
+		return
+	}
+	n, _ := res.RowsAffected()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": n})
+}
+
+func (s *Server) handleDeleteSyncRun(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "invalid run id"})
+		return
+	}
+	var status string
+	err := s.db.QueryRow(r.Context(), `SELECT status FROM sync_runs WHERE id=?`, id).Scan(&status)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeJSON(w, http.StatusNotFound, map[string]any{"detail": "sync run not found"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
+		return
+	}
+	if status == "running" {
+		writeJSON(w, http.StatusConflict, map[string]any{"detail": "运行中的同步记录暂不支持删除"})
+		return
+	}
+	res, err := s.db.Exec(r.Context(), `DELETE FROM sync_runs WHERE id=? AND status<>'running'`, id)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
+		return
+	}
+	n, _ := res.RowsAffected()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": n})
+}
+
+func (s *Server) handleClearSyncRuns(w http.ResponseWriter, r *http.Request) {
+	res, err := s.db.Exec(r.Context(), `DELETE FROM sync_runs WHERE status<>'running'`)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
+		return
+	}
+	n, _ := res.RowsAffected()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": n})
+}
+
+func (s *Server) handleDeletePlaybackRecord(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "invalid record id"})
+		return
+	}
+	res, err := s.db.Exec(r.Context(), `DELETE FROM playback_records WHERE id=?`, id)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
+		return
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		writeJSON(w, http.StatusNotFound, map[string]any{"detail": "playback record not found"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": n})
+}
+
+func (s *Server) handleClearPlaybackRecords(w http.ResponseWriter, r *http.Request) {
+	res, err := s.db.Exec(r.Context(), `DELETE FROM playback_records`)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
+		return
+	}
+	n, _ := res.RowsAffected()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": n})
 }

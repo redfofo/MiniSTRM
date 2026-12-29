@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Link } from 'react-router';
 import { useQuery } from '@tanstack/react-query';
-import { ArrowRight, Cloud, Cpu, Database, Film, Play, RefreshCw, Server, Trash2, Upload, Users, Zap } from 'lucide-react';
+import { ArrowRight, Clock, Cloud, Cpu, Database, Film, HardDrive, MemoryStick, Play, Server, Trash2, Upload, Users, Zap } from 'lucide-react';
 import { toast } from 'sonner';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -29,8 +29,18 @@ function UsageBar({ percent }: { percent: number }) {
   );
 }
 
+function formatUptime(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d > 0) return `${d}天 ${h}小时`;
+  if (h > 0) return `${h}小时 ${m}分`;
+  if (m > 0) return `${m}分钟`;
+  return `${s}秒`;
+}
+
 export default function OverviewView() {
-  const [runningMode, setRunningMode] = useState<'full' | null>(null);
   const [clearingCache, setClearingCache] = useState(false);
   const bootstrap = useQuery({ queryKey: ['bootstrap'], queryFn: api.bootstrap });
   const emby = useQuery({ queryKey: ['emby-status'], queryFn: api.embyStatus });
@@ -46,23 +56,6 @@ export default function OverviewView() {
     refetchInterval: 10000,
   });
 
-  async function triggerFullSync() {
-    setRunningMode('full');
-    try {
-      const syncPromise = api.runSync('full');
-      window.setTimeout(() => void queryClient.invalidateQueries({ queryKey: ['activity'] }), 150);
-      const res = await syncPromise;
-      toast.success(`全量同步完成：扫描 ${res.scanned}，新增 ${res.created}，更新 ${res.updated}`);
-      void queryClient.invalidateQueries({ queryKey: ['bootstrap'] });
-      void queryClient.invalidateQueries({ queryKey: ['system-stats'] });
-      void queryClient.invalidateQueries({ queryKey: ['activity'] });
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : '同步失败');
-    } finally {
-      setRunningMode(null);
-    }
-  }
-
   async function clearCaches() {
     setClearingCache(true);
     try {
@@ -75,18 +68,6 @@ export default function OverviewView() {
     } finally {
       setClearingCache(false);
     }
-  }
-
-  function refreshAll() {
-    void bootstrap.refetch();
-    void emby.refetch();
-    void stats.refetch();
-    void activity.refetch();
-    void queryClient.fetchQuery({
-      queryKey: ['accounts-health'],
-      queryFn: () => api.accountsHealth(true),
-      staleTime: 0,
-    });
   }
 
   if (bootstrap.isLoading) {
@@ -129,23 +110,20 @@ export default function OverviewView() {
       <PageHeading title="概览">
         {syncRunning && <Badge variant="outline">STRM 同步中</Badge>}
         {uploads.length > 0 && <Badge variant="outline">{uploads.length} 上传中</Badge>}
-        <Button variant="outline" size="sm" onClick={refreshAll}>
-          <RefreshCw className={cn(stats.isFetching && 'animate-spin')} />
-          刷新
-        </Button>
-        <Button variant="outline" size="sm" disabled={runningMode !== null || syncRunning} onClick={() => void triggerFullSync()}>
-          {runningMode === 'full' ? <Spinner /> : <RefreshCw />}
-          全量同步
-        </Button>
       </PageHeading>
 
       <div className="grid grid-cols-2 gap-2.5 sm:gap-3 lg:grid-cols-4">
         <Card size="sm" className="col-span-2 gap-2 py-2.5 sm:col-span-1 sm:gap-3 sm:py-3">
           <CardHeader className="flex flex-row items-center justify-between gap-2 sm:grid sm:items-start sm:gap-1">
-            <CardDescription className="flex shrink-0 items-center gap-1.5 text-xs sm:text-sm">
-              <Cloud className="size-3.5 sm:size-4" />
-              115 网盘
-            </CardDescription>
+            <div className="flex min-w-0 items-center justify-between gap-1.5">
+              <CardDescription className="flex shrink-0 items-center gap-1.5 text-xs sm:text-sm">
+                <Cloud className="size-3.5 sm:size-4" />
+                115 网盘
+              </CardDescription>
+              {mainAccount && (
+                <AuthStrategyBadge mode={mainAccount.auth_mode} className="hidden h-5 px-1.5 text-[10px] sm:inline-flex" />
+              )}
+            </div>
             <CardTitle className="flex min-w-0 items-center gap-1.5 text-sm font-semibold sm:text-lg">
               {mainAccount ? (
                 <Link to="/accounts" className="truncate hover:underline underline-offset-4">
@@ -162,13 +140,14 @@ export default function OverviewView() {
           <CardContent className="flex flex-wrap items-center gap-1.5">
             {mainAccount ? (
               <>
-                <AuthStrategyBadge mode={mainAccount.auth_mode} />
+                <AuthStrategyBadge mode={mainAccount.auth_mode} className="h-5 px-1.5 text-[10px] sm:hidden" />
                 <CredentialStatusBadge
                   label="Cookie"
                   configured={mainAccount.has_cookie}
                   status={mainHealth?.cookie_status}
                   loading={accountHealth.isLoading || accountHealth.isFetching}
                   message={mainHealth?.cookie_message}
+                  className="h-5 gap-1 px-1.5 text-[11px]"
                 />
                 <CredentialStatusBadge
                   label="OpenAPI"
@@ -176,6 +155,7 @@ export default function OverviewView() {
                   status={mainHealth?.open_status}
                   loading={accountHealth.isLoading || accountHealth.isFetching}
                   message={mainHealth?.open_message}
+                  className="h-5 gap-1 px-1.5 text-[11px]"
                 />
               </>
             ) : (
@@ -301,15 +281,78 @@ export default function OverviewView() {
               </div>
 
               <div className="rounded-lg border p-2.5 sm:p-3">
-                <div className="flex items-center justify-between gap-2 text-xs">
-                  <span className="font-medium">内存占用</span>
-                  <span className="font-mono text-sm font-semibold tabular-nums">
-                    {formatBytes(st.memory.go_rss || st.memory.go_sys || st.memory.go_alloc)}
+                <div className="mb-1.5 flex items-center justify-between gap-2 text-xs">
+                  <span className="flex items-center gap-1.5 font-medium">
+                    <MemoryStick className="size-3.5 text-muted-foreground" />
+                    {st.memory.host_total > 0 ? '宿主机内存' : '内存占用'}
+                  </span>
+                  <span className="font-mono text-muted-foreground tabular-nums">
+                    {st.memory.host_total > 0
+                      ? `${st.memory.percent.toFixed(1)}% · ${formatBytes(st.memory.host_used)} / ${formatBytes(st.memory.host_total)}`
+                      : formatBytes(st.memory.go_rss || st.memory.go_sys || st.memory.go_alloc)}
                   </span>
                 </div>
-                <p className="mt-1 font-mono text-[11px] text-muted-foreground tabular-nums">
-                  堆 {formatBytes(st.memory.go_alloc)} · 预留 {formatBytes(st.memory.go_sys)}
+                {st.memory.host_total > 0 && <UsageBar percent={st.memory.percent} />}
+                <p className="mt-1.5 font-mono text-[11px] text-muted-foreground tabular-nums">
+                  进程 {formatBytes(st.memory.go_rss || st.memory.go_sys || st.memory.go_alloc)} · 堆 {formatBytes(st.memory.go_alloc)} · 预留 {formatBytes(st.memory.go_sys)}
                 </p>
+              </div>
+
+              {(() => {
+                const seen = new Set<string>();
+                const disks = (st.disks ?? []).filter((d) => {
+                  const key = `${d.total}:${d.used}`;
+                  if (seen.has(key)) return false;
+                  seen.add(key);
+                  return true;
+                });
+                if (!disks.length) return null;
+                return (
+                  <div className="flex flex-col gap-2.5 rounded-lg border p-2.5 sm:p-3">
+                    {disks.slice(0, 3).map((d) => (
+                      <div key={d.path} className="flex flex-col gap-1.5">
+                        <div className="flex items-center justify-between gap-2 text-xs">
+                          <span className="flex min-w-0 items-center gap-1.5 font-medium">
+                            <HardDrive className="size-3.5 shrink-0 text-muted-foreground" />
+                            <span className="truncate font-mono">{d.path}</span>
+                          </span>
+                          <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
+                            {d.percent.toFixed(1)}% · 可用 {formatBytes(d.available)}
+                          </span>
+                        </div>
+                        <UsageBar percent={d.percent} />
+                      </div>
+                    ))}
+                  </div>
+                );
+              })()}
+
+              <div className="grid grid-cols-3 gap-2 rounded-lg border bg-muted/30 p-3 text-center">
+                <div>
+                  <div className="flex items-center justify-center gap-1 text-[11px] text-muted-foreground">
+                    <Clock className="size-3" />
+                    运行时长
+                  </div>
+                  <div className="mt-0.5 font-mono text-xs font-semibold tabular-nums sm:text-sm">
+                    {formatUptime(st.uptime_seconds)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[11px] text-muted-foreground">协程数</div>
+                  <div className="mt-0.5 font-mono text-xs font-semibold tabular-nums sm:text-sm">
+                    {st.goroutines}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-[11px] text-muted-foreground">运行环境</div>
+                  <div className="mt-0.5 truncate font-mono text-xs font-semibold tabular-nums sm:text-sm">
+                    {st.os}/{st.arch}
+                  </div>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
+                <span>启用账号：{st.counts.accounts}</span>
+                <span className="font-mono">{st.go_version}</span>
               </div>
             </div>
           )}

@@ -174,7 +174,11 @@ func TestTelegramSettingsAndTestEndpoint(t *testing.T) {
 		_ = json.NewDecoder(r.Body).Decode(&payload)
 		gotParseMode, _ = payload["parse_mode"].(string)
 		gotChatID, _ = payload["chat_id"].(string)
-		gotText, _ = payload["text"].(string)
+		if rm, ok := payload["rich_message"].(map[string]any); ok {
+			gotText, _ = rm["html"].(string)
+		} else {
+			gotText, _ = payload["text"].(string)
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 	}))
 	defer tgSrv.Close()
@@ -225,11 +229,11 @@ func TestTelegramSettingsAndTestEndpoint(t *testing.T) {
 	if recTest.Code != http.StatusOK {
 		t.Fatalf("test endpoint failed: %d %s", recTest.Code, recTest.Body.String())
 	}
-	if gotPath != "/bot123:ABC/sendMessage" || gotParseMode != "HTML" || gotChatID != "-100555" {
+	if gotPath != "/bot123:ABC/sendRichMessage" || gotChatID != "-100555" {
 		t.Fatalf("unexpected telegram call: path=%q mode=%q chat=%q", gotPath, gotParseMode, gotChatID)
 	}
-	if !strings.Contains(gotText, "<b>") || !strings.Contains(gotText, "Demo Show") {
-		t.Fatalf("expected rich HTML test text, got:\n%s", gotText)
+	if !strings.Contains(gotText, "<table bordered striped compact>") || !strings.Contains(gotText, "Demo Show") {
+		t.Fatalf("expected rich table HTML test text, got:\n%s", gotText)
 	}
 }
 

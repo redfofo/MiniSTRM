@@ -27,7 +27,7 @@
   - 支持在 Emby 删除影片时，同步删除 115 网盘里对应的文件。
 
 - **自动同步**
-  - 支持按间隔自动同步网盘中的影片变化，也可以在管理界面随时手动触发全量同步。
+  - 支持按间隔自动监听 115 生活事件并同步网盘中的影片变化，也可在管理界面按 STRM 规则手动扫描生成或触发增量同步。
 
 - **网页管理界面**
   - 自带中文后台，支持浅色、深色和跟随系统三种外观。
@@ -50,12 +50,12 @@ services:
     container_name: ministrm
     user: "1000:1000"
     restart: unless-stopped
-    ports:
-      - "3005:3005" # 网页管理界面与播放地址端口
-      - "8090:8090" # Emby 播放端口
+    network_mode: host
     environment:
       TZ: Asia/Shanghai
       CONFIG_DIR: /config
+      PORT: 3005
+      EMBY_PROXY_PORT: 8090
     volumes:
       - ./config:/config # 保存配置、账号和记录
       - ./strm:/strm   # 存放生成的 .strm 文件
@@ -63,6 +63,7 @@ services:
 ```
 
 > 说明：
+> - 推荐使用 `network_mode: host`（Linux 宿主机），可避免 Docker 网桥 NAT 改写客户端来源 IP，确保播放器直连 `8090` 时能正确获取真实局域网 IP；如需修改监听端口，直接调整 `PORT` 和 `EMBY_PROXY_PORT` 即可。
 > - 其余配置（Emby 地址、播放地址、上传/STRM/生活事件规则、后台生活事件监控等）均在启动后通过网页后台配置。
 > - 如遇到目录无法写入的问题，请确保当前用户对 `./config`、`./strm`、`./link` 有读写权限；也可将 `user: "1000:1000"` 改为你自己的用户 ID。
 > - 如需固定版本，可把镜像标签 `latest` 换成发布页对应的版本号（例如 `ghcr.io/redfofo/ministrm:1.0.0`）。
@@ -102,8 +103,8 @@ docker compose pull && docker compose up -d
 
 | 项目 | 默认值 | 用途 |
 | --- | --- | --- |
-| 端口 `3005` | `3005:3005` | 网页管理后台与 `.strm` 播放入口 |
-| 端口 `8090` | `8090:8090` | 供 Emby 客户端连接观看的地址 |
+| 端口 `3005` | `PORT=3005` | 网页管理后台与 `.strm` 播放入口 |
+| 端口 `8090` | `EMBY_PROXY_PORT=8090` | 供 Emby 客户端连接观看的地址 |
 | 目录 `/config` | `./config` | 配置、账号、历史记录和日志文件 |
 | 目录 `/strm` | `./strm` | 生成的 `.strm` 文件存放目录 |
 | 目录 `/link` | `./link` | 等待自动上传的本地影片目录 |
@@ -116,3 +117,5 @@ docker compose pull && docker compose up -d
 | --- | --- |
 | `TZ` | 时区，例如 `Asia/Shanghai` |
 | `CONFIG_DIR` | 配置、数据库与日志目录，默认 `/config` |
+| `PORT` | 网页管理界面与 `.strm` 播放入口监听端口，默认 `3005` |
+| `EMBY_PROXY_PORT` | Emby 代理播放端口，默认 `8090` |

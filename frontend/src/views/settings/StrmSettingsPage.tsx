@@ -209,11 +209,8 @@ function renderPreview(tpl: string, baseURL: string, encodeDefault: boolean): st
   return trimmed
     .replaceAll('{{redirect_base}}', base)
     .replaceAll('{{pick_code}}', pick)
-    .replaceAll('{{pickcode}}', pick)
     .replaceAll('{{file_id}}', '3536137016')
     .replaceAll('{{filename}}', fileName)
-    .replaceAll('{{raw_filename}}', fileName)
     .replaceAll('{{encoded_filename}}', encName)
-    .replaceAll('{{cloud_path}}', cloudPath)
-    .replaceAll('{{path}}', cloudPath);
+    .replaceAll('{{cloud_path}}', cloudPath);
 }

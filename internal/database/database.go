@@ -3,7 +3,6 @@ package database
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,7 +12,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// SchemaVersion matches MiniSTRM Python's current SQLite schema version.
+// SchemaVersion is the SQLite PRAGMA user_version written for new databases.
 const SchemaVersion = 16
 
 // UTCNow returns an ISO-8601 UTC timestamp matching Python's datetime.now(UTC).isoformat().
@@ -63,11 +62,6 @@ func (db *DB) Close() error {
 	return db.sqlDB.Close()
 }
 
-// Raw exposes the underlying *sql.DB for read queries.
-func (db *DB) Raw() *sql.DB {
-	return db.sqlDB
-}
-
 // WithWrite executes fn while holding the process-level write lock.
 func (db *DB) WithWrite(ctx context.Context, fn func(tx *sql.Tx) error) error {
 	db.writeMu.Lock()
@@ -100,7 +94,7 @@ func (db *DB) Query(ctx context.Context, query string, args ...any) (*sql.Rows, 
 	return db.sqlDB.QueryContext(ctx, query, args...)
 }
 
-// Initialize creates all MiniSTRM v16 compatible tables plus the Go upload_jobs table.
+// Initialize creates all required SQLite tables.
 func (db *DB) Initialize(ctx context.Context) error {
 	db.writeMu.Lock()
 	defer db.writeMu.Unlock()
@@ -108,11 +102,6 @@ func (db *DB) Initialize(ctx context.Context) error {
 	var currentVersion int
 	if err := db.sqlDB.QueryRowContext(ctx, "PRAGMA user_version").Scan(&currentVersion); err != nil {
 		return err
-	}
-	if currentVersion > 0 && currentVersion < SchemaVersion && db.path != ":memory:" {
-		if err := db.backupLocked(currentVersion); err != nil {
-			return fmt.Errorf("backup pre-migration db: %w", err)
-		}
 	}
 	if _, err := db.sqlDB.ExecContext(ctx, baseSchema); err != nil {
 		return fmt.Errorf("apply base schema: %w", err)
@@ -125,41 +114,6 @@ func (db *DB) Initialize(ctx context.Context) error {
 			return err
 		}
 	}
-	// Additive columns for official 115 Open API accounts & CD2 upload targets (safe for existing v16 DBs).
-	for _, ddl := range []string{
-		`ALTER TABLE accounts ADD COLUMN auth_mode TEXT NOT NULL DEFAULT 'cookie'`,
-		`ALTER TABLE accounts ADD COLUMN app_id TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE accounts ADD COLUMN access_token TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE accounts ADD COLUMN refresh_token TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE accounts ADD COLUMN token_expires_at INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE upload_watch_rules ADD COLUMN target_type TEXT NOT NULL DEFAULT '115'`,
-		`ALTER TABLE upload_jobs ADD COLUMN target_type TEXT NOT NULL DEFAULT '115'`,
-		`ALTER TABLE upload_jobs ADD COLUMN upload_mode TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE upload_jobs ADD COLUMN completed_at TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE playback_records ADD COLUMN resolve_ms INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE sync_runs ADD COLUMN deleted INTEGER NOT NULL DEFAULT 0`,
-	} {
-		_, _ = db.sqlDB.ExecContext(ctx, ddl)
-	}
-	// Remove historical no-op incremental polls so sync history only holds meaningful runs.
-	_, _ = db.sqlDB.ExecContext(ctx,
-		`DELETE FROM sync_runs WHERE mode='incremental' AND status='completed' AND scanned=0 AND created=0 AND updated=0 AND skipped=0 AND deleted=0 AND failed=0`,
-	)
-	return nil
-}
-
-func (db *DB) backupLocked(version int) error {
-	backupPath := fmt.Sprintf("%s.v%d.bak", db.path, version)
-	if _, err := os.Stat(backupPath); err == nil {
-		return nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	_, err := db.sqlDB.Exec("VACUUM INTO ?", backupPath)
-	if err != nil {
-		return err
-	}
-	_ = os.Chmod(backupPath, 0o600)
 	return nil
 }
 
@@ -172,7 +126,11 @@ CREATE TABLE IF NOT EXISTS accounts (
     role TEXT NOT NULL DEFAULT 'main' CHECK (role IN ('main', 'sub')),
     temp_folder_path TEXT NOT NULL DEFAULT '/ministrm/临时',
     enabled INTEGER NOT NULL DEFAULT 1,
-    last_full_at TEXT NOT NULL DEFAULT '',
+    auth_mode TEXT NOT NULL DEFAULT 'cookie',
+    app_id TEXT NOT NULL DEFAULT '',
+    access_token TEXT NOT NULL DEFAULT '',
+    refresh_token TEXT NOT NULL DEFAULT '',
+    token_expires_at INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -191,17 +149,6 @@ CREATE TABLE IF NOT EXISTS media_files (
     size INTEGER NOT NULL DEFAULT 0,
     sha1 TEXT NOT NULL DEFAULT '',
     modified_at INTEGER NOT NULL DEFAULT 0,
-    media_type TEXT NOT NULL DEFAULT '',
-    tmdb_id INTEGER,
-    title TEXT NOT NULL DEFAULT '',
-    year INTEGER,
-    season INTEGER,
-    episode INTEGER,
-    episode_end INTEGER,
-    edition TEXT NOT NULL DEFAULT '',
-    quality_profile TEXT NOT NULL DEFAULT '{}',
-    quality_source_confidence TEXT NOT NULL DEFAULT 'unknown'
-        CHECK (quality_source_confidence IN ('original', 'derived', 'unknown')),
     target_path TEXT NOT NULL DEFAULT '',
     strm_path TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'pending',
@@ -304,46 +251,6 @@ CREATE TABLE IF NOT EXISTS companion_ancestors (
 );
 CREATE INDEX IF NOT EXISTS idx_companion_ancestor ON companion_ancestors(account_id, ancestor_id);
 
-CREATE TABLE IF NOT EXISTS organize_records (
-    run_id TEXT NOT NULL,
-    account_id INTEGER NOT NULL,
-    file_id TEXT NOT NULL,
-    pick_code TEXT NOT NULL,
-    source_parent_id TEXT NOT NULL,
-    source_name TEXT NOT NULL,
-    source_path TEXT NOT NULL,
-    source_remote_path TEXT NOT NULL DEFAULT '',
-    target_remote_path TEXT NOT NULL DEFAULT '',
-    remote_path TEXT NOT NULL DEFAULT '',
-    size INTEGER NOT NULL DEFAULT 0,
-    sha1 TEXT NOT NULL DEFAULT '',
-    target_parent_id TEXT NOT NULL DEFAULT '',
-    target_name TEXT NOT NULL DEFAULT '',
-    target_path TEXT NOT NULL DEFAULT '',
-    media_type TEXT NOT NULL DEFAULT '',
-    tmdb_id INTEGER,
-    title TEXT NOT NULL DEFAULT '',
-    year INTEGER,
-    season INTEGER,
-    episode INTEGER,
-    episode_end INTEGER,
-    edition TEXT NOT NULL DEFAULT '',
-    original_source_name TEXT NOT NULL DEFAULT '',
-    quality_profile TEXT NOT NULL DEFAULT '{}',
-    quality_source_confidence TEXT NOT NULL DEFAULT 'unknown'
-        CHECK (quality_source_confidence IN ('original', 'derived', 'unknown')),
-    retirement_file_ids TEXT NOT NULL DEFAULT '[]',
-    retirement_snapshots TEXT NOT NULL DEFAULT '{}',
-    status TEXT NOT NULL DEFAULT 'planned',
-    error TEXT NOT NULL DEFAULT '',
-    moved INTEGER NOT NULL DEFAULT 0,
-    renamed INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    PRIMARY KEY (run_id, account_id, file_id),
-    FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
-);
-
 CREATE TABLE IF NOT EXISTS sync_runs (
     id TEXT PRIMARY KEY,
     mode TEXT NOT NULL,
@@ -354,7 +261,6 @@ CREATE TABLE IF NOT EXISTS sync_runs (
     skipped INTEGER NOT NULL DEFAULT 0,
     deleted INTEGER NOT NULL DEFAULT 0,
     failed INTEGER NOT NULL DEFAULT 0,
-    pending INTEGER NOT NULL DEFAULT 0,
     started_at TEXT NOT NULL,
     finished_at TEXT,
     message TEXT NOT NULL DEFAULT ''
@@ -375,9 +281,6 @@ CREATE TABLE IF NOT EXISTS playback_records (
     pick_code TEXT NOT NULL,
     file_path TEXT NOT NULL DEFAULT '',
     remote_path TEXT NOT NULL DEFAULT '',
-    title TEXT NOT NULL DEFAULT '',
-    source_name TEXT NOT NULL DEFAULT '',
-    media_type TEXT NOT NULL DEFAULT '',
     client TEXT NOT NULL DEFAULT '',
     mode TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'resolved',
@@ -388,6 +291,7 @@ CREATE TABLE IF NOT EXISTS playback_records (
     last_played_at TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_playback_records_created_at ON playback_records(created_at);
+CREATE INDEX IF NOT EXISTS idx_playback_records_link_key ON playback_records(link_key, pick_code, client, mode);
 
 CREATE TABLE IF NOT EXISTS admin_auth (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -422,6 +326,7 @@ const uploadSchema = `
 CREATE TABLE IF NOT EXISTS upload_jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id INTEGER NOT NULL DEFAULT 0,
+    target_type TEXT NOT NULL DEFAULT '115',
     local_path TEXT NOT NULL,
     remote_root TEXT NOT NULL,
     remote_path TEXT NOT NULL,
@@ -430,6 +335,7 @@ CREATE TABLE IF NOT EXISTS upload_jobs (
     mtime INTEGER NOT NULL DEFAULT 0,
     state TEXT NOT NULL DEFAULT 'pending'
         CHECK (state IN ('pending', 'uploading', 'completed', 'failed', 'skipped')),
+    upload_mode TEXT NOT NULL DEFAULT '',
     attempt INTEGER NOT NULL DEFAULT 0,
     file_id TEXT NOT NULL DEFAULT '',
     pick_code TEXT NOT NULL DEFAULT '',
@@ -437,6 +343,7 @@ CREATE TABLE IF NOT EXISTS upload_jobs (
     oss_bucket TEXT NOT NULL DEFAULT '',
     oss_object TEXT NOT NULL DEFAULT '',
     last_error TEXT NOT NULL DEFAULT '',
+    completed_at TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     UNIQUE(local_path, remote_path)
@@ -456,6 +363,7 @@ CREATE TABLE IF NOT EXISTS upload_watch_rules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL DEFAULT '',
     local_dir TEXT NOT NULL,
+    target_type TEXT NOT NULL DEFAULT '115',
     remote_path TEXT NOT NULL,
     strm_dir TEXT NOT NULL DEFAULT '',
     delete_local INTEGER NOT NULL DEFAULT 0,
@@ -463,7 +371,6 @@ CREATE TABLE IF NOT EXISTS upload_watch_rules (
     include_exts TEXT NOT NULL DEFAULT '',
     ignore_patterns TEXT NOT NULL DEFAULT '',
     enabled INTEGER NOT NULL DEFAULT 1,
-    last_full_at TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );

@@ -1,9 +1,25 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { RefreshCw, RotateCcw, Search, Upload, Zap } from 'lucide-react';
+import { ChevronDown, RefreshCw, RotateCcw, Search, Trash2, Upload, Zap } from 'lucide-react';
 import { toast } from 'sonner';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
 import { Spinner } from '@/components/ui/spinner';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
@@ -14,6 +30,10 @@ import { EmptyState, LinesSkeleton, PageHeading, Section } from '../components/c
 
 type TabKey = 'runs' | 'uploads' | 'playback' | 'media';
 type UploadFilter = 'all' | 'rapid' | 'upload' | 'failed' | 'uploading' | 'completed';
+type ConfirmAction =
+  | { kind: 'clear-uploads'; scope: 'failed' | 'completed' | 'all'; title: string; description: string }
+  | { kind: 'clear-runs'; title: string; description: string }
+  | { kind: 'clear-playback'; title: string; description: string };
 
 export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabKey }) {
   const [tab, setTab] = useState<TabKey>(defaultTab);
@@ -21,6 +41,9 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
   const [search, setSearch] = useState('');
   const [retryingId, setRetryingId] = useState<number | null>(null);
   const [retryingAll, setRetryingAll] = useState(false);
+  const [deletingKey, setDeletingKey] = useState<string | null>(null);
+  const [clearing, setClearing] = useState(false);
+  const [confirmAction, setConfirmAction] = useState<ConfirmAction | null>(null);
 
   useEffect(() => {
     setTab(defaultTab);
@@ -42,6 +65,14 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
   const failedUploads = useMemo(
     () => (uploads.data?.items ?? []).filter((j) => j.state === 'failed'),
     [uploads.data?.items],
+  );
+  const completedUploads = useMemo(
+    () => (uploads.data?.items ?? []).filter((j) => j.state === 'completed'),
+    [uploads.data?.items],
+  );
+  const clearableRunsCount = useMemo(
+    () => (bootstrap.data?.runs ?? []).filter((r) => r.status !== 'running').length,
+    [bootstrap.data?.runs],
   );
 
   const filteredUploads = useMemo(() => {
@@ -106,6 +137,77 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
     void queryClient.invalidateQueries({ queryKey: ['upload-jobs'] });
   }
 
+  async function deleteUploadJob(id: number) {
+    const key = `upload:${id}`;
+    setDeletingKey(key);
+    try {
+      await api.deleteUploadJob(id);
+      toast.success(`已清理上传任务 #${id}`);
+      void queryClient.invalidateQueries({ queryKey: ['upload-jobs'] });
+      void queryClient.invalidateQueries({ queryKey: ['bootstrap'] });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '清理失败');
+    } finally {
+      setDeletingKey(null);
+    }
+  }
+
+  async function deleteSyncRun(id: string) {
+    const key = `run:${id}`;
+    setDeletingKey(key);
+    try {
+      await api.deleteSyncRun(id);
+      toast.success('已删除该条同步记录');
+      void queryClient.invalidateQueries({ queryKey: ['bootstrap'] });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '删除失败');
+    } finally {
+      setDeletingKey(null);
+    }
+  }
+
+  async function deletePlaybackRecord(id: number) {
+    const key = `playback:${id}`;
+    setDeletingKey(key);
+    try {
+      await api.deletePlaybackRecord(id);
+      toast.success('已删除该条播放记录');
+      void queryClient.invalidateQueries({ queryKey: ['playback-records'] });
+      void queryClient.invalidateQueries({ queryKey: ['bootstrap'] });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '删除失败');
+    } finally {
+      setDeletingKey(null);
+    }
+  }
+
+  async function executeConfirmAction() {
+    if (!confirmAction || clearing) return;
+    setClearing(true);
+    try {
+      if (confirmAction.kind === 'clear-uploads') {
+        const res = await api.clearUploadJobs(confirmAction.scope);
+        toast.success(`已清理 ${res.deleted} 条上传记录`);
+        void queryClient.invalidateQueries({ queryKey: ['upload-jobs'] });
+        void queryClient.invalidateQueries({ queryKey: ['bootstrap'] });
+      } else if (confirmAction.kind === 'clear-runs') {
+        const res = await api.clearSyncRuns();
+        toast.success(`已清空 ${res.deleted} 条同步记录`);
+        void queryClient.invalidateQueries({ queryKey: ['bootstrap'] });
+      } else if (confirmAction.kind === 'clear-playback') {
+        const res = await api.clearPlaybackRecords();
+        toast.success(`已清空 ${res.deleted} 条播放记录`);
+        void queryClient.invalidateQueries({ queryKey: ['playback-records'] });
+        void queryClient.invalidateQueries({ queryKey: ['bootstrap'] });
+      }
+      setConfirmAction(null);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '清理失败');
+    } finally {
+      setClearing(false);
+    }
+  }
+
   function refreshCurrent() {
     if (tab === 'uploads') void uploads.refetch();
     else if (tab === 'playback') void playback.refetch();
@@ -146,30 +248,68 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
       </div>
 
       {tab === 'runs' && (
-        <Section id="records-runs" title="同步历史">
+        <Section
+          id="records-runs"
+          title="同步历史"
+          action={
+            clearableRunsCount > 0 ? (
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={clearing}
+                onClick={() =>
+                  setConfirmAction({
+                    kind: 'clear-runs',
+                    title: '清空同步记录？',
+                    description: '将删除所有已结束的历史同步记录（运行中的同步不会被删除），此操作无法恢复。',
+                  })
+                }
+              >
+                <Trash2 /> 清空记录
+              </Button>
+            ) : undefined
+          }
+        >
           {bootstrap.isLoading ? (
             <LinesSkeleton />
           ) : !bootstrap.data?.runs.length ? (
             <EmptyState description="暂无同步记录。" />
           ) : (
             <div className="flex flex-col gap-2">
-              {bootstrap.data.runs.map((run, idx) => (
-                <div key={run.id || run.run_id || idx} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border p-3">
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
-                      <Badge variant={run.status === 'failed' ? 'destructive' : run.status === 'completed' ? 'secondary' : 'outline'}>
-                        {syncStatusLabel(run.status)}
-                      </Badge>
-                      <span>{syncModeLabel(run.mode)}</span>
+              {bootstrap.data.runs.map((run, idx) => {
+                const runId = run.id || run.run_id || '';
+                const canDelete = Boolean(runId) && run.status !== 'running';
+                return (
+                  <div key={runId || idx} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border p-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2 text-sm font-medium">
+                        <Badge variant={run.status === 'failed' ? 'destructive' : run.status === 'completed' ? 'secondary' : 'outline'}>
+                          {syncStatusLabel(run.status)}
+                        </Badge>
+                        <span>{syncModeLabel(run.mode)}</span>
+                      </div>
+                      <p className="mt-1 text-xs text-muted-foreground tabular-nums">
+                        {formatSyncSummary(run)}
+                      </p>
+                      {run.message && <p className="mt-1 text-xs text-destructive [overflow-wrap:anywhere]">{run.message}</p>}
                     </div>
-                    <p className="mt-1 text-xs text-muted-foreground tabular-nums">
-                      {formatSyncSummary(run)}
-                    </p>
-                    {run.message && <p className="mt-1 text-xs text-destructive [overflow-wrap:anywhere]">{run.message}</p>}
+                    <div className="flex shrink-0 items-center gap-2">
+                      <span className="text-xs text-muted-foreground tabular-nums">{formatTime(run.started_at)}</span>
+                      {canDelete && (
+                        <Button
+                          variant="ghost"
+                          size="icon-sm"
+                          title="删除记录"
+                          disabled={deletingKey === `run:${runId}` || clearing}
+                          onClick={() => void deleteSyncRun(runId)}
+                        >
+                          {deletingKey === `run:${runId}` ? <Spinner /> : <Trash2 className="size-3.5 text-muted-foreground" />}
+                        </Button>
+                      )}
+                    </div>
                   </div>
-                  <span className="text-xs text-muted-foreground tabular-nums">{formatTime(run.started_at)}</span>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </Section>
@@ -204,10 +344,62 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
                   <ToggleGroupItem value="completed">已完成</ToggleGroupItem>
                 </ToggleGroup>
                 {failedUploads.length > 0 && (
-                  <Button variant="outline" size="sm" disabled={retryingAll} onClick={() => void retryAllFailed()}>
+                  <Button variant="outline" size="sm" disabled={retryingAll || clearing} onClick={() => void retryAllFailed()}>
                     {retryingAll ? <Spinner /> : <RotateCcw />}
                     重试全部失败
                   </Button>
+                )}
+                {(failedUploads.length > 0 || completedUploads.length > 0) && (
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <Button variant="outline" size="sm" disabled={retryingAll || clearing}>
+                        <Trash2 />
+                        清理记录
+                        <ChevronDown className="size-3.5 opacity-70" />
+                      </Button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end">
+                      <DropdownMenuItem
+                        disabled={failedUploads.length === 0}
+                        onClick={() =>
+                          setConfirmAction({
+                            kind: 'clear-uploads',
+                            scope: 'failed',
+                            title: '清理所有失败任务？',
+                            description: `将从上传任务列表中移除全部失败记录（当前页可见 ${failedUploads.length} 条），不会影响云盘或本地已上传的文件。`,
+                          })
+                        }
+                      >
+                        清理失败任务 ({failedUploads.length})
+                      </DropdownMenuItem>
+                      <DropdownMenuItem
+                        disabled={completedUploads.length === 0}
+                        onClick={() =>
+                          setConfirmAction({
+                            kind: 'clear-uploads',
+                            scope: 'completed',
+                            title: '清理所有已完成记录？',
+                            description: '将删除所有已完成的上传任务历史记录（统计数据会同步减少），不会影响云盘或 STRM 文件。',
+                          })
+                        }
+                      >
+                        清理已完成记录 ({completedUploads.length})
+                      </DropdownMenuItem>
+                      <DropdownMenuItem
+                        variant="destructive"
+                        onClick={() =>
+                          setConfirmAction({
+                            kind: 'clear-uploads',
+                            scope: 'all',
+                            title: '清理全部已结束任务？',
+                            description: '将删除所有失败和已完成的上传任务记录（进行中的任务保留），不会影响云盘或 STRM 文件。',
+                          })
+                        }
+                      >
+                        清理全部已结束
+                      </DropdownMenuItem>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
                 )}
               </div>
             }
@@ -276,9 +468,20 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
                       {formatTime(job.updated_at)}
                     </span>
                     {job.state === 'failed' && (
-                      <Button variant="outline" size="sm" disabled={retryingId === job.id || retryingAll} onClick={() => void retryJob(job.id)}>
+                      <Button variant="outline" size="sm" disabled={retryingId === job.id || retryingAll || deletingKey === `upload:${job.id}`} onClick={() => void retryJob(job.id)}>
                         {retryingId === job.id ? <Spinner /> : <RotateCcw />}
                         重试
+                      </Button>
+                    )}
+                    {(job.state === 'failed' || job.state === 'completed') && (
+                      <Button
+                        variant="ghost"
+                        size="icon-sm"
+                        title="清理该任务"
+                        disabled={deletingKey === `upload:${job.id}` || retryingId === job.id || retryingAll || clearing}
+                        onClick={() => void deleteUploadJob(job.id)}
+                      >
+                        {deletingKey === `upload:${job.id}` ? <Spinner /> : <Trash2 className="size-3.5 text-muted-foreground" />}
                       </Button>
                     )}
                   </div>
@@ -291,7 +494,28 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
       )}
 
       {tab === 'playback' && (
-        <Section id="records-playback" title="播放直链记录">
+        <Section
+          id="records-playback"
+          title="播放直链记录"
+          action={
+            (playback.data?.items.length ?? 0) > 0 ? (
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={clearing}
+                onClick={() =>
+                  setConfirmAction({
+                    kind: 'clear-playback',
+                    title: '清空播放记录？',
+                    description: '将删除所有播放直链历史记录，不会影响正常播放或直链缓存，此操作无法恢复。',
+                  })
+                }
+              >
+                <Trash2 /> 清空记录
+              </Button>
+            ) : undefined
+          }
+        >
           {playback.isLoading ? (
             <LinesSkeleton />
           ) : !filteredPlayback.length ? (
@@ -312,7 +536,18 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
                       客户端 {rec.client || '未知'} · pickcode {rec.pick_code} · 复用 {rec.reuse_count} 次
                     </p>
                   </div>
-                  <span className="text-xs text-muted-foreground tabular-nums">{formatTime(rec.last_played_at)}</span>
+                  <div className="flex shrink-0 items-center gap-2">
+                    <span className="text-xs text-muted-foreground tabular-nums">{formatTime(rec.last_played_at)}</span>
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      title="删除记录"
+                      disabled={deletingKey === `playback:${rec.id}` || clearing}
+                      onClick={() => void deletePlaybackRecord(rec.id)}
+                    >
+                      {deletingKey === `playback:${rec.id}` ? <Spinner /> : <Trash2 className="size-3.5 text-muted-foreground" />}
+                    </Button>
+                  </div>
                 </div>
               ))}
             </div>
@@ -348,6 +583,22 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
           )}
         </Section>
       )}
+
+      <AlertDialog open={confirmAction !== null} onOpenChange={(open) => !open && !clearing && setConfirmAction(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>{confirmAction?.title}</AlertDialogTitle>
+            <AlertDialogDescription>{confirmAction?.description}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={clearing}>取消</AlertDialogCancel>
+            <AlertDialogAction variant="destructive" disabled={clearing} onClick={() => void executeConfirmAction()}>
+              {clearing ? <Spinner /> : null}
+              确认清理
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </>
   );
 }

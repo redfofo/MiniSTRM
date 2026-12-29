@@ -607,11 +607,6 @@ func (c *Client) ActiveSessions(ctx context.Context) ([]ActiveSession, error) {
 	return out, nil
 }
 
-// FetchItemPoster fetches an Emby item's primary image thumbnail without exposing the API key.
-func (c *Client) FetchItemPoster(ctx context.Context, itemID, tag string) ([]byte, string, error) {
-	return c.FetchItemImage(ctx, itemID, "Primary", tag)
-}
-
 // FetchItemImage fetches an Emby item's Primary or Backdrop thumbnail without exposing the API key.
 func (c *Client) FetchItemImage(ctx context.Context, itemID, imageType, tag string) ([]byte, string, error) {
 	baseURL, apiKey := c.Config()
@@ -844,16 +839,6 @@ func ExtractDeletionTargets(payload map[string]any) []DeletionTarget {
 				add(strField(m, "Path", "path"), strField(m, "Type", "ItemType", "type"), boolField(m, "IsFolder", "isFolder"))
 			}
 		}
-	}
-	return out
-}
-
-// ExtractDeletionPaths pulls item file paths out of Emby native or Scripter-X webhook JSON payloads.
-func ExtractDeletionPaths(payload map[string]any) []string {
-	targets := ExtractDeletionTargets(payload)
-	out := make([]string, 0, len(targets))
-	for _, t := range targets {
-		out = append(out, t.Path)
 	}
 	return out
 }

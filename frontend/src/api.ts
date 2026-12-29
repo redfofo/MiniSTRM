@@ -91,8 +91,7 @@ export function syncStatusLabel(status?: string): string {
 export function syncModeLabel(mode?: string): string {
   if (!mode) return '同步';
   if (mode === 'incremental') return '增量';
-  if (mode === 'full') return '全量';
-  if (mode.startsWith('rule:')) return `规则 · ${mode.slice(5)}`;
+  if (mode.startsWith('strm:')) return `STRM · ${mode.slice(5)}`;
   return mode;
 }
 
@@ -198,7 +197,6 @@ export interface BootstrapSettings {
   emby_delete_mappings?: string;
   emby_delete_mode?: 'off' | 'cloud';
   emby_webhook_secret?: string;
-  library_root_id: string;
   temp_folder_path: string;
   playback_copy_retention_minutes: number;
   direct_link_cache_ttl_seconds: number;
@@ -524,7 +522,7 @@ export const api = {
     request<{ success: boolean }>(`/api/emby-bindings/${encodeURIComponent(embyUserID)}`, { method: 'DELETE' }),
 
   syncStatus: () => request<{ running: boolean; last: SyncRunResult }>('/api/sync/status'),
-  runSync: (mode: 'auto' | 'full' | 'incremental' = 'auto') =>
+  runSync: (mode: 'incremental' = 'incremental') =>
     request<SyncRunResult>(`/api/sync/run?mode=${mode}`, { method: 'POST' }),
   activity: () => request<ActivitySnapshot>('/api/activity'),
   systemStats: () => request<SystemStats>('/api/system/stats'),
@@ -540,8 +538,24 @@ export const api = {
     request<{ items: UploadJob[]; stats?: UploadStats }>(`/api/upload/jobs?limit=${limit}`),
   retryUploadJob: (id: number) =>
     request<Record<string, unknown>>(`/api/upload/jobs/${id}/retry`, { method: 'POST' }),
+  deleteUploadJob: (id: number) =>
+    request<{ ok: boolean; deleted: number }>(`/api/upload/jobs/${id}`, { method: 'DELETE' }),
+  clearUploadJobs: (scope: 'failed' | 'completed' | 'all') =>
+    request<{ ok: boolean; deleted: number }>('/api/upload/jobs/clear', {
+      method: 'POST',
+      body: JSON.stringify({ scope }),
+    }),
+
+  deleteSyncRun: (id: string) =>
+    request<{ ok: boolean; deleted: number }>(`/api/sync/runs/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  clearSyncRuns: () =>
+    request<{ ok: boolean; deleted: number }>('/api/sync/runs/clear', { method: 'POST' }),
 
   playbackRecords: (limit = 100) => request<{ items: PlaybackRecord[] }>(`/api/playback/records?limit=${limit}`),
+  deletePlaybackRecord: (id: number) =>
+    request<{ ok: boolean; deleted: number }>(`/api/playback/records/${id}`, { method: 'DELETE' }),
+  clearPlaybackRecords: () =>
+    request<{ ok: boolean; deleted: number }>('/api/playback/records/clear', { method: 'POST' }),
 
   clearLogs: () => request<{ success: boolean }>('/api/logs/clear', { method: 'POST' }),
 

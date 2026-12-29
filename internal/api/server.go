@@ -1026,7 +1026,11 @@ func (s *Server) handleSyncStatus(w http.ResponseWriter, _ *http.Request) {
 func (s *Server) handleSyncRun(w http.ResponseWriter, r *http.Request) {
 	mode := r.URL.Query().Get("mode")
 	if mode == "" {
-		mode = "auto"
+		mode = "incremental"
+	}
+	if mode != "incremental" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "仅支持 incremental 增量同步，按目录扫描请使用 STRM 规则"})
+		return
 	}
 	res, err := s.sync.Run(r.Context(), mode)
 	if err != nil {

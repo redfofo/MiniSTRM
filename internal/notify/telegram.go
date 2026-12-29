@@ -252,13 +252,15 @@ func (n *Notifier) ReportCredentialState(accountID int64, accountName, credentia
 	if !n.Enabled() {
 		return
 	}
-	msg := FormatAccountAuthAlertMessage(AccountAuthAlertEvent{
+	ev := AccountAuthAlertEvent{
 		AccountID:   accountID,
 		AccountName: accountName,
 		Credential:  credential,
 		Reason:      reason,
 		OccurredAt:  time.Now(),
-	})
+	}
+	richMsg := FormatAccountAuthAlertRichMessage(ev)
+	fallbackMsg := FormatAccountAuthAlertMessage(ev)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -266,7 +268,7 @@ func (n *Notifier) ReportCredentialState(accountID int64, accountName, credentia
 		if !cfg.Enabled || cfg.BotToken == "" || cfg.ChatID == "" {
 			return
 		}
-		if err := n.sendHTML(ctx, cfg, msg); err != nil {
+		if err := n.sendRichOrFallback(ctx, cfg, richMsg, fallbackMsg); err != nil {
 			n.logger.Warn("Telegram 凭据失效通知发送失败", "account_id", accountID, "credential", credential, "error", err)
 		}
 	}()
@@ -372,42 +374,78 @@ func (n *Notifier) FlushNow(ctx context.Context) error {
 	}
 
 	var firstErr error
-	sendAll := func(kind string, count int, messages []string) {
-		if len(messages) == 0 {
+	sendRichAll := func(kind string, count int, richMsgs, fallbackMsgs []string) {
+		if len(richMsgs) == 0 && len(fallbackMsgs) == 0 {
 			return
 		}
 		var kindErr error
-		for _, msg := range messages {
-			if err := n.sendHTML(ctx, cfg, msg); err != nil {
-				n.logger.Warn("Telegram 通知发送失败", "kind", kind, "count", count, "error", err)
-				if kindErr == nil {
-					kindErr = err
-				}
-				if firstErr == nil {
-					firstErr = err
+		sentCount := 0
+		usedFallback := false
+		for i, rmsg := range richMsgs {
+			fallback, err := n.sendRichHTML(ctx, cfg, rmsg)
+			if err == nil {
+				sentCount++
+				continue
+			}
+			if fallback && i == 0 && len(fallbackMsgs) > 0 {
+				usedFallback = true
+				n.logger.Info("sendRichMessage 不可用，已回退到 HTML sendMessage", "kind", kind, "reason", err)
+				break
+			}
+			n.logger.Warn("Telegram 通知发送失败", "kind", kind, "count", count, "error", err)
+			if kindErr == nil {
+				kindErr = err
+			}
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+		if usedFallback {
+			sentCount = 0
+			kindErr = nil
+			for _, msg := range fallbackMsgs {
+				if err := n.sendHTML(ctx, cfg, msg); err != nil {
+					n.logger.Warn("Telegram 通知发送失败", "kind", kind, "count", count, "error", err)
+					if kindErr == nil {
+						kindErr = err
+					}
+					if firstErr == nil {
+						firstErr = err
+					}
+				} else {
+					sentCount++
 				}
 			}
 		}
 		if kindErr == nil {
-			n.logger.Info("已发送 Telegram 通知", "kind", kind, "count", count, "messages", len(messages))
+			n.logger.Info("已发送 Telegram 通知", "kind", kind, "count", count, "messages", sentCount, "rich", !usedFallback)
 		}
 	}
 
 	if len(batch) > 0 {
-		sendAll("upload_strm", len(batch), FormatUploadSTRMMessages(batch))
+		sendRichAll("upload_strm", len(batch), FormatUploadSTRMRichMessages(batch), FormatUploadSTRMMessages(batch))
 	}
 	if len(uploadFails) > 0 {
-		sendAll("upload_failed", len(uploadFails), FormatUploadFailureMessages(uploadFails))
+		sendRichAll("upload_failed", len(uploadFails), FormatUploadFailureRichMessages(uploadFails), FormatUploadFailureMessages(uploadFails))
 	}
 	if len(linkageFails) > 0 {
-		sendAll("upload_linkage_failed", len(linkageFails), FormatUploadLinkageFailureMessages(linkageFails))
+		sendRichAll("upload_linkage_failed", len(linkageFails), FormatUploadLinkageFailureRichMessages(linkageFails), FormatUploadLinkageFailureMessages(linkageFails))
 	}
 	if len(embyDeletes) > 0 {
-		sendAll("emby_delete", len(embyDeletes), FormatEmbyDeleteMessages(embyDeletes))
+		sendRichAll("emby_delete", len(embyDeletes), FormatEmbyDeleteRichMessages(embyDeletes), FormatEmbyDeleteMessages(embyDeletes))
 	}
 	if len(lifeSyncs) > 0 {
-		if msg := FormatLifeSyncMessage(lifeSyncs); msg != "" {
-			sendAll("life_sync", len(lifeSyncs), []string{msg})
+		richMsg := FormatLifeSyncRichMessage(lifeSyncs)
+		fallbackMsg := FormatLifeSyncMessage(lifeSyncs)
+		if richMsg != "" || fallbackMsg != "" {
+			var rSlice, fSlice []string
+			if richMsg != "" {
+				rSlice = []string{richMsg}
+			}
+			if fallbackMsg != "" {
+				fSlice = []string{fallbackMsg}
+			}
+			sendRichAll("life_sync", len(lifeSyncs), rSlice, fSlice)
 		}
 	}
 	return firstErr
@@ -461,9 +499,102 @@ func (n *Notifier) SendTest(ctx context.Context, override *Config) error {
 			CompletedAt: now,
 		},
 	}
-	rendered := FormatUploadSTRMMessages(sample)
-	text := "<b>🔔 MiniSTRM Telegram 测试通知</b>\n\n" + rendered[0]
-	return n.sendHTML(ctx, cfg, text)
+	richRendered := FormatUploadSTRMRichMessages(sample)
+	fallbackRendered := FormatUploadSTRMMessages(sample)
+	richText := "<b>🔔 MiniSTRM Telegram 测试通知</b>\n\n" + richRendered[0]
+	fallbackText := "<b>🔔 MiniSTRM Telegram 测试通知</b>\n\n" + fallbackRendered[0]
+	return n.sendRichOrFallback(ctx, cfg, richText, fallbackText)
+}
+
+func (n *Notifier) sendRichOrFallback(ctx context.Context, cfg Config, richHTML, fallbackHTML string) error {
+	fallback, err := n.sendRichHTML(ctx, cfg, richHTML)
+	if err == nil {
+		return nil
+	}
+	if fallback && fallbackHTML != "" {
+		n.logger.Info("sendRichMessage 不可用，已回退到 HTML sendMessage", "reason", err)
+		return n.sendHTML(ctx, cfg, fallbackHTML)
+	}
+	return err
+}
+
+func (n *Notifier) sendRichHTML(ctx context.Context, cfg Config, richHTML string) (shouldFallback bool, err error) {
+	apiBase := cfg.APIBaseURL
+	if apiBase == "" {
+		apiBase = DefaultTelegramAPIBase
+	}
+	endpoint := fmt.Sprintf("%s/bot%s/sendRichMessage", strings.TrimRight(apiBase, "/"), cfg.BotToken)
+	payload := map[string]any{
+		"chat_id":              cfg.ChatID,
+		"rich_message":         map[string]any{"html": richHTML},
+		"disable_notification": cfg.Silent,
+	}
+	if cfg.ThreadID > 0 {
+		payload["message_thread_id"] = cfg.ThreadID
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return false, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return false, sanitizeTokenErr(err, cfg.BotToken)
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	n.cfgMu.RLock()
+	client := n.httpClient
+	n.cfgMu.RUnlock()
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, sanitizeTokenErr(err, cfg.BotToken)
+	}
+	defer resp.Body.Close()
+	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+
+	var tgResp struct {
+		OK          bool   `json:"ok"`
+		Description string `json:"description"`
+		ErrorCode   int    `json:"error_code"`
+	}
+	if err := json.Unmarshal(respBytes, &tgResp); err == nil {
+		if !tgResp.OK {
+			desc := tgResp.Description
+			errCode := tgResp.ErrorCode
+			if errCode == 0 {
+				errCode = resp.StatusCode
+			}
+			fallback := isRichUnsupportedError(errCode, desc)
+			if desc != "" {
+				return fallback, fmt.Errorf("Telegram API 错误 (%d): %s", errCode, desc)
+			}
+			return fallback, fmt.Errorf("Telegram API 返回失败 (HTTP %d)", resp.StatusCode)
+		}
+		return false, nil
+	}
+	if resp.StatusCode >= 400 {
+		return resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusNotImplemented,
+			fmt.Errorf("Telegram API HTTP %d", resp.StatusCode)
+	}
+	return false, nil
+}
+
+func isRichUnsupportedError(code int, desc string) bool {
+	if code == http.StatusNotFound || code == http.StatusMethodNotAllowed || code == http.StatusNotImplemented {
+		return true
+	}
+	if code == http.StatusBadRequest {
+		low := strings.ToLower(desc)
+		if strings.Contains(low, "not found") ||
+			strings.Contains(low, "unknown method") ||
+			strings.Contains(low, "rich_message") ||
+			strings.Contains(low, "unsupported") ||
+			strings.Contains(low, "can't parse") {
+			return true
+		}
+	}
+	return false
 }
 
 func (n *Notifier) sendHTML(ctx context.Context, cfg Config, htmlText string) error {

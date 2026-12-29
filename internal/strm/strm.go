@@ -98,13 +98,10 @@ func RenderPlaybackURL(template, baseURL, fileID, pickCode, filePath string, enc
 	replacer := strings.NewReplacer(
 		"{{redirect_base}}", base,
 		"{{pick_code}}", url.QueryEscape(pickCode),
-		"{{pickcode}}", url.QueryEscape(pickCode),
 		"{{file_id}}", url.QueryEscape(fileID),
 		"{{filename}}", rawName,
-		"{{raw_filename}}", rawName,
 		"{{encoded_filename}}", encodedName,
 		"{{cloud_path}}", normPath,
-		"{{path}}", normPath,
 		"{{encoded_cloud_path}}", encodedPath,
 	)
 	return replacer.Replace(tpl)

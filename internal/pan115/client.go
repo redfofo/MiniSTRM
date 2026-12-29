@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -48,8 +47,6 @@ type Client struct {
 	userID      string
 	userAgent   string
 	endpoints   Endpoints
-	// PayloadHook optionally encodes/decodes encrypted proapi/upload payloads (Cookie mode).
-	PayloadHook PayloadCodec
 	// fallback optionally provides the alternate auth mode (Open API <-> Cookie).
 	fallback *Client
 }
@@ -84,22 +81,6 @@ func WithEndpoints(ep Endpoints) Option {
 		if ep.MyAPI != "" {
 			c.endpoints.MyAPI = strings.TrimRight(ep.MyAPI, "/")
 		}
-	}
-}
-
-// WithUserAgent sets the default User-Agent header.
-func WithUserAgent(ua string) Option {
-	return func(c *Client) {
-		if strings.TrimSpace(ua) != "" {
-			c.userAgent = ua
-		}
-	}
-}
-
-// WithPayloadCodec configures custom wire codec handling for 115 upload/downurl requests.
-func WithPayloadCodec(codec PayloadCodec) Option {
-	return func(c *Client) {
-		c.PayloadHook = codec
 	}
 }
 
@@ -151,14 +132,9 @@ func (c *Client) ensureAccessToken(ctx context.Context) (string, error) {
 	return c.accessTok, nil
 }
 
-// NewClient constructs a 115 client from a raw cookie string or a path to a cookie file.
-func NewClient(cookieOrPath string, opts ...Option) *Client {
-	raw := strings.TrimSpace(cookieOrPath)
-	if raw != "" && !strings.Contains(raw, "=") {
-		if data, err := os.ReadFile(raw); err == nil {
-			raw = strings.TrimSpace(string(data))
-		}
-	}
+// NewClient constructs a 115 client from a raw cookie string.
+func NewClient(cookie string, opts ...Option) *Client {
+	raw := strings.TrimSpace(cookie)
 	c := &Client{
 		httpClient: &http.Client{Timeout: 30 * time.Second},
 		cookie:     SanitizeCookie(raw),
@@ -171,7 +147,6 @@ func NewClient(cookieOrPath string, opts ...Option) *Client {
 			QRAPI:   defaultQRAPI,
 			MyAPI:   defaultMyAPI,
 		},
-		PayloadHook: PlainJSONCodec{},
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -260,11 +235,6 @@ func (c *Client) doJSON(ctx context.Context, method, fullURL string, form url.Va
 	if resp.StatusCode >= 400 {
 		return nil, &HTTPError{Code: resp.StatusCode, Message: http.StatusText(resp.StatusCode)}
 	}
-	if c.authMode != "open" && c.PayloadHook != nil {
-		if decoded, err := c.PayloadHook.DecodeResponse(data); err == nil {
-			data = decoded
-		}
-	}
 	var out map[string]any
 	if err := json.Unmarshal(data, &out); err != nil {
 		return nil, fmt.Errorf("decode 115 json: %w", err)
@@ -290,18 +260,6 @@ func CheckResponse(payload map[string]any) error {
 		return &APIError{Code: int(code), Message: msg}
 	}
 	return nil
-}
-
-// PayloadCodec isolates optional 115 wire-level encoding/decoding.
-type PayloadCodec interface {
-	DecodeResponse(raw []byte) ([]byte, error)
-}
-
-// PlainJSONCodec treats responses as plaintext JSON (used by webapi and mock tests).
-type PlainJSONCodec struct{}
-
-func (PlainJSONCodec) DecodeResponse(raw []byte) ([]byte, error) {
-	return raw, nil
 }
 
 func firstNonNil(vals ...any) any {

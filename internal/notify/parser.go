@@ -18,17 +18,20 @@ const (
 
 // ParsedMedia holds normalized title/season/episode metadata extracted from remote/file paths.
 type ParsedMedia struct {
-	Kind       MediaKind
-	GroupKey   string
-	Title      string
-	Year       string
-	Season     int
-	Episode    int
-	EpisodeEnd int
-	HasSeason  bool
-	HasEpisode bool
-	Resolution string
-	SourceTag  string
+	Kind         MediaKind
+	GroupKey     string
+	Title        string
+	Year         string
+	Category     string
+	Season       int
+	Episode      int
+	EpisodeEnd   int
+	HasSeason    bool
+	HasEpisode   bool
+	Resolution   string
+	Quality      string
+	ReleaseGroup string
+	SourceTag    string
 }
 
 var (
@@ -36,18 +39,28 @@ var (
 	reBracketTag  = regexp.MustCompile(`\s*\[[^\]]*\]`)
 	reYearParen   = regexp.MustCompile(`[\(\[（]((?:19|20)\d{2})[\)\]）]`)
 	reYearToken   = regexp.MustCompile(`(?:^|[\s._\-])((?:19|20)\d{2})(?:$|[\s._\-])`)
-	reSeasonDir   = regexp.MustCompile(`(?i)^(?:season\s*(\d{1,3})|s(\d{1,3})|第\s*(\d{1,3})\s*季|specials?)$`)
+	reSeasonDir   = regexp.MustCompile(`(?i)^(?:season\s*(\d{1,3})|s(\d{1,3})|第\s*(\d{1,3})\s*季|specials?|sps?)$`)
 	reSxxExx      = regexp.MustCompile(`(?i)(?:^|[\s._\-\[\(])S(\d{1,3})[\s._\-]*E(\d{1,4})(?:[\s._\-]*(?:E|-)[\s._\-]*(\d{1,4}))?(?:$|[\s._\-\]\),])`)
 	reNxNN        = regexp.MustCompile(`(?i)(?:^|[\s._\-\[\(])(\d{1,2})x(\d{1,3})(?:-(\d{1,3}))?(?:$|[\s._\-\]\),])`)
 	reCNSeasonEp  = regexp.MustCompile(`第\s*(\d{1,2})\s*季[\s._\-]*第\s*(\d{1,4})\s*[集话話期]`)
 	reCNEpOnly    = regexp.MustCompile(`第\s*(\d{1,4})\s*[集话話期]`)
 	reEpOnly      = regexp.MustCompile(`(?i)(?:^|[\s._\-\[\(])(?:EP|E)(\d{1,4})(?:[\s._\-]*-[\s._\-]*(?:EP|E)?(\d{1,4}))?(?:$|[\s._\-\]\),])`)
 	reResolution  = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[])(2160p|4k|1440p|1080p|1080i|720p|576p|480p)(?:$|[\s._\-\)\]])`)
+	reQualityTag  = regexp.MustCompile(`(?i)(?:^|[\s._\-\(\[])(NF|NETFLIX|AMZN|DSNP|ATVP|HMAX|MAX|HBO|YOUKU|YK|IQIYI|IQ|MGTV|BILI|BILIBILI|CR|HIDIVE|WEB[\s._\-]?DL|WEBRip|BluRay|Blu[\s._\-]?Ray|BDRip|Remux|HDTV|DVDRip|2160p|4k|1440p|1080p|1080i|720p|576p|480p|HDR10\+|HDR10|HDR|DoVi|DV|HLG|EDR|HQ|10bit|8bit|HEVC|H\.?265|x265|AVC|H\.?264|x264|AV1|DTS[\s._\-]?HD(?:[\s._\-]?MA)?|TrueHD|Atmos|DDP(?:[\s._\-]?[257]\.?[01])?|EAC3(?:[\s._\-]?[257]\.?[01])?|AC3|DD5\.1|DTS|FLAC|AAC|Opus|LPCM)(?:$|[\s._\-\)\]])`)
+	reReleaseGrp  = regexp.MustCompile(`-([A-Za-z][A-Za-z0-9@]{1,20})$`)
+	reNonGroupTag = regexp.MustCompile(`(?i)^(?:dl|ray|rip|hd|ma|web|at|hq|hdr\d*|dv|dovi|hlg|edr|hevc|avc|av1|h26[45]|x26[45]|aac|ac3|eac3|ddp|dts|flac|opus|lpcm|10bit|8bit|2160p|1440p|1080p|1080i|720p|576p|480p|4k|remux|bluray|webrip|bdrip|hdtv|nf|yk|iq)$`)
 	reMultiSpace  = regexp.MustCompile(`\s+`)
 	reCleanSuffix = regexp.MustCompile(`[\s._\-]+$`)
 	reNonKey      = regexp.MustCompile(`[\s._\-:：·,，!！?？'"“”‘’()（）\[\]{}]+`)
 	reMovieDash   = regexp.MustCompile(`\s+-\s+(?:\d{3,4}[pi]|4k|web|bluray|bdrip|remux|hdr|dv|h26[45]|hevc|avc|x26[45]|aac|dts|eac3|ddp).*`)
 )
+
+var genericCategoryDirs = map[string]struct{}{
+	"media": {}, "strm": {}, "cloudmedia": {}, "cloud": {}, "115": {}, "video": {}, "videos": {},
+	"anime": {}, "tv": {}, "show": {}, "shows": {}, "series": {}, "movie": {}, "movies": {},
+	"film": {}, "films": {}, "download": {}, "downloads": {}, "upload": {}, "uploads": {},
+	"library": {}, "sync": {}, "share": {}, "shared": {}, "other": {}, "others": {},
+}
 
 // ParseMediaInfo infers whether a file belongs to a TV show or movie and extracts grouping metadata.
 func ParseMediaInfo(remotePath, fileName string) ParsedMedia {
@@ -62,6 +75,9 @@ func ParseMediaInfo(remotePath, fileName string) ParsedMedia {
 
 	dirSeason, showDirName, inSeasonDir := inspectParentDirs(normPath)
 	res := extractResolution(stem)
+	quality := extractQuality(stem)
+	group := extractReleaseGroup(stem)
+	category := extractCategory(normPath, inSeasonDir)
 
 	// 1. Standard S01E02 / S01E01E02 / S01E01-E02 pattern
 	if m := reSxxExx.FindStringSubmatchIndex(stem); m != nil {
@@ -84,16 +100,19 @@ func ParseMediaInfo(remotePath, fileName string) ParsedMedia {
 			title = cleanTitle(stem)
 		}
 		return ParsedMedia{
-			Kind:       MediaKindShow,
-			GroupKey:   showGroupKey(title),
-			Title:      title,
-			Year:       year,
-			Season:     s,
-			Episode:    ep,
-			EpisodeEnd: epEnd,
-			HasSeason:  true,
-			HasEpisode: true,
-			Resolution: res,
+			Kind:         MediaKindShow,
+			GroupKey:     showGroupKey(title),
+			Title:        title,
+			Year:         year,
+			Category:     category,
+			Season:       s,
+			Episode:      ep,
+			EpisodeEnd:   epEnd,
+			HasSeason:    true,
+			HasEpisode:   true,
+			Resolution:   res,
+			Quality:      quality,
+			ReleaseGroup: group,
 		}
 	}
 
@@ -118,16 +137,19 @@ func ParseMediaInfo(remotePath, fileName string) ParsedMedia {
 			title = cleanTitle(stem)
 		}
 		return ParsedMedia{
-			Kind:       MediaKindShow,
-			GroupKey:   showGroupKey(title),
-			Title:      title,
-			Year:       year,
-			Season:     s,
-			Episode:    ep,
-			EpisodeEnd: epEnd,
-			HasSeason:  true,
-			HasEpisode: true,
-			Resolution: res,
+			Kind:         MediaKindShow,
+			GroupKey:     showGroupKey(title),
+			Title:        title,
+			Year:         year,
+			Category:     category,
+			Season:       s,
+			Episode:      ep,
+			EpisodeEnd:   epEnd,
+			HasSeason:    true,
+			HasEpisode:   true,
+			Resolution:   res,
+			Quality:      quality,
+			ReleaseGroup: group,
 		}
 	}
 
@@ -144,15 +166,18 @@ func ParseMediaInfo(remotePath, fileName string) ParsedMedia {
 			title = cleanTitle(stem)
 		}
 		return ParsedMedia{
-			Kind:       MediaKindShow,
-			GroupKey:   showGroupKey(title),
-			Title:      title,
-			Year:       year,
-			Season:     s,
-			Episode:    ep,
-			HasSeason:  true,
-			HasEpisode: true,
-			Resolution: res,
+			Kind:         MediaKindShow,
+			GroupKey:     showGroupKey(title),
+			Title:        title,
+			Year:         year,
+			Category:     category,
+			Season:       s,
+			Episode:      ep,
+			HasSeason:    true,
+			HasEpisode:   true,
+			Resolution:   res,
+			Quality:      quality,
+			ReleaseGroup: group,
 		}
 	}
 
@@ -175,15 +200,18 @@ func ParseMediaInfo(remotePath, fileName string) ParsedMedia {
 			title = cleanTitle(stem)
 		}
 		return ParsedMedia{
-			Kind:       MediaKindShow,
-			GroupKey:   showGroupKey(title),
-			Title:      title,
-			Year:       year,
-			Season:     s,
-			Episode:    ep,
-			HasSeason:  true,
-			HasEpisode: true,
-			Resolution: res,
+			Kind:         MediaKindShow,
+			GroupKey:     showGroupKey(title),
+			Title:        title,
+			Year:         year,
+			Category:     category,
+			Season:       s,
+			Episode:      ep,
+			HasSeason:    true,
+			HasEpisode:   true,
+			Resolution:   res,
+			Quality:      quality,
+			ReleaseGroup: group,
 		}
 	}
 
@@ -203,16 +231,19 @@ func ParseMediaInfo(remotePath, fileName string) ParsedMedia {
 			}
 		}
 		return ParsedMedia{
-			Kind:       MediaKindShow,
-			GroupKey:   showGroupKey(title),
-			Title:      title,
-			Year:       year,
-			Season:     dirSeason,
-			Episode:    ep,
-			EpisodeEnd: epEnd,
-			HasSeason:  true,
-			HasEpisode: hasEp,
-			Resolution: res,
+			Kind:         MediaKindShow,
+			GroupKey:     showGroupKey(title),
+			Title:        title,
+			Year:         year,
+			Category:     category,
+			Season:       dirSeason,
+			Episode:      ep,
+			EpisodeEnd:   epEnd,
+			HasSeason:    true,
+			HasEpisode:   hasEp,
+			Resolution:   res,
+			Quality:      quality,
+			ReleaseGroup: group,
 		}
 	}
 
@@ -240,11 +271,14 @@ func ParseMediaInfo(remotePath, fileName string) ParsedMedia {
 		key += ":" + year
 	}
 	return ParsedMedia{
-		Kind:       MediaKindMovie,
-		GroupKey:   key,
-		Title:      title,
-		Year:       year,
-		Resolution: res,
+		Kind:         MediaKindMovie,
+		GroupKey:     key,
+		Title:        title,
+		Year:         year,
+		Category:     extractMovieCategory(normPath, title),
+		Resolution:   res,
+		Quality:      quality,
+		ReleaseGroup: group,
 	}
 }
 
@@ -298,6 +332,180 @@ func extractResolution(s string) string {
 			return "4K"
 		}
 		return strings.ToLower(m[1])
+	}
+	return ""
+}
+
+func extractQuality(stem string) string {
+	// Walk matches with index advancing only to end of the captured token so adjacent
+	// delimiter-separated tags (e.g. "1080p.NF.WEB-DL.x264.DDP.5.1") all match.
+	seen := make(map[string]struct{})
+	var out []string
+	pos := 0
+	for pos < len(stem) {
+		m := reQualityTag.FindStringSubmatchIndex(stem[pos:])
+		if m == nil {
+			break
+		}
+		tok := normalizeQualityToken(stem[pos+m[2] : pos+m[3]])
+		if tok != "" {
+			key := strings.ToLower(tok)
+			if _, dup := seen[key]; !dup {
+				seen[key] = struct{}{}
+				out = append(out, tok)
+			}
+		}
+		next := pos + m[3]
+		if next <= pos {
+			next = pos + 1
+		}
+		pos = next
+	}
+	return strings.Join(out, " ")
+}
+
+func normalizeQualityToken(raw string) string {
+	s := strings.TrimSpace(raw)
+	s = strings.NewReplacer(".", " ", "_", " ", "-", " ").Replace(s)
+	s = reMultiSpace.ReplaceAllString(s, " ")
+	upper := strings.ToUpper(s)
+	switch {
+	case upper == "4K":
+		return "4K"
+	case upper == "2160P" || upper == "1440P" || upper == "1080P" || upper == "1080I" || upper == "720P" || upper == "576P" || upper == "480P":
+		return strings.ToLower(upper)
+	case upper == "WEB DL":
+		return "WEB-DL"
+	case upper == "WEBRIP":
+		return "WEBRip"
+	case upper == "BLU RAY" || upper == "BLURAY":
+		return "BluRay"
+	case upper == "BDRIP":
+		return "BDRip"
+	case upper == "REMUX":
+		return "Remux"
+	case upper == "DVDRIP":
+		return "DVDRip"
+	case upper == "DTS HD MA":
+		return "DTS-HD MA"
+	case upper == "DTS HD":
+		return "DTS-HD"
+	case upper == "TRUEHD":
+		return "TrueHD"
+	case upper == "ATMOS":
+		return "Atmos"
+	case upper == "DOVI" || upper == "DV":
+		return "DV"
+	case upper == "H 265" || upper == "H265":
+		return "H265"
+	case upper == "H 264" || upper == "H264":
+		return "H264"
+	case upper == "X265":
+		return "x265"
+	case upper == "X264":
+		return "x264"
+	case upper == "10BIT":
+		return "10bit"
+	case upper == "8BIT":
+		return "8bit"
+	case upper == "NETFLIX":
+		return "NF"
+	case upper == "BILIBILI":
+		return "BILI"
+	case upper == "IQIYI":
+		return "IQ"
+	case strings.HasPrefix(upper, "DDP"):
+		rest := strings.TrimSpace(strings.TrimPrefix(upper, "DDP"))
+		rest = strings.ReplaceAll(rest, " ", ".")
+		if rest == "51" {
+			rest = "5.1"
+		} else if rest == "71" {
+			rest = "7.1"
+		} else if rest == "20" {
+			rest = "2.0"
+		}
+		if rest != "" {
+			return "DDP " + rest
+		}
+		return "DDP"
+	case strings.HasPrefix(upper, "EAC3"):
+		rest := strings.TrimSpace(strings.TrimPrefix(upper, "EAC3"))
+		if rest != "" {
+			return "EAC3 " + rest
+		}
+		return "EAC3"
+	case upper == "OPUS":
+		return "Opus"
+	default:
+		return upper
+	}
+}
+
+func extractReleaseGroup(stem string) string {
+	cleaned := strings.TrimSpace(stem)
+	// Ignore trailing bracket tags when looking for "-GROUP".
+	if m := reReleaseGrp.FindStringSubmatch(cleaned); m != nil {
+		grp := m[1]
+		if !reNonGroupTag.MatchString(grp) {
+			return grp
+		}
+	}
+	return ""
+}
+
+func extractCategory(normPath string, inSeasonDir bool) string {
+	dir := strings.TrimSuffix(filepath.ToSlash(filepath.Dir(normPath)), "/")
+	if dir == "" || dir == "." || dir == "/" {
+		return ""
+	}
+	parts := strings.Split(strings.TrimLeft(dir, "/"), "/")
+	// Strip Season dir and show dir from the tail.
+	end := len(parts)
+	if inSeasonDir && end >= 2 {
+		end -= 2
+	} else if end >= 1 {
+		// If the immediate parent looks like a show folder (contains year or tmdb tag), skip it too.
+		last := parts[end-1]
+		if reYearParen.MatchString(last) || strings.Contains(strings.ToLower(last), "tmdb") {
+			end--
+		}
+	}
+	for i := end - 1; i >= 0; i-- {
+		seg := strings.TrimSpace(parts[i])
+		if seg == "" || reSeasonDir.MatchString(seg) {
+			continue
+		}
+		if _, skip := genericCategoryDirs[strings.ToLower(seg)]; skip {
+			continue
+		}
+		return seg
+	}
+	return ""
+}
+
+func extractMovieCategory(normPath, title string) string {
+	dir := strings.TrimSuffix(filepath.ToSlash(filepath.Dir(normPath)), "/")
+	if dir == "" || dir == "." || dir == "/" {
+		return ""
+	}
+	parts := strings.Split(strings.TrimLeft(dir, "/"), "/")
+	titleKey := normalizeKey(title)
+	for i := len(parts) - 1; i >= 0; i-- {
+		seg := strings.TrimSpace(parts[i])
+		if seg == "" {
+			continue
+		}
+		if _, skip := genericCategoryDirs[strings.ToLower(seg)]; skip {
+			continue
+		}
+		pTitle, _ := extractTitleAndYear(seg)
+		if titleKey != "" && normalizeKey(pTitle) == titleKey {
+			continue
+		}
+		if strings.Contains(strings.ToLower(seg), "tmdb") || (i == len(parts)-1 && reYearParen.MatchString(seg)) {
+			continue
+		}
+		return seg
 	}
 	return ""
 }

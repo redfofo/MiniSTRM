@@ -69,6 +69,46 @@ func TestFormatNewAlertMessagesAndNoiseFiltering(t *testing.T) {
 	if !strings.Contains(ls, "115 生活事件联动") || !strings.Contains(ls, "新增 1 / 更新 1 / 删除 1") || !strings.Contains(ls, "定向刷新") {
 		t.Fatalf("unexpected life sync message: %s", ls)
 	}
+	if !strings.Contains(ls, "<code>/tv/New.S01E01.mkv</code>") {
+		t.Fatalf("expected standalone life sync path wrapped in <code>, got: %s", ls)
+	}
+
+	// S2: grouped show episodes are sorted ascending, collapsed, leading slash normalized, and /Season protected by <code>.
+	groupedMsg := FormatLifeSyncMessage([]LifeSyncEvent{
+		{
+			Updated:         5,
+			EmbyDirs:        []string{"/strm/anime"},
+			EmbyRefreshMode: "targeted",
+			Items: []LifeSyncItem{
+				{Action: "更新", Path: "media/anime/日韩动漫/青之箱 (2024) {tmdb-207347}/Season 1/青之箱.S01E37.1080p.NF.WEB-DL.mkv"},
+				{Action: "更新", Path: "media/anime/日韩动漫/青之箱 (2024) {tmdb-207347}/Season 1/青之箱.S01E36.1080p.NF.WEB-DL.mkv"},
+				{Action: "更新", Path: "media/anime/日韩动漫/青之箱 (2024) {tmdb-207347}/Season 1/青之箱.S01E34.1080p.NF.WEB-DL.mkv"},
+				{Action: "更新", Path: "media/anime/日韩动漫/青之箱 (2024) {tmdb-207347}/Season 1/青之箱.S01E35.1080p.NF.WEB-DL.mkv"},
+				{Action: "更新", Path: "media/anime/日韩动漫/青之箱 (2024) {tmdb-207347}/Season 1/青之箱.S01E26.1080p.NF.WEB-DL.mkv"},
+			},
+			OccurredAt: now,
+		},
+	})
+	for _, want := range []string{
+		"✏️ [更新] <b>青之箱 (2024)</b>",
+		"<b>5</b> 集",
+		"<code>S01E26, E34–E37</code>",
+		"<code>1080p</code>",
+		"<blockquote expandable>",
+		"目录：<code>/media/anime/日韩动漫/青之箱 (2024) {tmdb-207347}/Season 1</code>",
+	} {
+		if !strings.Contains(groupedMsg, want) {
+			t.Fatalf("expected grouped life sync message to contain %q, got:\n%s", want, groupedMsg)
+		}
+	}
+	idx26 := strings.Index(groupedMsg, "• <code>S01E26</code>")
+	idx34 := strings.Index(groupedMsg, "• <code>S01E34</code>")
+	idx35 := strings.Index(groupedMsg, "• <code>S01E35</code>")
+	idx36 := strings.Index(groupedMsg, "• <code>S01E36</code>")
+	idx37 := strings.Index(groupedMsg, "• <code>S01E37</code>")
+	if !(idx26 > 0 && idx26 < idx34 && idx34 < idx35 && idx35 < idx36 && idx36 < idx37) {
+		t.Fatalf("expected episodes sorted ascending (E26 < E34 < E35 < E36 < E37), got:\n%s", groupedMsg)
+	}
 }
 
 func TestNotifierBatchFlushAndCredentialDedup(t *testing.T) {

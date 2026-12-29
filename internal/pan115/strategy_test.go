@@ -123,8 +123,11 @@ func TestStrategyClientFallback(t *testing.T) {
 }
 
 func TestNormalizeAndResolveStrategy(t *testing.T) {
-	if got, err := NormalizeAuthStrategy("open-first"); err != nil || got != StrategyOpenFirst {
+	if got, err := NormalizeAuthStrategy("open_first"); err != nil || got != StrategyOpenFirst {
 		t.Fatalf("got %q err=%v", got, err)
+	}
+	if _, err := NormalizeAuthStrategy("open-first"); err == nil {
+		t.Fatal("expected error for legacy alias open-first")
 	}
 	if _, err := NormalizeAuthStrategy("invalid_mode"); err == nil {
 		t.Fatal("expected error for invalid strategy")

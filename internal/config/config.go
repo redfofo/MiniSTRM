@@ -52,7 +52,6 @@ type Config struct {
 	EmbyUpstream                 string
 	EmbyAPIKey                   string
 	TrustedProxyIPs              string
-	LibraryRootID                string
 	TempFolderPath               string
 	PlaybackCopyRetentionMinutes int
 	DirectLinkCacheTTL           time.Duration
@@ -80,7 +79,6 @@ type Config struct {
 	TelegramAPIBaseURL           string
 	TelegramBatchSeconds         int
 	TelegramSilent               bool
-	UploadWatchRules             []WatchRule
 }
 
 // DefaultVideoExts matches the video extensions MiniSTRM indexes into STRM files.
@@ -98,7 +96,7 @@ func Load() (Config, error) {
 	proxyPort := envInt("EMBY_PROXY_PORT", 8090)
 	publicURL := strings.TrimRight(envOr("PUBLIC_URL", fmt.Sprintf("http://127.0.0.1:%d", port)), "/")
 	strmBaseURL := strings.TrimRight(envOr("STRM_BASE_URL", publicURL), "/")
-	embyUpstream := strings.TrimRight(envOr("EMBY_UPSTREAM", envOr("EMBY_URL", "")), "/")
+	embyUpstream := strings.TrimRight(envOr("EMBY_UPSTREAM", ""), "/")
 	trusted := envOr("TRUSTED_PROXY_IPS", "")
 	if _, err := ParseTrustedProxyPrefixes(trusted); err != nil {
 		return Config{}, err
@@ -145,7 +143,6 @@ func Load() (Config, error) {
 		EmbyUpstream:                 embyUpstream,
 		EmbyAPIKey:                   strings.TrimSpace(os.Getenv("EMBY_API_KEY")),
 		TrustedProxyIPs:              trusted,
-		LibraryRootID:                envOr("LIBRARY_ROOT_ID", "0"),
 		TempFolderPath:               NormalizeCloudPath(envOr("TEMP_FOLDER_PATH", "/ministrm/临时")),
 		PlaybackCopyRetentionMinutes: envInt("PLAYBACK_COPY_RETENTION_MINUTES", 30),
 		DirectLinkCacheTTL:           time.Duration(envInt("DIRECT_LINK_CACHE_TTL_SECONDS", 600)) * time.Second,
@@ -173,18 +170,6 @@ func Load() (Config, error) {
 		TelegramAPIBaseURL:           strings.TrimRight(envOr("TELEGRAM_API_BASE_URL", "https://api.telegram.org"), "/"),
 		TelegramBatchSeconds:         envInt("TELEGRAM_BATCH_SECONDS", 15),
 		TelegramSilent:               envBool("TELEGRAM_SILENT", false),
-	}
-	if localWatch := strings.TrimSpace(os.Getenv("UPLOAD_WATCH_DIR")); localWatch != "" {
-		remote := NormalizeCloudPath(envOr("UPLOAD_REMOTE_PATH", "/"))
-		cfg.UploadWatchRules = append(cfg.UploadWatchRules, WatchRule{
-			Name:         "默认上传规则",
-			LocalDir:     localWatch,
-			RemotePath:   remote,
-			DeleteLocal:  envBool("UPLOAD_DELETE_LOCAL", false),
-			GenerateSTRM: envBool("UPLOAD_GENERATE_STRM", true),
-			IncludeExts:  DefaultVideoExts,
-			Enabled:      true,
-		})
 	}
 	return cfg, nil
 }

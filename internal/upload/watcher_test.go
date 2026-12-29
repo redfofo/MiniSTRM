@@ -210,15 +210,22 @@ func TestUploadProcessEnqueuesMergedShowNotification(t *testing.T) {
 	var tgMessages []string
 	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var payload struct {
-			Text      string `json:"text"`
-			ParseMode string `json:"parse_mode"`
+			Text        string `json:"text"`
+			ParseMode   string `json:"parse_mode"`
+			RichMessage struct {
+				HTML string `json:"html"`
+			} `json:"rich_message"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&payload)
-		if payload.ParseMode != "HTML" {
-			t.Errorf("expected HTML parse_mode, got %q", payload.ParseMode)
+		msg := payload.RichMessage.HTML
+		if msg == "" {
+			if payload.ParseMode != "HTML" {
+				t.Errorf("expected HTML parse_mode or rich_message.html, got path=%s parse_mode=%q", r.URL.Path, payload.ParseMode)
+			}
+			msg = payload.Text
 		}
 		mu.Lock()
-		tgMessages = append(tgMessages, payload.Text)
+		tgMessages = append(tgMessages, msg)
 		mu.Unlock()
 		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
 	}))
@@ -286,7 +293,7 @@ func TestUploadProcessEnqueuesMergedShowNotification(t *testing.T) {
 		t.Fatalf("expected 1 merged Telegram notification, got %d", len(tgMessages))
 	}
 	msg := tgMessages[0]
-	for _, want := range []string{"MyShow (2026)", "共 <b>2</b> 集", "S01E01–E02", "剧集规则"} {
+	for _, want := range []string{"<table bordered striped compact>", "MyShow (2026)", "已入库 2 集", "S01E01–E02", "剧集规则"} {
 		if !containsStr(msg, want) {
 			t.Errorf("notification missing %q:\n%s", want, msg)
 		}

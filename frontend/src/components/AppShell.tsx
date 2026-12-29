@@ -16,6 +16,7 @@ import {
   Settings,
   Sun,
   Tag,
+  UserRound,
   type LucideIcon,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -117,8 +118,7 @@ function AccountMenu() {
     queryFn: api.bootstrap,
     staleTime: 60_000,
   });
-  const version = bootstrap.data?.version || '0.1.4';
-  const initial = (username || 'A').slice(0, 1).toUpperCase();
+  const version = bootstrap.data?.version || '0.1.5';
 
   async function signOut() {
     if (loggingOut) return;
@@ -142,9 +142,9 @@ function AccountMenu() {
         >
           <span
             aria-hidden="true"
-            className="flex size-8 items-center justify-center rounded-full bg-accent text-xs font-semibold text-foreground ring-1 ring-border transition-colors hover:bg-accent/80"
+            className="flex size-8 items-center justify-center rounded-full bg-accent text-foreground ring-1 ring-border transition-colors hover:bg-accent/80"
           >
-            {initial}
+            <UserRound className="size-4" />
           </span>
         </Button>
       </DropdownMenuTrigger>
@@ -303,7 +303,7 @@ export function AppShell() {
       <SidebarProvider defaultOpen={sidebarOpen()}>
         <AppSidebar routeIds={routeIds} />
         <SidebarInset className="min-w-0">
-          <header className="sticky top-0 z-20 flex h-(--header-height) shrink-0 items-center gap-2 border-b bg-background px-3">
+          <header className="sticky top-0 z-20 flex h-(--header-height) shrink-0 items-center gap-2 border-b bg-card/90 px-3 backdrop-blur">
             <SidebarTrigger />
             <Separator orientation="vertical" className="mr-1 h-4 data-vertical:self-center" />
             <div className="flex min-w-0 flex-1 items-center gap-2">

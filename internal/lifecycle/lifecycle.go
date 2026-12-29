@@ -82,12 +82,6 @@ func (s *Service) RuntimeConfig() (string, string, bool) {
 	return s.strmBaseURL, s.strmDir, s.encodeContent
 }
 
-// UpsertMediaAndSTRM writes the STRM file atomically and persists media_files + file_ancestors.
-// Returns (created, updated, error).
-func (s *Service) UpsertMediaAndSTRM(ctx context.Context, accountID int64, item pan115.PanFile, runID string) (bool, bool, error) {
-	return s.UpsertMediaAndSTRMTo(ctx, accountID, item, runID, "", "overwrite")
-}
-
 // UpsertMediaAndSTRMTo writes the STRM file into targetSTRMDir (or the default STRM dir when empty),
 // honoring overwritePolicy ("overwrite" or "skip").
 func (s *Service) UpsertMediaAndSTRMTo(
@@ -124,17 +118,27 @@ func (s *Service) UpsertMediaAndSTRMTo(
 	fp := strm.MediaFingerprint(item)
 	urlContent := strm.RenderPlaybackURL(s.STRMTemplate(), baseURL, item.FileID, item.PickCode, remotePath, encodeContent)
 
-	var existingFP, existingSTRM, existingPick string
+	var existingFP, existingSTRM, existingPick, existingParent, existingName, existingSHA1 string
+	var existingSize int64
 	err = s.db.QueryRow(ctx,
-		`SELECT fingerprint, strm_path, pick_code FROM media_files WHERE account_id=? AND file_id=?`,
+		`SELECT fingerprint, strm_path, pick_code, parent_id, source_name, sha1, size FROM media_files WHERE account_id=? AND file_id=?`,
 		accountID, item.FileID,
-	).Scan(&existingFP, &existingSTRM, &existingPick)
+	).Scan(&existingFP, &existingSTRM, &existingPick, &existingParent, &existingName, &existingSHA1, &existingSize)
 	exists := err == nil
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, false, err
 	}
 
-	needWrite := !exists || existingFP != fp || existingSTRM != strmPath || existingPick != item.PickCode
+	// Compare content-affecting metadata so local-vs-cloud ModifiedAt differences (e.g. life-event
+	// sync following a fresh upload) do not rewrite identical STRM files or report false updates.
+	metaChanged := !exists ||
+		existingSTRM != strmPath ||
+		existingPick != item.PickCode ||
+		existingParent != item.ParentID ||
+		existingName != item.Name ||
+		existingSize != item.Size ||
+		!strings.EqualFold(existingSHA1, item.SHA1)
+	needWrite := metaChanged
 	if !needWrite {
 		if b, rerr := os.ReadFile(strmPath); rerr != nil || strings.TrimSpace(string(b)) != urlContent {
 			needWrite = true
@@ -182,21 +186,23 @@ ON CONFLICT(account_id, file_id) DO UPDATE SET
 		if err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx,
-			`DELETE FROM file_ancestors WHERE account_id=? AND file_id=?`,
-			accountID, item.FileID,
-		); err != nil {
-			return err
-		}
-		for _, ancID := range item.AncestorIDs {
-			if ancID == "" || ancID == "0" {
-				continue
-			}
+		if len(item.AncestorIDs) > 0 || item.ParentID == "0" || metaChanged {
 			if _, err := tx.ExecContext(ctx,
-				`INSERT OR IGNORE INTO file_ancestors(account_id, file_id, ancestor_id) VALUES(?,?,?)`,
-				accountID, item.FileID, ancID,
+				`DELETE FROM file_ancestors WHERE account_id=? AND file_id=?`,
+				accountID, item.FileID,
 			); err != nil {
 				return err
+			}
+			for _, ancID := range item.AncestorIDs {
+				if ancID == "" || ancID == "0" {
+					continue
+				}
+				if _, err := tx.ExecContext(ctx,
+					`INSERT OR IGNORE INTO file_ancestors(account_id, file_id, ancestor_id) VALUES(?,?,?)`,
+					accountID, item.FileID, ancID,
+				); err != nil {
+					return err
+				}
 			}
 		}
 		return nil

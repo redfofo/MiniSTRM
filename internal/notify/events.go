@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"html"
 	"path"
+	"sort"
 	"strings"
 	"time"
 )
@@ -280,6 +281,296 @@ func FormatEmbyDeleteMessages(events []EmbyDeleteEvent) []string {
 	return splitRenderedBlocks(header, lines, fb.String())
 }
 
+func lifeSyncActionIcon(action string) string {
+	switch action {
+	case "新增":
+		return "➕"
+	case "更新", "重命名", "移动":
+		return "✏️"
+	case "删除", "移出清理":
+		return "🗑"
+	case "失败":
+		return "❌"
+	default:
+		return "•"
+	}
+}
+
+func lifeSyncActionOrder(action string) int {
+	switch action {
+	case "新增":
+		return 0
+	case "更新":
+		return 1
+	case "重命名":
+		return 2
+	case "移动":
+		return 3
+	case "删除":
+		return 4
+	case "移出清理":
+		return 5
+	case "失败":
+		return 6
+	default:
+		return 7
+	}
+}
+
+func normalizeLifeSyncPath(p string) string {
+	p = strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")
+	if p == "" {
+		return ""
+	}
+	if strings.Contains(p, "/") && !strings.HasPrefix(p, "/") {
+		return "/" + p
+	}
+	return p
+}
+
+type lifeSyncEntry struct {
+	item   LifeSyncItem
+	path   string
+	parsed ParsedMedia
+}
+
+type lifeSyncGroup struct {
+	action  string
+	kind    MediaKind
+	key     string
+	title   string
+	year    string
+	dir     string
+	entries []lifeSyncEntry
+}
+
+func buildLifeSyncGroups(items []LifeSyncItem) (grouped []*lifeSyncGroup, standalone []lifeSyncEntry) {
+	byKey := make(map[string]*lifeSyncGroup)
+	var groupKeys []string
+
+	for _, it := range items {
+		norm := normalizeLifeSyncPath(it.Path)
+		base := ""
+		if norm != "" {
+			base = path.Base(norm)
+		}
+		parsed := ParseMediaInfo(norm, base)
+		entry := lifeSyncEntry{item: it, path: norm, parsed: parsed}
+
+		// Items with errors or extra details stay standalone so their context is never hidden.
+		if strings.TrimSpace(it.Error) != "" || strings.TrimSpace(it.Detail) != "" || norm == "" {
+			standalone = append(standalone, entry)
+			continue
+		}
+
+		gk := it.Action + "|" + parsed.GroupKey
+		g, ok := byKey[gk]
+		if !ok {
+			dir := path.Dir(norm)
+			if dir == "." || dir == "/" {
+				dir = ""
+			}
+			g = &lifeSyncGroup{
+				action: it.Action,
+				kind:   parsed.Kind,
+				key:    gk,
+				title:  parsed.Title,
+				year:   parsed.Year,
+				dir:    dir,
+			}
+			byKey[gk] = g
+			groupKeys = append(groupKeys, gk)
+		} else {
+			if g.year == "" && parsed.Year != "" {
+				g.year = parsed.Year
+			}
+			if g.title == "" && parsed.Title != "" {
+				g.title = parsed.Title
+			}
+			dir := path.Dir(norm)
+			if dir == "." || dir == "/" {
+				dir = ""
+			}
+			if g.dir != dir {
+				g.dir = ""
+			}
+		}
+		g.entries = append(g.entries, entry)
+	}
+
+	grouped = make([]*lifeSyncGroup, 0, len(groupKeys))
+	for _, k := range groupKeys {
+		g := byKey[k]
+		if len(g.entries) < 2 {
+			standalone = append(standalone, g.entries[0])
+			continue
+		}
+		sortLifeSyncEntries(g.entries, g.kind)
+		grouped = append(grouped, g)
+	}
+
+	sort.SliceStable(grouped, func(i, j int) bool {
+		ai, aj := lifeSyncActionOrder(grouped[i].action), lifeSyncActionOrder(grouped[j].action)
+		if ai != aj {
+			return ai < aj
+		}
+		return displayTitle(grouped[i].title, grouped[i].year) < displayTitle(grouped[j].title, grouped[j].year)
+	})
+	sort.SliceStable(standalone, func(i, j int) bool {
+		ai, aj := lifeSyncActionOrder(standalone[i].item.Action), lifeSyncActionOrder(standalone[j].item.Action)
+		if ai != aj {
+			return ai < aj
+		}
+		if standalone[i].parsed.GroupKey == standalone[j].parsed.GroupKey && standalone[i].parsed.Kind == MediaKindShow {
+			return compareParsedMedia(standalone[i].parsed, standalone[j].parsed, standalone[i].path, standalone[j].path)
+		}
+		return standalone[i].path < standalone[j].path
+	})
+	return grouped, standalone
+}
+
+func sortLifeSyncEntries(entries []lifeSyncEntry, kind MediaKind) {
+	sort.SliceStable(entries, func(i, j int) bool {
+		if kind == MediaKindShow {
+			return compareParsedMedia(entries[i].parsed, entries[j].parsed, entries[i].path, entries[j].path)
+		}
+		return entries[i].path < entries[j].path
+	})
+}
+
+func compareParsedMedia(a, b ParsedMedia, pathA, pathB string) bool {
+	if a.HasSeason != b.HasSeason {
+		return a.HasSeason
+	}
+	if a.Season != b.Season {
+		return a.Season < b.Season
+	}
+	if a.HasEpisode != b.HasEpisode {
+		return a.HasEpisode
+	}
+	if a.Episode != b.Episode {
+		return a.Episode < b.Episode
+	}
+	return pathA < pathB
+}
+
+func renderLifeSyncMessage(stats []string, grouped []*lifeSyncGroup, standalone []lifeSyncEntry, embyMode string, embyDirCount int, latest time.Time, maxDetails int) string {
+	var b strings.Builder
+	b.WriteString("<b>🔄 115 生活事件联动</b>")
+	if len(stats) > 0 {
+		b.WriteString(" · <b>" + strings.Join(stats, " / ") + "</b>")
+	}
+	b.WriteString("\n━━━━━━━━━━━━━━━━\n")
+
+	for _, g := range grouped {
+		icon := lifeSyncActionIcon(g.action)
+		fmt.Fprintf(&b, "%s [%s] <b>%s</b>\n", icon, html.EscapeString(g.action), html.EscapeString(displayTitle(g.title, g.year)))
+
+		var meta []string
+		if g.kind == MediaKindShow {
+			parsedList := make([]ParsedMedia, 0, len(g.entries))
+			for _, e := range g.entries {
+				parsedList = append(parsedList, e.parsed)
+			}
+			meta = append(meta, fmt.Sprintf("<b>%d</b> 集", len(g.entries)))
+			if epSummary := formatEpisodeSummary(parsedList); epSummary != "" {
+				meta = append(meta, "<code>"+html.EscapeString(epSummary)+"</code>")
+			}
+		} else {
+			meta = append(meta, fmt.Sprintf("<b>%d</b> 项", len(g.entries)))
+		}
+		if res := commonLifeSyncResolution(g.entries); res != "" {
+			meta = append(meta, "<code>"+html.EscapeString(res)+"</code>")
+		}
+		b.WriteString("└ " + strings.Join(meta, " · ") + "\n")
+
+		if maxDetails > 0 {
+			limit := min(len(g.entries), maxDetails)
+			detailLines := make([]string, 0, limit+2)
+			if g.dir != "" {
+				detailLines = append(detailLines, "目录：<code>"+html.EscapeString(shortenText(g.dir, 160))+"</code>")
+			}
+			for _, e := range g.entries[:limit] {
+				var parts []string
+				if g.kind == MediaKindShow {
+					if ep := formatEpisodeSummary([]ParsedMedia{e.parsed}); ep != "" {
+						parts = append(parts, "<code>"+html.EscapeString(ep)+"</code>")
+					} else {
+						parts = append(parts, "<code>"+html.EscapeString(shortenText(path.Base(e.path), 120))+"</code>")
+					}
+					if e.parsed.Resolution != "" {
+						parts = append(parts, "<code>"+html.EscapeString(e.parsed.Resolution)+"</code>")
+					}
+				} else {
+					parts = append(parts, "<code>"+html.EscapeString(shortenText(path.Base(e.path), 120))+"</code>")
+					if e.parsed.Resolution != "" {
+						parts = append(parts, "<code>"+html.EscapeString(e.parsed.Resolution)+"</code>")
+					}
+				}
+				detailLines = append(detailLines, "• "+strings.Join(parts, " · "))
+			}
+			if len(g.entries) > limit {
+				detailLines = append(detailLines, fmt.Sprintf("… 其余 %d 项已省略", len(g.entries)-limit))
+			}
+			b.WriteString("<blockquote expandable>" + strings.Join(detailLines, "\n") + "</blockquote>\n")
+		}
+	}
+
+	limit := min(len(standalone), maxAlertDetailLines)
+	for _, e := range standalone[:limit] {
+		it := e.item
+		icon := lifeSyncActionIcon(it.Action)
+		label := "未知路径"
+		if e.path != "" {
+			label = "<code>" + html.EscapeString(shortenText(e.path, 160)) + "</code>"
+		}
+		fmt.Fprintf(&b, "%s [%s] %s\n", icon, html.EscapeString(it.Action), label)
+		if strings.TrimSpace(it.Error) != "" {
+			fmt.Fprintf(&b, "  └ <code>%s</code>\n", html.EscapeString(shortenText(it.Error, maxErrorRunes)))
+		} else if strings.TrimSpace(it.Detail) != "" {
+			fmt.Fprintf(&b, "  └ <i>%s</i>\n", html.EscapeString(shortenText(it.Detail, 120)))
+		}
+	}
+	if len(standalone) > limit {
+		fmt.Fprintf(&b, "• <i>… 其余 %d 项省略</i>\n", len(standalone)-limit)
+	}
+
+	if embyMode != "" {
+		modeLabel := embyMode
+		switch embyMode {
+		case "targeted":
+			modeLabel = "定向刷新"
+		case "full":
+			modeLabel = "全库刷新"
+		case "failed":
+			modeLabel = "刷新失败"
+		}
+		fmt.Fprintf(&b, "\n🎬 Emby 联动：%s", html.EscapeString(modeLabel))
+		if embyDirCount > 0 {
+			fmt.Fprintf(&b, "（%d 个目录）", embyDirCount)
+		}
+		b.WriteString("\n")
+	}
+	b.WriteString("\n")
+	writeTimestamp(&b, latest)
+	return strings.TrimSpace(b.String())
+}
+
+func commonLifeSyncResolution(entries []lifeSyncEntry) string {
+	var res string
+	for _, e := range entries {
+		if e.parsed.Resolution == "" {
+			continue
+		}
+		if res == "" {
+			res = e.parsed.Resolution
+		} else if res != e.parsed.Resolution {
+			return ""
+		}
+	}
+	return res
+}
+
 // FormatLifeSyncMessage merges batched incremental 115 life-event summaries into one message.
 // Returns "" if there are no actionable changes or failures.
 func FormatLifeSyncMessage(events []LifeSyncEvent) string {
@@ -328,62 +619,14 @@ func FormatLifeSyncMessage(events []LifeSyncEvent) string {
 		stats = append(stats, fmt.Sprintf("失败 %d", failed))
 	}
 
-	var b strings.Builder
-	b.WriteString("<b>🔄 115 生活事件联动</b>")
-	if len(stats) > 0 {
-		b.WriteString(" · <b>" + strings.Join(stats, " / ") + "</b>")
-	}
-	b.WriteString("\n\n")
-
-	limit := len(items)
-	if limit > maxAlertDetailLines {
-		limit = maxAlertDetailLines
-	}
-	for _, it := range items[:limit] {
-		icon := "•"
-		switch it.Action {
-		case "新增":
-			icon = "➕"
-		case "更新", "重命名", "移动":
-			icon = "✏️"
-		case "删除", "移出清理":
-			icon = "🗑"
-		case "失败":
-			icon = "❌"
-		}
-		label := html.EscapeString(shortenText(it.Path, 160))
-		if label == "" {
-			label = "未知路径"
-		}
-		fmt.Fprintf(&b, "%s [%s] %s\n", icon, html.EscapeString(it.Action), label)
-		if strings.TrimSpace(it.Error) != "" {
-			fmt.Fprintf(&b, "  └ <code>%s</code>\n", html.EscapeString(shortenText(it.Error, maxErrorRunes)))
-		} else if strings.TrimSpace(it.Detail) != "" {
-			fmt.Fprintf(&b, "  └ <i>%s</i>\n", html.EscapeString(shortenText(it.Detail, 120)))
+	grouped, standalone := buildLifeSyncGroups(items)
+	for _, maxDetails := range []int{maxDetailLinesPerGroup, compactDetailLines, 0} {
+		msg := renderLifeSyncMessage(stats, grouped, standalone, embyMode, len(embyDirSet), latest, maxDetails)
+		if utf16Len(msg) <= telegramMaxMessageUnits {
+			return msg
 		}
 	}
-	if len(items) > limit {
-		fmt.Fprintf(&b, "• <i>… 其余 %d 项省略</i>\n", len(items)-limit)
-	}
-	if embyMode != "" {
-		modeLabel := embyMode
-		switch embyMode {
-		case "targeted":
-			modeLabel = "定向刷新"
-		case "full":
-			modeLabel = "全库刷新"
-		case "failed":
-			modeLabel = "刷新失败"
-		}
-		fmt.Fprintf(&b, "\n🎬 Emby 联动：%s", html.EscapeString(modeLabel))
-		if len(embyDirSet) > 0 {
-			fmt.Fprintf(&b, "（%d 个目录）", len(embyDirSet))
-		}
-		b.WriteString("\n")
-	}
-	b.WriteString("\n")
-	writeTimestamp(&b, latest)
-	return truncateUTF16(strings.TrimSpace(b.String()), telegramMaxMessageUnits)
+	return truncateUTF16(renderLifeSyncMessage(stats, grouped, standalone, embyMode, len(embyDirSet), latest, 0), telegramMaxMessageUnits)
 }
 
 // FormatAccountAuthAlertMessage renders a 115 credential invalidation alert.

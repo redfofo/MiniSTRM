@@ -23,8 +23,6 @@ export const router = createBrowserRouter([
     element: <AppShell />,
     children: [
       { id: 'overview', index: true, element: <OverviewView />, handle: { title: '概览' } satisfies RouteHandle },
-      { path: 'overview', element: <Navigate to="/" replace /> },
-      { path: 'dashboard', element: <Navigate to="/" replace /> },
       { id: 'rules', path: 'rules', element: <RulesView />, handle: { title: '上传与 STRM' } satisfies RouteHandle },
       { id: 'accounts', path: 'accounts', element: <AccountsView />, handle: { title: '115 账号与策略' } satisfies RouteHandle },
       { id: 'records', path: 'records', element: <RecordsView />, handle: { title: '记录中心' } satisfies RouteHandle },
@@ -44,7 +42,6 @@ export const router = createBrowserRouter([
           { path: 'pan115', element: <Pan115SettingsPage />, handle: { title: '115 与上传' } satisfies RouteHandle },
           { path: 'notify', element: <NotifySettingsPage />, handle: { title: '消息通知' } satisfies RouteHandle },
           { path: 'network', element: <NetworkSettingsPage />, handle: { title: '网络与代理' } satisfies RouteHandle },
-          { path: 'accounts', element: <Navigate to="/accounts" replace /> },
           { path: 'system', element: <SystemSettingsPage />, handle: { title: '外观与安全' } satisfies RouteHandle },
         ],
       },

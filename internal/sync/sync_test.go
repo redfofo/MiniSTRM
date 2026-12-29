@@ -18,6 +18,55 @@ import (
 	"ministrm/internal/pan115"
 )
 
+func TestFullSyncRefusesRootDirectory(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	db, err := database.Open(filepath.Join(tmp, "ministrm.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Initialize(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := database.UTCNow()
+	if _, err := db.Exec(ctx,
+		`INSERT INTO accounts(name, client_type, cookie_path, role, enabled, created_at, updated_at) VALUES('Main','web','UID=99_A_1','main',1,?,?)`,
+		now, now,
+	); err != nil {
+		t.Fatal(err)
+	}
+	var apiCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		apiCalls.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{"state": true, "data": map[string]any{"list": []any{}, "count": 0}})
+	}))
+	defer srv.Close()
+
+	cfg := config.Config{STRMDir: filepath.Join(tmp, "media"), STRMBaseURL: "http://127.0.0.1:8090"}
+	svc := NewService(cfg, db, lifecycle.NewService(cfg, db), func(cookie string) *pan115.Client {
+		return pan115.NewClient(cookie, pan115.WithEndpoints(pan115.Endpoints{WebAPI: srv.URL, ProAPI: srv.URL}))
+	}, nil)
+
+	for _, removed := range []string{"full", "auto"} {
+		if _, err := svc.Run(ctx, removed); err == nil {
+			t.Fatalf("expected removed %q sync mode to be rejected", removed)
+		}
+	}
+	if apiCalls.Load() != 0 {
+		t.Fatalf("expected 0 API calls when invalid sync modes are rejected, got %d", apiCalls.Load())
+	}
+
+	// Empty mode defaults to incremental.
+	res, err := svc.Run(ctx, "")
+	if err != nil {
+		t.Fatalf("expected empty mode to default to incremental, got err=%v", err)
+	}
+	if res.Mode != "incremental" {
+		t.Fatalf("expected mode incremental, got %q", res.Mode)
+	}
+}
+
 func TestFullThenIncrementalLifeEvents(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
@@ -86,31 +135,39 @@ func TestFullThenIncrementalLifeEvents(t *testing.T) {
 	defer srv.Close()
 
 	cfg := config.Config{
-		STRMDir:       strmDir,
-		STRMBaseURL:   "http://127.0.0.1:8090",
-		LibraryRootID: "10",
+		STRMDir:     strmDir,
+		STRMBaseURL: "http://127.0.0.1:8090",
 	}
 	lc := lifecycle.NewService(cfg, db)
 	svc := NewService(cfg, db, lc, func(cookie string) *pan115.Client {
 		return pan115.NewClient(cookie, pan115.WithEndpoints(pan115.Endpoints{WebAPI: srv.URL, ProAPI: srv.URL}))
 	}, nil)
 
-	// Step 1: auto -> full scan
-	res1, err := svc.Run(ctx, "auto")
-	if err != nil {
-		t.Fatalf("full run: %v", err)
+	if _, err := db.Exec(ctx,
+		`INSERT INTO strm_rules(name, remote_path, remote_folder_id, local_dir, overwrite_policy, enabled, created_at, updated_at)
+		 VALUES('MoviesRule','/Movies','10',?,'overwrite',1,?,?)`,
+		strmDir, now, now,
+	); err != nil {
+		t.Fatal(err)
 	}
-	if res1.Mode != "full" || res1.Created != 1 {
-		t.Fatalf("unexpected full result: %+v", res1)
+	rule := STRMRule{ID: 1, Name: "MoviesRule", RemotePath: "/Movies", RemoteFolderID: "10", LocalDir: strmDir, OverwritePolicy: "overwrite", Enabled: true}
+
+	// Step 1: initial per-rule scan
+	res1, err := svc.RunSTRMRule(ctx, rule)
+	if err != nil {
+		t.Fatalf("rule scan: %v", err)
+	}
+	if res1.Created != 1 {
+		t.Fatalf("unexpected rule scan result: %+v", res1)
 	}
 	oldSTRM := filepath.Join(strmDir, "OldMovie.strm")
 	if _, err := os.Stat(oldSTRM); err != nil {
 		t.Fatalf("expected OldMovie.strm created: %v", err)
 	}
 
-	// Step 2: auto -> incremental life events (delete f1, add f2)
+	// Step 2: incremental life events (delete f1, add f2)
 	phase.Store(1)
-	res2, err := svc.Run(ctx, "auto")
+	res2, err := svc.Run(ctx, "incremental")
 	if err != nil {
 		t.Fatalf("incremental run: %v", err)
 	}
@@ -120,7 +177,7 @@ func TestFullThenIncrementalLifeEvents(t *testing.T) {
 	if _, err := os.Stat(oldSTRM); !os.IsNotExist(err) {
 		t.Fatalf("expected OldMovie.strm deleted, err=%v", err)
 	}
-	newSTRM := filepath.Join(strmDir, "Movies", "NewMovie.strm")
+	newSTRM := filepath.Join(strmDir, "NewMovie.strm")
 	data, err := os.ReadFile(newSTRM)
 	if err != nil {
 		t.Fatalf("expected NewMovie.strm created: %v", err)
@@ -449,17 +506,16 @@ func TestRunScheduledSkipsWithoutWatchDirs(t *testing.T) {
 	defer srv.Close()
 
 	cfg := config.Config{
-		STRMDir:       filepath.Join(tmp, "strm"),
-		STRMBaseURL:   "http://127.0.0.1:8090",
-		LibraryRootID: "0",
-		SyncEnabled:   true,
+		STRMDir:     filepath.Join(tmp, "strm"),
+		STRMBaseURL: "http://127.0.0.1:8090",
+		SyncEnabled: true,
 	}
 	lc := lifecycle.NewService(cfg, db)
 	svc := NewService(cfg, db, lc, func(cookie string) *pan115.Client {
 		return pan115.NewClient(cookie, pan115.WithEndpoints(pan115.Endpoints{WebAPI: srv.URL, ProAPI: srv.URL}))
 	}, nil)
 
-	// Without any life_event_rules, strm_rules, or non-root LibraryRootID, scheduled sync must skip without API calls.
+	// Without any life_event_rules or strm_rules, scheduled sync must skip without API calls.
 	res, err := svc.runScheduled(ctx)
 	if err != nil {
 		t.Fatalf("runScheduled without watch dirs returned error: %v", err)
@@ -570,7 +626,7 @@ VALUES(1, 'f_keep', '200', 'pc_keep', 'KeepMe.mkv', 'KeepMe.mkv', '/OtherStrm/Ke
 	}))
 	defer srv.Close()
 
-	cfg := config.Config{STRMDir: strmDir, STRMBaseURL: "http://127.0.0.1:8090", LibraryRootID: "0", SyncEnabled: true}
+	cfg := config.Config{STRMDir: strmDir, STRMBaseURL: "http://127.0.0.1:8090", SyncEnabled: true}
 	lc := lifecycle.NewService(cfg, db)
 	svc := NewService(cfg, db, lc, func(cookie string) *pan115.Client {
 		return pan115.NewClient(cookie, pan115.WithEndpoints(pan115.Endpoints{WebAPI: srv.URL, ProAPI: srv.URL}))
@@ -651,7 +707,7 @@ func TestIncrementalSkipsDefaultRootWhenNoRulesConfigured(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	cfg := config.Config{STRMDir: strmDir, STRMBaseURL: "http://127.0.0.1:8090", LibraryRootID: "0", SyncEnabled: true}
+	cfg := config.Config{STRMDir: strmDir, STRMBaseURL: "http://127.0.0.1:8090", SyncEnabled: true}
 	lc := lifecycle.NewService(cfg, db)
 	svc := NewService(cfg, db, lc, func(cookie string) *pan115.Client {
 		return pan115.NewClient(cookie, pan115.WithEndpoints(pan115.Endpoints{WebAPI: srv.URL, ProAPI: srv.URL}))
@@ -764,18 +820,6 @@ func TestIncrementalEmptyPollNotPersisted(t *testing.T) {
 		`INSERT INTO accounts(name, client_type, cookie_path, role, enabled, created_at, updated_at) VALUES('Main','web','UID=1_A_1','main',1,?,?)`,
 		now, now,
 	)
-	// Seed a legacy no-op row and verify Initialize cleans it up.
-	_, _ = db.Exec(ctx,
-		`INSERT INTO sync_runs(id, mode, status, scanned, created, updated, skipped, deleted, failed, started_at, message) VALUES('old-empty','incremental','completed',0,0,0,0,0,0,?,'')`,
-		now,
-	)
-	if err := db.Initialize(ctx); err != nil {
-		t.Fatal(err)
-	}
-	var legacyCount int
-	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM sync_runs WHERE id='old-empty'`).Scan(&legacyCount); err != nil || legacyCount != 0 {
-		t.Fatalf("expected legacy empty incremental row cleaned up, got %d err=%v", legacyCount, err)
-	}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/behavior/detail" {

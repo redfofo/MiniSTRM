@@ -876,16 +876,8 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated
 	if v, ok := body.Values["telegram_chat_id"].(string); ok {
 		s.cfg.TelegramChatID = strings.TrimSpace(v)
 	}
-	if v, ok := body.Values["telegram_thread_id"].(float64); ok {
-		if int64(v) >= 0 {
-			s.cfg.TelegramThreadID = int64(v)
-		}
-	} else if v, ok := body.Values["telegram_thread_id"].(string); ok {
-		if strings.TrimSpace(v) == "" {
-			s.cfg.TelegramThreadID = 0
-		} else if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && n >= 0 {
-			s.cfg.TelegramThreadID = n
-		}
+	if v, ok := body.Values["telegram_thread_id"].(float64); ok && int64(v) >= 0 {
+		s.cfg.TelegramThreadID = int64(v)
 	}
 	if v, ok := body.Values["telegram_api_base_url"].(string); ok {
 		if norm, err := notify.NormalizeAPIBase(v); err == nil {
@@ -894,10 +886,6 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated
 	}
 	if v, ok := body.Values["telegram_batch_seconds"].(float64); ok {
 		s.cfg.TelegramBatchSeconds = notify.ClampBatchSeconds(int(v))
-	} else if v, ok := body.Values["telegram_batch_seconds"].(string); ok {
-		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
-			s.cfg.TelegramBatchSeconds = notify.ClampBatchSeconds(n)
-		}
 	}
 	if v, ok := body.Values["telegram_silent"].(bool); ok {
 		s.cfg.TelegramSilent = v
@@ -944,10 +932,6 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated
 	}
 	if v, ok := body.Values["sync_interval_seconds"].(float64); ok && int(v) > 0 {
 		s.cfg.SyncInterval = time.Duration(int(v)) * time.Second
-	} else if v, ok := body.Values["sync_interval_seconds"].(string); ok {
-		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
-			s.cfg.SyncInterval = time.Duration(n) * time.Second
-		}
 	}
 	if s.sync != nil {
 		rawExts := s.loadSetting(r, "video_extensions")

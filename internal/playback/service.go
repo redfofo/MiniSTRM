@@ -690,17 +690,48 @@ WHERE a.enabled=1 AND a.role='main' AND m.pick_code=? LIMIT 1`, pickCode,
 	return &src, nil
 }
 
-// RecordPlayback inserts a playback history row.
+// RecordPlayback inserts a playback history row, or merges into the latest matching row when the
+// same cached direct link (link_key) is reused for the same pick_code, client, and delivery mode.
 func (s *Service) RecordPlayback(ctx context.Context, pickCode, filePath, clientName, mode, linkURL string, resolveMS int64) error {
 	now := database.UTCNow()
-	sum := sha256.Sum256([]byte(linkURL))
-	linkKey := hex.EncodeToString(sum[:8])
-	_, err := s.db.Exec(ctx, `
+	ms := max(resolveMS, 0)
+	var linkKey string
+	if strings.TrimSpace(linkURL) != "" {
+		sum := sha256.Sum256([]byte(linkURL))
+		linkKey = hex.EncodeToString(sum[:8])
+	}
+	return s.db.WithWrite(ctx, func(tx *sql.Tx) error {
+		if linkKey != "" {
+			var existingID int64
+			err := tx.QueryRowContext(ctx, `
+SELECT id FROM playback_records
+WHERE pick_code=? AND client=? AND mode=? AND link_key=?
+ORDER BY id DESC LIMIT 1`,
+				pickCode, clientName, mode, linkKey,
+			).Scan(&existingID)
+			if err == nil {
+				_, uerr := tx.ExecContext(ctx, `
+UPDATE playback_records
+SET reuse_count = reuse_count + 1,
+    last_played_at = ?,
+    resolve_ms = CASE WHEN resolve_ms = 0 AND ? > 0 THEN ? ELSE resolve_ms END,
+    file_path = CASE WHEN file_path = '' AND ? <> '' THEN ? ELSE file_path END
+WHERE id = ?`,
+					now, ms, ms, filePath, filePath, existingID,
+				)
+				return uerr
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
+		_, err := tx.ExecContext(ctx, `
 INSERT INTO playback_records(pick_code, file_path, remote_path, client, mode, status, link_key, resolve_ms, reuse_count, created_at, last_played_at)
 VALUES(?,?,?,?,?,'resolved',?,?,1,?,?)`,
-		pickCode, filePath, filePath, clientName, mode, linkKey, max(resolveMS, 0), now, now,
-	)
-	return err
+			pickCode, filePath, filePath, clientName, mode, linkKey, ms, now, now,
+		)
+		return err
+	})
 }
 
 // ListBindings returns all Emby user -> sub-account bindings.
@@ -779,7 +810,7 @@ func (s *Service) ListRecords(ctx context.Context, limit int) ([]PlaybackRecord,
 	}
 	rows, err := s.db.Query(ctx, `
 SELECT id, pick_code, file_path, client, mode, status, resolve_ms, reuse_count, created_at, last_played_at
-FROM playback_records ORDER BY id DESC LIMIT ?`, limit)
+FROM playback_records ORDER BY last_played_at DESC, id DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
 	}

@@ -31,9 +31,9 @@ func NormalizeAuthStrategy(raw string) (string, error) {
 		return StrategyCookie, nil
 	case StrategyOpen:
 		return StrategyOpen, nil
-	case StrategyCookieFirst, "cookie-first", "cookie_then_open":
+	case StrategyCookieFirst:
 		return StrategyCookieFirst, nil
-	case StrategyOpenFirst, "open-first", "open_then_cookie":
+	case StrategyOpenFirst:
 		return StrategyOpenFirst, nil
 	default:
 		return "", fmt.Errorf("unsupported 115 auth strategy: %q (want cookie, open, cookie_first, open_first, or auto)", raw)
@@ -52,15 +52,6 @@ func ResolveEffectiveStrategy(override, accountMode string) string {
 		return am
 	}
 	return StrategyCookie
-}
-
-// WithFallback attaches a secondary client used when the primary mode fails.
-func WithFallback(fb *Client) Option {
-	return func(c *Client) {
-		if fb != nil && fb != c {
-			c.fallback = fb
-		}
-	}
 }
 
 // NewStrategyClient builds a single *Client reflecting strategy ("cookie", "open", "cookie_first", "open_first").

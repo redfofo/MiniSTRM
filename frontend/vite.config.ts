@@ -18,10 +18,6 @@ export default defineConfig({
         target: 'http://127.0.0.1:3005',
         changeOrigin: true,
       },
-      '/health': {
-        target: 'http://127.0.0.1:3005',
-        changeOrigin: true,
-      },
     },
   },
 });

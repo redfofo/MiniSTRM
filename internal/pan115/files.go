@@ -581,9 +581,9 @@ func (c *Client) getFileOnce(ctx context.Context, fileID string) (*PanFile, erro
 			}
 		}
 		if len(segs) > 0 {
-			item.Path = strings.Join(segs, "/") + "/" + item.Name
+			item.Path = "/" + strings.Join(segs, "/") + "/" + item.Name
 		} else {
-			item.Path = item.Name
+			item.Path = "/" + item.Name
 		}
 	}
 	return &item, nil

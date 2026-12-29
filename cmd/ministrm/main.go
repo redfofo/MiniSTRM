@@ -293,9 +293,6 @@ func main() {
 	up := upload.NewService(cfg, db, lc, clientFactory, logger)
 	up.SetEmbyClient(embyCli)
 	up.SetNotifier(notifier)
-	if err := up.SeedEnvRules(ctx); err != nil {
-		logger.Warn("初始化默认上传监控规则失败", "error", err)
-	}
 	qr := pan115.NewQRLoginManager(httpClient, "")
 	openAuth := pan115.NewOpenAuthManager(httpClient, "")
 

@@ -4,9 +4,7 @@ services:
     container_name: ministrm
     user: "1000:1000"
     restart: unless-stopped
-    ports:
-      - "3005:3005"
-      - "8090:8090"
+    network_mode: host
     environment:
       TZ: Asia/Shanghai
       CONFIG_DIR: /config

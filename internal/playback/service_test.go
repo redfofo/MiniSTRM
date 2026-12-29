@@ -139,6 +139,48 @@ func TestMultiDeviceMainCopyAndSubAccountTransfer(t *testing.T) {
 	}
 }
 
+func TestRecordPlaybackMergesReusedDirectLink(t *testing.T) {
+	ctx := context.Background()
+	db, err := database.Open(filepath.Join(t.TempDir(), "ministrm.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Initialize(ctx); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(config.Config{}, db, nil, nil)
+
+	// Same direct link resolved once (279ms), then hit cache twice (0ms) -> 1 merged record, reuse_count=3, resolve_ms=279.
+	if err := svc.RecordPlayback(ctx, "pc1", "/show/ep3.mkv", "Lenna", "115直连", "https://cdn.example/link1", 279); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.RecordPlayback(ctx, "pc1", "/show/ep3.mkv", "Lenna", "115直连", "https://cdn.example/link1", 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.RecordPlayback(ctx, "pc1", "/show/ep3.mkv", "Lenna", "115直连", "https://cdn.example/link1", 0); err != nil {
+		t.Fatal(err)
+	}
+	// A fresh direct link (new signature/URL) starts a separate record.
+	if err := svc.RecordPlayback(ctx, "pc1", "/show/ep3.mkv", "Lenna", "115直连", "https://cdn.example/link2", 232); err != nil {
+		t.Fatal(err)
+	}
+
+	recs, err := svc.ListRecords(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 2 {
+		t.Fatalf("expected 2 records (1 merged + 1 new link), got %d: %+v", len(recs), recs)
+	}
+	if recs[0].ResolveMS != 232 || recs[0].ReuseCount != 1 {
+		t.Fatalf("expected latest record resolve=232 reuse=1, got %+v", recs[0])
+	}
+	if recs[1].ResolveMS != 279 || recs[1].ReuseCount != 3 {
+		t.Fatalf("expected merged record resolve=279 reuse=3, got %+v", recs[1])
+	}
+}
+
 func TestCleanupExpiredCopiesProtectsActiveSessionAndUsesAccountRef(t *testing.T) {
 	ctx := context.Background()
 	db, err := database.Open(filepath.Join(t.TempDir(), "ministrm.db"))
