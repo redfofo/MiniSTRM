@@ -83,11 +83,21 @@ type Service struct {
 	logger        *slog.Logger
 	videoExts     map[string]struct{}
 
-	mu          sync.Mutex
-	running     bool
-	status      RunResult
-	startedTime time.Time
-	minVideoMB  int64
+	mu           sync.Mutex
+	running      bool
+	status       RunResult
+	startedTime  time.Time
+	minVideoMB   int64
+	syncEnabled  bool
+	syncInterval time.Duration
+	scheduleCh   chan struct{}
+}
+
+func normalizeSyncInterval(d time.Duration) time.Duration {
+	if d <= 0 {
+		return 60 * time.Second
+	}
+	return d
 }
 
 // NewService constructs a SyncService.
@@ -111,6 +121,9 @@ func NewService(cfg config.Config, db *database.DB, lc *lifecycle.Service, facto
 		clientFactory: factory,
 		logger:        logger.With("logger", "ministrm.sync"),
 		videoExts:     exts,
+		syncEnabled:   cfg.SyncEnabled,
+		syncInterval:  normalizeSyncInterval(cfg.SyncInterval),
+		scheduleCh:    make(chan struct{}, 1),
 	}
 }
 
@@ -143,6 +156,36 @@ func (s *Service) SetVideoFilter(rawExts string, minSizeMB int64) {
 		minSizeMB = 0
 	}
 	s.minVideoMB = minSizeMB
+}
+
+// SetScheduleConfig hot-updates whether scheduled life-event sync is enabled and its poll interval.
+func (s *Service) SetScheduleConfig(enabled bool, interval time.Duration) {
+	interval = normalizeSyncInterval(interval)
+	s.mu.Lock()
+	changed := s.syncEnabled != enabled || s.syncInterval != interval
+	s.syncEnabled = enabled
+	s.syncInterval = interval
+	s.mu.Unlock()
+	if changed {
+		s.logger.Info("定时生活事件同步配置已更新", "enabled", enabled, "interval", interval)
+		s.wakeSchedule()
+	}
+}
+
+func (s *Service) scheduleConfig() (bool, time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.syncEnabled, normalizeSyncInterval(s.syncInterval)
+}
+
+func (s *Service) wakeSchedule() {
+	if s.scheduleCh == nil {
+		return
+	}
+	select {
+	case s.scheduleCh <- struct{}{}:
+	default:
+	}
 }
 
 // Status returns a snapshot of the most recent or active sync run.
@@ -276,21 +319,37 @@ WHERE id=?`,
 
 // RunLoop periodically runs incremental life-event sync for configured watch directories.
 // It never triggers a full scan automatically and does not require a prior full sync.
+// It stays alive when disabled so SetScheduleConfig can enable, disable, or retune polling without restart.
 func (s *Service) RunLoop(ctx context.Context) {
-	if !s.cfg.SyncEnabled {
-		return
+	if s.scheduleCh == nil {
+		s.mu.Lock()
+		if s.scheduleCh == nil {
+			s.scheduleCh = make(chan struct{}, 1)
+		}
+		s.mu.Unlock()
 	}
-	interval := s.cfg.SyncInterval
-	if interval <= 0 {
-		interval = 60 * time.Second
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
 	for {
+		enabled, interval := s.scheduleConfig()
+		if !enabled {
+			select {
+			case <-ctx.Done():
+				return
+			case <-s.scheduleCh:
+				continue
+			}
+		}
+		timer := time.NewTimer(interval)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-ticker.C:
+		case <-s.scheduleCh:
+			timer.Stop()
+			continue
+		case <-timer.C:
+			if stillEnabled, _ := s.scheduleConfig(); !stillEnabled {
+				continue
+			}
 			if _, err := s.runScheduled(ctx); err != nil {
 				s.logger.Warn("定时生活事件同步跳过或失败", "error", err)
 			}

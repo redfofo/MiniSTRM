@@ -12,6 +12,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"ministrm/internal/auth"
@@ -54,9 +55,13 @@ type Server struct {
 	embyClient     *emby.Client
 	notifier       *notify.Notifier
 	clientFactory  func(cookieOrRef string) *pan115.Client
-	qr            *pan115.QRLoginManager
-	openAuth   *pan115.OpenAuthManager
-	streamHTTP     *http.Client
+	qr              *pan115.QRLoginManager
+	openAuth        *pan115.OpenAuthManager
+	pan115HTTP      *http.Client
+	pan115Endpoints pan115.Endpoints
+	healthMu        sync.Mutex
+	healthCache     map[int64]accountHealthCacheEntry
+	streamHTTP      *http.Client
 	embyProxy      *httputil.ReverseProxy
 	onEmbyUpstream func(string) error
 	mux            *http.ServeMux
@@ -109,6 +114,7 @@ func NewServer(
 	s.registerRoutes()
 	s.registerCompatRoutes()
 	s.registerOpenAuthRoutes()
+	s.registerAccountHealthRoutes()
 	s.registerRuleRoutes()
 	s.registerEmbyFeatureRoutes()
 	s.registerActivityRoutes()
@@ -350,13 +356,17 @@ func (s *Server) handleRedirect(w http.ResponseWriter, r *http.Request) {
 		s.writePlaybackError(w, err)
 		return
 	}
+	fileName := path.Base(strings.ReplaceAll(filePath, "\\", "/"))
+	if fileName == "." || fileName == "/" || fileName == "" {
+		fileName = delivery.FileName
+	}
 	if delivery.CanRedirect() {
-		s.logger.Info("直链 302 跳转", "pickcode", pickCode, "client", pctx.ClientName, "mode", delivery.Mode())
+		s.logger.Info("直链 302 跳转", "file", fileName, "pickcode", pickCode, "client", pctx.ClientName, "mode", delivery.Mode())
 		w.Header().Set("Cache-Control", "no-store")
 		http.Redirect(w, r, delivery.Link.URL, http.StatusFound)
 		return
 	}
-	s.streamDelivery(w, r, delivery, path.Base(strings.ReplaceAll(filePath, "\\", "/")))
+	s.streamDelivery(w, r, delivery, fileName)
 }
 
 func (s *Server) streamDelivery(w http.ResponseWriter, r *http.Request, delivery playback.Delivery, filename string) {
@@ -782,6 +792,7 @@ WHERE id=?`,
 					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": uerr.Error()})
 					return
 				}
+				s.invalidateAccountHealth(existingID)
 				writeJSON(w, http.StatusOK, map[string]any{"id": existingID, "name": body.Name, "role": body.Role, "updated": true})
 				return
 			}
@@ -790,6 +801,7 @@ WHERE id=?`,
 		return
 	}
 	id, _ := res.LastInsertId()
+	s.invalidateAccountHealth(id)
 	writeJSON(w, http.StatusCreated, map[string]any{"id": id, "name": body.Name, "role": body.Role, "auth_mode": authMode})
 }
 
@@ -904,6 +916,7 @@ func (s *Server) handleQRPoll(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": perr.Error()})
 				return
 			}
+			s.invalidateAccountHealth(accountID)
 			resp["status"] = claimedSess.Status
 			resp["account_id"] = accountID
 			resp["auth_mode"] = authMode

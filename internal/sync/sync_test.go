@@ -668,3 +668,82 @@ func TestIncrementalSkipsDefaultRootWhenNoRulesConfigured(t *testing.T) {
 		t.Fatalf("expected root event skipped without fetching info, got res=%+v getInfoCalls=%d", res, getInfoCalls.Load())
 	}
 }
+
+func TestRunLoopHotReloadScheduleConfig(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	tmp := t.TempDir()
+	db, err := database.Open(filepath.Join(tmp, "ministrm.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Initialize(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := database.UTCNow()
+	_, _ = db.Exec(ctx,
+		`INSERT INTO accounts(name, client_type, cookie_path, role, enabled, created_at, updated_at) VALUES('Main','web','UID=100_A_1','main',1,?,?)`,
+		now, now,
+	)
+	_, _ = db.Exec(ctx,
+		`INSERT INTO life_event_rules(name, remote_path, remote_folder_id, local_dir, enabled, created_at, updated_at) VALUES('Watch','/Movies','',?,1,?,?)`,
+		filepath.Join(tmp, "strm"), now, now,
+	)
+
+	var lifeCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/behavior/detail" {
+			lifeCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": true, "data": map[string]any{"count": 0, "list": []any{}}})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	cfg := config.Config{STRMDir: filepath.Join(tmp, "strm"), STRMBaseURL: "http://127.0.0.1:8090", SyncEnabled: false, SyncInterval: 20 * time.Millisecond}
+	lc := lifecycle.NewService(cfg, db)
+	svc := NewService(cfg, db, lc, func(cookie string) *pan115.Client {
+		return pan115.NewClient(cookie, pan115.WithEndpoints(pan115.Endpoints{WebAPI: srv.URL, ProAPI: srv.URL}))
+	}, nil)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		svc.RunLoop(ctx)
+	}()
+
+	time.Sleep(60 * time.Millisecond)
+	if n := lifeCalls.Load(); n != 0 {
+		t.Fatalf("expected 0 polls while disabled, got %d", n)
+	}
+
+	// Enable without restarting RunLoop.
+	svc.SetScheduleConfig(true, 20*time.Millisecond)
+	deadline := time.Now().Add(time.Second)
+	for lifeCalls.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if n := lifeCalls.Load(); n == 0 {
+		t.Fatal("expected RunLoop to start polling after SetScheduleConfig(true, ...)")
+	}
+
+	// Disable without restarting RunLoop.
+	svc.SetScheduleConfig(false, 20*time.Millisecond)
+	time.Sleep(40 * time.Millisecond)
+	stoppedAt := lifeCalls.Load()
+	time.Sleep(80 * time.Millisecond)
+	if after := lifeCalls.Load(); after != stoppedAt {
+		t.Fatalf("expected polling to stop after disable, before=%d after=%d", stoppedAt, after)
+	}
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("RunLoop did not stop after context cancel")
+	}
+}

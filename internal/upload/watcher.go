@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -856,6 +857,8 @@ WHERE id=?`,
 	if rule.DeleteLocal {
 		if rerr := os.Remove(localPath); rerr != nil {
 			s.logger.Warn("上传成功但删除本地文件失败", "path", localPath, "error", rerr)
+		} else {
+			s.cleanupEmptyParents(localPath, rule.LocalDir)
 		}
 	}
 	s.updateActiveUpload(activeKey, "completed", info.Size(), info.Size(), res.InstantHit, "")
@@ -958,6 +961,8 @@ WHERE id=?`,
 	if rule.DeleteLocal {
 		if rerr := os.Remove(localPath); rerr != nil {
 			s.logger.Warn("CD2 上传成功但删除本地文件失败", "path", localPath, "error", rerr)
+		} else {
+			s.cleanupEmptyParents(localPath, rule.LocalDir)
 		}
 	}
 	s.updateActiveUpload(activeKey, "completed", info.Size(), info.Size(), false, "")
@@ -972,6 +977,74 @@ WHERE id=?`,
 		Size:   int64(cd2Res.BytesWritten),
 		FileID: fmt.Sprintf("cd2:%d", cd2Res.FileHandle),
 	}, nil
+}
+
+var seasonDirRE = regexp.MustCompile(`(?i)^(season\s*\d+|s\d{1,3}|specials?|sps?|ovas?|oads?|extras?|featurettes?|第[0-9一二三四五六七八九十百]+季|特别篇|特典)$`)
+
+func isSeasonDirName(name string) bool {
+	return seasonDirRE.MatchString(strings.TrimSpace(name))
+}
+
+func isStrictSubdir(absRoot, absDir string) bool {
+	if absDir == absRoot {
+		return false
+	}
+	rel, err := filepath.Rel(absRoot, absDir)
+	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// cleanupEmptyParents removes the uploaded file's containing directory if empty,
+// and if that directory is a season/specials folder (e.g. "Season 1", "SPs", "第1季"),
+// also removes its parent show directory if empty. It never climbs further so category
+// directories (e.g. /media/movie, /media/tv) and rootDir itself are preserved.
+func (s *Service) cleanupEmptyParents(localPath, rootDir string) {
+	if strings.TrimSpace(rootDir) == "" {
+		return
+	}
+	absRoot, err := filepath.Abs(filepath.Clean(rootDir))
+	if err != nil {
+		return
+	}
+	dir := filepath.Dir(filepath.Clean(localPath))
+	removed, ok := s.removeDirIfEmpty(absRoot, dir)
+	if !ok || !removed {
+		return
+	}
+	if !isSeasonDirName(filepath.Base(dir)) {
+		return
+	}
+	parent := filepath.Dir(dir)
+	if parent == dir {
+		return
+	}
+	_, _ = s.removeDirIfEmpty(absRoot, parent)
+}
+
+func (s *Service) removeDirIfEmpty(absRoot, dir string) (removed bool, ok bool) {
+	absDir, err := filepath.Abs(dir)
+	if err != nil || !isStrictSubdir(absRoot, absDir) {
+		return false, false
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return true, true
+		}
+		return false, false
+	}
+	if len(entries) > 0 {
+		return false, false
+	}
+	if err := os.Remove(dir); err != nil {
+		if os.IsNotExist(err) {
+			return true, true
+		}
+		return false, false
+	}
+	if s.logger != nil {
+		s.logger.Info("已清理上传完成后的空文件夹", "dir", dir)
+	}
+	return true, true
 }
 
 func (s *Service) ensureCD2Dir(ctx context.Context, client *cd2.Client, remoteDir string) error {

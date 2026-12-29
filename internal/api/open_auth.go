@@ -138,11 +138,13 @@ WHERE id=?`,
 					writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": uerr.Error()})
 					return
 				}
+				s.invalidateAccountHealth(existingID)
 				resp["account_id"] = existingID
 				resp["auth_mode"] = nextMode
 				resp["has_cookie"] = hasCookie != 0
 				resp["has_open"] = true
 			} else if id, lerr := res.LastInsertId(); lerr == nil {
+				s.invalidateAccountHealth(id)
 				resp["account_id"] = id
 				resp["auth_mode"] = pan115.StrategyOpen
 				resp["has_cookie"] = false

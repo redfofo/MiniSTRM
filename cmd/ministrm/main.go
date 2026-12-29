@@ -305,6 +305,7 @@ func main() {
 	}
 	apiSrv.SetAuth(authMgr)
 	apiSrv.SetOpenAuth(openAuth)
+	apiSrv.SetPan115HTTPClient(httpClient)
 	apiSrv.SetLifecycle(lc)
 	apiSrv.SetEmbyClient(embyCli)
 	apiSrv.SetNotifier(notifier)

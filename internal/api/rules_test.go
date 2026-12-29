@@ -232,3 +232,40 @@ func TestTelegramSettingsAndTestEndpoint(t *testing.T) {
 		t.Fatalf("expected rich HTML test text, got:\n%s", gotText)
 	}
 }
+
+func TestSaveSettingsHotReloadsSyncSchedule(t *testing.T) {
+	ctx := context.Background()
+	db, err := database.Open(filepath.Join(t.TempDir(), "ministrm.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Initialize(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{Port: 3005, PublicURL: "http://127.0.0.1:3005", SyncEnabled: false, SyncInterval: 60 * time.Second, RequestTimeout: 5 * time.Second}
+	lc := lifecycle.NewService(cfg, db)
+	pb := playback.NewService(cfg, db, nil, nil)
+	sy := syncsvc.NewService(cfg, db, lc, nil, nil)
+	up := upload.NewService(cfg, db, lc, nil, nil)
+	srv, err := NewServer(cfg, db, observability.NewLiveLogBuffer(50), nil, pb, sy, up, pan115.NewQRLoginManager(nil, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/settings", bytes.NewBufferString(`{"values":{"sync_enabled":true,"sync_interval_seconds":15}}`)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("save settings failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp["sync_enabled"] != true || resp["sync_interval_seconds"] != float64(15) {
+		t.Fatalf("unexpected sync settings response: %v", resp)
+	}
+	if !srv.cfg.SyncEnabled || srv.cfg.SyncInterval != 15*time.Second {
+		t.Fatalf("expected runtime cfg updated, got enabled=%v interval=%v", srv.cfg.SyncEnabled, srv.cfg.SyncInterval)
+	}
+}

@@ -137,7 +137,7 @@ export function PlaybackSessionCard({ session }: { session: ActiveSession }) {
     : '';
 
   return (
-    <div className="relative flex h-full min-w-0 flex-col justify-between overflow-hidden rounded-xl border bg-card p-4 shadow-xs">
+    <div className="relative flex h-full min-w-0 flex-col justify-between overflow-hidden rounded-xl border bg-card p-3 shadow-xs sm:p-4">
       {hasBackdrop && (
         <div aria-hidden="true" className="pointer-events-none absolute inset-0 overflow-hidden">
           <img
@@ -151,7 +151,7 @@ export function PlaybackSessionCard({ session }: { session: ActiveSession }) {
         </div>
       )}
 
-      <div className="relative z-10 flex gap-3.5">
+      <div className="relative z-10 flex gap-3 sm:gap-3.5">
         <div className="relative flex aspect-[2/3] w-16 shrink-0 self-start items-center justify-center overflow-hidden rounded-lg border bg-muted shadow-sm sm:w-20">
           {session.has_poster && !posterFailed ? (
             <img
@@ -225,8 +225,8 @@ export function StrmProgressCard({ running, status }: { running: boolean; status
       : '已完成';
 
   return (
-    <div className="flex min-w-0 flex-col justify-between overflow-hidden rounded-xl border bg-card p-4 shadow-xs">
-      <div className="flex gap-3.5">
+    <div className="flex min-w-0 flex-col justify-between overflow-hidden rounded-xl border bg-card p-3 shadow-xs sm:p-4">
+      <div className="flex gap-3 sm:gap-3.5">
         <div className="flex aspect-[2/3] w-16 shrink-0 self-start flex-col items-center justify-center gap-1 rounded-lg border bg-muted/60 sm:w-20">
           <FileCode2 className={cn('size-7', isFail ? 'text-destructive' : isDone ? 'text-emerald-500' : 'text-[#FF5A36]')} />
           <span className="text-[10px] font-medium text-muted-foreground">STRM</span>
@@ -306,8 +306,8 @@ export function UploadProgressCard({ upload }: { upload: ActiveUpload }) {
       : `${upload.percent.toFixed(1)}%${upload.speed_bps > 0 ? ` · ${speedText}` : ''}`;
 
   return (
-    <div className="flex min-w-0 flex-col justify-between overflow-hidden rounded-xl border bg-card p-4 shadow-xs">
-      <div className="flex gap-3.5">
+    <div className="flex min-w-0 flex-col justify-between overflow-hidden rounded-xl border bg-card p-3 shadow-xs sm:p-4">
+      <div className="flex gap-3 sm:gap-3.5">
         <div className="flex aspect-[2/3] w-16 shrink-0 self-start flex-col items-center justify-center gap-1 rounded-lg border bg-muted/60 sm:w-20">
           {upload.instant_hit ? (
             <Zap className="size-7 text-emerald-500" />

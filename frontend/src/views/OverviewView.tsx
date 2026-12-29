@@ -16,15 +16,8 @@ import {
   UploadProgressCard,
   useActivity,
 } from '../components/ActivityCards';
+import { AuthStrategyBadge, CredentialStatusBadge } from '../components/AccountAuthBadges';
 import { EmptyState, LinesSkeleton, PageHeading, Section, StatePanel } from '../components/common';
-
-const strategyLabels: Record<string, string> = {
-  auto: '跟随账号',
-  cookie: '仅 Cookie',
-  open: '仅 OpenAPI',
-  cookie_first: 'Cookie 优先',
-  open_first: 'OpenAPI 优先',
-};
 
 function UsageBar({ percent }: { percent: number }) {
   const pct = Math.max(0, Math.min(100, percent));
@@ -51,6 +44,11 @@ export default function OverviewView() {
   const [clearingCache, setClearingCache] = useState(false);
   const bootstrap = useQuery({ queryKey: ['bootstrap'], queryFn: api.bootstrap });
   const emby = useQuery({ queryKey: ['emby-status'], queryFn: api.embyStatus });
+  const accountHealth = useQuery({
+    queryKey: ['accounts-health'],
+    queryFn: () => api.accountsHealth(false),
+    staleTime: 60_000,
+  });
   const activity = useActivity();
   const stats = useQuery({
     queryKey: ['system-stats'],
@@ -94,6 +92,11 @@ export default function OverviewView() {
     void emby.refetch();
     void stats.refetch();
     void activity.refetch();
+    void queryClient.fetchQuery({
+      queryKey: ['accounts-health'],
+      queryFn: () => api.accountsHealth(true),
+      staleTime: 0,
+    });
   }
 
   if (bootstrap.isLoading) {
@@ -121,6 +124,7 @@ export default function OverviewView() {
   const data = bootstrap.data;
   const st = stats.data;
   const mainAccount = data.accounts.find((a) => a.role === 'main');
+  const mainHealth = mainAccount ? accountHealth.data?.items.find((h) => h.id === mainAccount.id) : undefined;
   const subCount = data.accounts.filter((a) => a.role === 'sub').length;
   const lastRun = data.status.last_run || data.runs[0];
   const counts = emby.data?.item_counts;
@@ -145,22 +149,44 @@ export default function OverviewView() {
         </Button>
       </PageHeading>
 
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-        <Card size="sm">
-          <CardHeader>
-            <CardDescription className="flex items-center gap-1.5">
-              <Cloud className="size-4" />
-              115 主账号
+      <div className="grid grid-cols-2 gap-2.5 sm:gap-3 lg:grid-cols-4">
+        <Card size="sm" className="col-span-2 gap-2 py-2.5 sm:col-span-1 sm:gap-3 sm:py-3">
+          <CardHeader className="flex flex-row items-center justify-between gap-2 sm:grid sm:items-start sm:gap-1">
+            <CardDescription className="flex shrink-0 items-center gap-1.5 text-xs sm:text-sm">
+              <Cloud className="size-3.5 sm:size-4" />
+              115 网盘
             </CardDescription>
-            <CardTitle className="truncate text-lg">{mainAccount ? mainAccount.name : '未配置'}</CardTitle>
+            <CardTitle className="flex min-w-0 items-center gap-1.5 text-sm font-semibold sm:text-lg">
+              {mainAccount ? (
+                <Link to="/accounts" className="truncate hover:underline underline-offset-4">
+                  {mainAccount.name}
+                </Link>
+              ) : (
+                <span>未配置</span>
+              )}
+              {subCount > 0 && (
+                <span className="shrink-0 text-xs font-normal text-muted-foreground">+{subCount} 子</span>
+              )}
+            </CardTitle>
           </CardHeader>
           <CardContent className="flex flex-wrap items-center gap-1.5">
             {mainAccount ? (
               <>
-                <Badge variant="secondary">{strategyLabels[mainAccount.auth_mode] || mainAccount.auth_mode}</Badge>
-                {mainAccount.has_cookie && <Badge variant="outline">Cookie</Badge>}
-                {mainAccount.has_open && <Badge variant="outline">OpenAPI</Badge>}
-                {subCount > 0 && <span className="text-xs text-muted-foreground">+{subCount} 子账号</span>}
+                <AuthStrategyBadge mode={mainAccount.auth_mode} />
+                <CredentialStatusBadge
+                  label="Cookie"
+                  configured={mainAccount.has_cookie}
+                  status={mainHealth?.cookie_status}
+                  loading={accountHealth.isLoading || accountHealth.isFetching}
+                  message={mainHealth?.cookie_message}
+                />
+                <CredentialStatusBadge
+                  label="OpenAPI"
+                  configured={mainAccount.has_open}
+                  status={mainHealth?.open_status}
+                  loading={accountHealth.isLoading || accountHealth.isFetching}
+                  message={mainHealth?.open_message}
+                />
               </>
             ) : (
               <Link to="/accounts" className="text-xs text-muted-foreground underline underline-offset-4">
@@ -170,14 +196,22 @@ export default function OverviewView() {
           </CardContent>
         </Card>
 
-        <Card size="sm">
-          <CardHeader>
-            <CardDescription className="flex items-center gap-1.5">
-              <Server className="size-4" />
+        <Card size="sm" className="col-span-2 gap-1.5 py-2.5 sm:col-span-1 sm:gap-3 sm:py-3">
+          <CardHeader className="flex flex-row items-center justify-between gap-2 sm:grid sm:items-start sm:gap-1">
+            <CardDescription className="flex shrink-0 items-center gap-1.5 text-xs sm:text-sm">
+              <Server className="size-3.5 sm:size-4" />
               Emby 服务
             </CardDescription>
-            <CardTitle className="text-lg">
-              {emby.data?.available ? `在线${emby.data.version ? ` v${emby.data.version}` : ''}` : emby.data?.configured ? '不可达' : '未配置'}
+            <CardTitle className="flex min-w-0 items-center gap-1.5 text-sm font-semibold sm:text-lg">
+              {emby.data?.available && (
+                <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-emerald-500 sm:size-2" />
+              )}
+              {!emby.data?.available && emby.data?.configured && (
+                <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-destructive sm:size-2" />
+              )}
+              <span className="truncate">
+                {emby.data?.available ? `在线${emby.data.version ? ` v${emby.data.version}` : ''}` : emby.data?.configured ? '不可达' : '未配置'}
+              </span>
             </CardTitle>
           </CardHeader>
           <CardContent>
@@ -185,13 +219,13 @@ export default function OverviewView() {
           </CardContent>
         </Card>
 
-        <Card size="sm">
-          <CardHeader>
-            <CardDescription className="flex items-center gap-1.5">
-              <Play className="size-4" />
+        <Card size="sm" className="gap-1.5 py-2.5 sm:gap-3 sm:py-3">
+          <CardHeader className="gap-0.5 sm:gap-1">
+            <CardDescription className="flex items-center gap-1.5 text-xs sm:text-sm">
+              <Play className="size-3.5 sm:size-4" />
               活跃播放
             </CardDescription>
-            <CardTitle className="text-lg tabular-nums">{sessions.length} 会话</CardTitle>
+            <CardTitle className="text-base tabular-nums sm:text-lg">{sessions.length} 会话</CardTitle>
           </CardHeader>
           <CardContent>
             <p className="truncate text-xs text-muted-foreground">
@@ -200,17 +234,17 @@ export default function OverviewView() {
           </CardContent>
         </Card>
 
-        <Card size="sm">
-          <CardHeader>
-            <CardDescription className="flex items-center gap-1.5">
-              <Film className="size-4" />
+        <Card size="sm" className="gap-1.5 py-2.5 sm:gap-3 sm:py-3">
+          <CardHeader className="gap-0.5 sm:gap-1">
+            <CardDescription className="flex items-center gap-1.5 text-xs sm:text-sm">
+              <Film className="size-3.5 sm:size-4" />
               媒体索引
             </CardDescription>
-            <CardTitle className="text-lg tabular-nums">{st?.counts.media_files ?? data.media.length}</CardTitle>
+            <CardTitle className="text-base tabular-nums sm:text-lg">{st?.counts.media_files ?? data.media.length}</CardTitle>
           </CardHeader>
           <CardContent>
             <p className="truncate text-xs text-muted-foreground">
-              {lastRun ? `最近同步：新增 ${lastRun.created} · 更新 ${lastRun.updated}` : data.settings.strm_dir}
+              {lastRun ? `新增 ${lastRun.created} · 更新 ${lastRun.updated}` : data.settings.strm_dir}
             </p>
           </CardContent>
         </Card>
@@ -257,14 +291,14 @@ export default function OverviewView() {
         </Section>
       )}
 
-      <div className="grid gap-4 lg:grid-cols-2">
+      <div className="grid gap-3 sm:gap-4 lg:grid-cols-2">
         <Section id="overview-runtime" title="服务器资源" tip="展示 MiniSTRM 进程与宿主机/容器的实时资源数据，每 10 秒刷新。">
           {!st ? (
             <LinesSkeleton rows={3} />
           ) : (
-            <div className="flex flex-col gap-3">
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-                <div className="rounded-lg border p-3">
+            <div className="flex flex-col gap-2.5 sm:gap-3">
+              <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3 sm:gap-3">
+                <div className="rounded-lg border p-2.5 sm:p-3">
                   <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
                     <Cpu className="size-3.5" /> CPU / 协程
                   </div>
@@ -272,11 +306,11 @@ export default function OverviewView() {
                     {st.cpu_cores} 核 · {st.goroutines} 协程
                   </div>
                 </div>
-                <div className="rounded-lg border p-3">
+                <div className="rounded-lg border p-2.5 sm:p-3">
                   <div className="text-xs text-muted-foreground">运行时间</div>
                   <div className="mt-1 text-sm font-semibold tabular-nums">{formatUptime(st.uptime_seconds)}</div>
                 </div>
-                <div className="col-span-2 rounded-lg border p-3 sm:col-span-1">
+                <div className="col-span-2 rounded-lg border p-2.5 sm:col-span-1 sm:p-3">
                   <div className="text-xs text-muted-foreground">运行环境</div>
                   <div className="mt-1 truncate font-mono text-xs font-medium">
                     {st.go_version} · {st.os}/{st.arch}
@@ -284,7 +318,7 @@ export default function OverviewView() {
                 </div>
               </div>
 
-              <div className="rounded-lg border p-3">
+              <div className="rounded-lg border p-2.5 sm:p-3">
                 <div className="mb-1.5 flex items-center justify-between gap-2 text-xs">
                   <span className="font-medium">内存占用</span>
                   <span className="font-mono text-muted-foreground tabular-nums">
@@ -300,7 +334,7 @@ export default function OverviewView() {
               </div>
 
               {st.disks.map((d) => (
-                <div key={d.path} className="rounded-lg border p-3">
+                <div key={d.path} className="rounded-lg border p-2.5 sm:p-3">
                   <div className="mb-1.5 flex items-center justify-between gap-2 text-xs">
                     <span className="flex items-center gap-1.5 font-medium font-mono">
                       <HardDrive className="size-3.5 text-muted-foreground" />
@@ -327,32 +361,32 @@ export default function OverviewView() {
             </Button>
           }
         >
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-            <div className="rounded-lg border p-3">
+          <div className="grid grid-cols-3 gap-2 sm:gap-3">
+            <div className="rounded-lg border p-2.5 sm:p-3">
               <div className="text-xs text-muted-foreground">Emby 电影</div>
-              <div className="mt-1 text-lg font-semibold tabular-nums">{counts?.MovieCount ?? '—'}</div>
+              <div className="mt-1 text-base font-semibold tabular-nums sm:text-lg">{counts?.MovieCount ?? '—'}</div>
             </div>
-            <div className="rounded-lg border p-3">
+            <div className="rounded-lg border p-2.5 sm:p-3">
               <div className="text-xs text-muted-foreground">Emby 剧集</div>
-              <div className="mt-1 text-lg font-semibold tabular-nums">{counts?.SeriesCount ?? '—'}</div>
+              <div className="mt-1 text-base font-semibold tabular-nums sm:text-lg">{counts?.SeriesCount ?? '—'}</div>
             </div>
-            <div className="rounded-lg border p-3">
+            <div className="rounded-lg border p-2.5 sm:p-3">
               <div className="text-xs text-muted-foreground">Emby 单集</div>
-              <div className="mt-1 text-lg font-semibold tabular-nums">{counts?.EpisodeCount ?? '—'}</div>
+              <div className="mt-1 text-base font-semibold tabular-nums sm:text-lg">{counts?.EpisodeCount ?? '—'}</div>
             </div>
-            <div className="rounded-lg border p-3">
+            <div className="rounded-lg border p-2.5 sm:p-3">
               <div className="flex items-center gap-1 text-xs text-muted-foreground">
                 <Database className="size-3" /> 上传规则
               </div>
-              <div className="mt-1 text-lg font-semibold tabular-nums">{st?.counts.upload_rules ?? '—'}</div>
+              <div className="mt-1 text-base font-semibold tabular-nums sm:text-lg">{st?.counts.upload_rules ?? '—'}</div>
             </div>
-            <div className="rounded-lg border p-3">
+            <div className="rounded-lg border p-2.5 sm:p-3">
               <div className="text-xs text-muted-foreground">STRM 规则</div>
-              <div className="mt-1 text-lg font-semibold tabular-nums">{st?.counts.strm_rules ?? '—'}</div>
+              <div className="mt-1 text-base font-semibold tabular-nums sm:text-lg">{st?.counts.strm_rules ?? '—'}</div>
             </div>
-            <div className="rounded-lg border p-3">
+            <div className="rounded-lg border p-2.5 sm:p-3">
               <div className="text-xs text-muted-foreground">启用账号</div>
-              <div className="mt-1 text-lg font-semibold tabular-nums">{st?.counts.accounts ?? data.accounts.length}</div>
+              <div className="mt-1 text-base font-semibold tabular-nums sm:text-lg">{st?.counts.accounts ?? data.accounts.length}</div>
             </div>
           </div>
 
@@ -405,7 +439,7 @@ export default function OverviewView() {
         </Section>
       </div>
 
-      <div className="grid gap-4 lg:grid-cols-2">
+      <div className="grid gap-3 sm:gap-4 lg:grid-cols-2">
         <Section
           id="overview-runs"
           title="最近同步任务"

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -88,7 +89,8 @@ func TestRedirectAndProxyRecoveryFlow(t *testing.T) {
 	pb := playback.NewService(cfg, db, factory, nil)
 	sy := syncsvc.NewService(cfg, db, lc, factory, nil)
 	up := upload.NewService(cfg, db, lc, factory, nil)
-	srv, err := NewServer(cfg, db, observability.NewLiveLogBuffer(100), nil, pb, sy, up, pan115.NewQRLoginManager(nil, panSrv.URL))
+	logs := observability.NewLiveLogBuffer(100)
+	srv, err := NewServer(cfg, db, logs, observability.NewLogger(io.Discard, logs, slog.LevelInfo), pb, sy, up, pan115.NewQRLoginManager(nil, panSrv.URL))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -100,6 +102,24 @@ func TestRedirectAndProxyRecoveryFlow(t *testing.T) {
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusFound || rec.Header().Get("Location") != cdnSrv.URL+"/stream" {
 		t.Fatalf("expected 302 to CDN, got status=%d loc=%q", rec.Code, rec.Header().Get("Location"))
+	}
+	entries := logs.After(0)
+	if len(entries) == 0 || !strings.Contains(entries[len(entries)-1].Message, "file=Film.mkv") {
+		t.Fatalf("expected 302 log with file=Film.mkv, got %+v", entries)
+	}
+	lastSeq := entries[len(entries)-1].ID
+
+	// 1b. Redirect without filename segment falls back to media_files.source_name in log
+	reqNoName := httptest.NewRequest(http.MethodGet, "/redirect/p/pc1", nil)
+	reqNoName.Header.Set("User-Agent", "Infuse/8")
+	recNoName := httptest.NewRecorder()
+	srv.ServeHTTP(recNoName, reqNoName)
+	if recNoName.Code != http.StatusFound {
+		t.Fatalf("expected 302 without filename segment, got status=%d", recNoName.Code)
+	}
+	entriesNoName := logs.After(lastSeq)
+	if len(entriesNoName) == 0 || !strings.Contains(entriesNoName[len(entriesNoName)-1].Message, "file=Film.mkv") {
+		t.Fatalf("expected 302 log fallback with file=Film.mkv, got %+v", entriesNoName)
 	}
 
 	// 2. Proxy mode with extra CDN header: explicit refresh forces re-resolve; first hit returns 403 -> automatic refresh -> 206 partial content

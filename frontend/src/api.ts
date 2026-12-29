@@ -20,6 +20,20 @@ export interface AccountItem {
   updated_at?: string;
 }
 
+export type AccountCredentialStatus = 'valid' | 'invalid' | 'unconfigured' | 'unknown';
+
+export interface AccountHealthItem {
+  id: number;
+  has_cookie: boolean;
+  has_open: boolean;
+  cookie_status: AccountCredentialStatus;
+  cookie_message?: string;
+  open_status: AccountCredentialStatus;
+  open_message?: string;
+  open_expires_at?: number;
+  checked_at: string;
+}
+
 export interface EmbyBinding {
   emby_user_id: string;
   account_id: number;
@@ -438,6 +452,8 @@ export const api = {
   bootstrap: () => request<BootstrapData>('/api/bootstrap'),
   embyStatus: () => request<EmbyStatus>('/api/emby/status'),
   accounts: () => request<{ items: AccountItem[] }>('/api/accounts'),
+  accountsHealth: (refresh = false) =>
+    request<{ items: AccountHealthItem[] }>(`/api/accounts/health${refresh ? '?refresh=1' : ''}`),
   createAccount: (body: {
     name: string;
     client_type: string;

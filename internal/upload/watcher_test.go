@@ -356,3 +356,125 @@ VALUES(0,'115',?,'/',?,?,?,?,?,?)`,
 		t.Fatalf("unexpected total stats: %+v", st)
 	}
 }
+
+func TestDeleteLocalRemovesEmptyMovieAndShowFolders(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	watchDir := filepath.Join(tmp, "watch")
+	strmDir := filepath.Join(tmp, "media")
+	tvCategory := filepath.Join(watchDir, "tv")
+	movieCategory := filepath.Join(watchDir, "movie")
+	showDir := filepath.Join(tvCategory, "MyShow (2026)")
+	seasonDir := filepath.Join(showDir, "Season 1")
+	spDir := filepath.Join(tvCategory, "MyOVA (2026)", "SPs")
+	movieDir := filepath.Join(movieCategory, "MyMovie (2026)")
+	for _, d := range []string{seasonDir, spDir, movieDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ep1 := filepath.Join(seasonDir, "MyShow.S01E01.mkv")
+	ep2 := filepath.Join(seasonDir, "MyShow.S01E02.mkv")
+	ova := filepath.Join(spDir, "MyOVA.SP01.mkv")
+	movie := filepath.Join(movieDir, "MyMovie.mkv")
+	for _, f := range []string{ep1, ep2, ova, movie} {
+		if err := os.WriteFile(f, []byte("video-"+filepath.Base(f)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	db, err := database.Open(filepath.Join(tmp, "ministrm.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Initialize(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := database.UTCNow()
+	if _, err := db.Exec(ctx,
+		`INSERT INTO accounts(name, client_type, cookie_path, role, enabled, created_at, updated_at) VALUES('Main','web','UID=1_A_1','main',1,?,?)`,
+		now, now,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/files":
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": true, "count": 0, "data": []any{}})
+		case "/files/add":
+			_ = r.ParseForm()
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": true, "cid": "cid_" + r.FormValue("cname")})
+		case "/4.0/initupload.php":
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": 2, "fileid": "f_1", "pickcode": "pc_1"})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.Config{
+		STRMDir:              strmDir,
+		STRMBaseURL:          "http://127.0.0.1:8090",
+		UploadChunkSize:      1024 * 1024,
+		UploadStableDuration: 50 * time.Millisecond,
+	}
+	lc := lifecycle.NewService(cfg, db)
+	svc := NewService(cfg, db, lc, func(cookie string) *pan115.Client {
+		return pan115.NewClient(cookie, pan115.WithEndpoints(pan115.Endpoints{WebAPI: srv.URL, UplbAPI: srv.URL}))
+	}, nil)
+	rule := config.WatchRule{
+		LocalDir:    watchDir,
+		RemotePath:  "/CloudMedia",
+		DeleteLocal: true,
+		IncludeExts: config.DefaultVideoExts,
+	}
+
+	// Upload first episode: Season 1 and show folder must remain while ep2 is still present.
+	if _, err := svc.ProcessFile(ctx, rule, ep1); err != nil {
+		t.Fatalf("ProcessFile ep1: %v", err)
+	}
+	if _, err := os.Stat(seasonDir); err != nil {
+		t.Fatalf("seasonDir should still exist before ep2 uploads: %v", err)
+	}
+
+	// Upload second episode: Season 1 and MyShow (2026) removed, tv category preserved.
+	if _, err := svc.ProcessFile(ctx, rule, ep2); err != nil {
+		t.Fatalf("ProcessFile ep2: %v", err)
+	}
+	if _, err := os.Stat(seasonDir); !os.IsNotExist(err) {
+		t.Fatalf("expected seasonDir removed, got err=%v", err)
+	}
+	if _, err := os.Stat(showDir); !os.IsNotExist(err) {
+		t.Fatalf("expected showDir removed, got err=%v", err)
+	}
+
+	// Upload SPs episode: SPs and MyOVA (2026) removed, tv category STILL preserved even when empty.
+	if _, err := svc.ProcessFile(ctx, rule, ova); err != nil {
+		t.Fatalf("ProcessFile ova: %v", err)
+	}
+	if _, err := os.Stat(spDir); !os.IsNotExist(err) {
+		t.Fatalf("expected spDir removed, got err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(tvCategory, "MyOVA (2026)")); !os.IsNotExist(err) {
+		t.Fatalf("expected MyOVA dir removed, got err=%v", err)
+	}
+	if _, err := os.Stat(tvCategory); err != nil {
+		t.Fatalf("tv category dir must be preserved: %v", err)
+	}
+
+	// Upload movie: movieDir removed, movie category dir and watchDir root must remain.
+	if _, err := svc.ProcessFile(ctx, rule, movie); err != nil {
+		t.Fatalf("ProcessFile movie: %v", err)
+	}
+	if _, err := os.Stat(movieDir); !os.IsNotExist(err) {
+		t.Fatalf("expected movieDir removed, got err=%v", err)
+	}
+	if _, err := os.Stat(movieCategory); err != nil {
+		t.Fatalf("movie category dir must be preserved: %v", err)
+	}
+	if _, err := os.Stat(watchDir); err != nil {
+		t.Fatalf("watchDir root must remain: %v", err)
+	}
+}

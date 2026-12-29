@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"ministrm/internal/cd2"
 	"ministrm/internal/config"
@@ -938,6 +939,16 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated
 		mappings := s.loadSetting(r, "emby_delete_mappings")
 		s.embyClient.SetConfig(s.cfg.EmbyUpstream, s.cfg.EmbyAPIKey, mappings)
 	}
+	if v, ok := body.Values["sync_enabled"].(bool); ok {
+		s.cfg.SyncEnabled = v
+	}
+	if v, ok := body.Values["sync_interval_seconds"].(float64); ok && int(v) > 0 {
+		s.cfg.SyncInterval = time.Duration(int(v)) * time.Second
+	} else if v, ok := body.Values["sync_interval_seconds"].(string); ok {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+			s.cfg.SyncInterval = time.Duration(n) * time.Second
+		}
+	}
 	if s.sync != nil {
 		rawExts := s.loadSetting(r, "video_extensions")
 		var minMB int64
@@ -945,6 +956,7 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated
 			minMB = n
 		}
 		s.sync.SetVideoFilter(rawExts, minMB)
+		s.sync.SetScheduleConfig(s.cfg.SyncEnabled, s.cfg.SyncInterval)
 	}
 	if s.lifecycle != nil {
 		s.lifecycle.SetRuntimeConfig(baseURL, strmDir, encoded)
@@ -974,6 +986,8 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated
 		"telegram_api_base_url":         s.cfg.TelegramAPIBaseURL,
 		"telegram_batch_seconds":        notify.ClampBatchSeconds(s.cfg.TelegramBatchSeconds),
 		"telegram_silent":               s.cfg.TelegramSilent,
+		"sync_enabled":                  s.cfg.SyncEnabled,
+		"sync_interval_seconds":         int(s.cfg.SyncInterval.Seconds()),
 	})
 }
 

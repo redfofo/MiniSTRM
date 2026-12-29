@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Plus, QrCode, ShieldCheck, Trash2 } from 'lucide-react';
+import { Plus, QrCode, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -9,8 +9,10 @@ import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Spinner } from '@/components/ui/spinner';
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group';
+import { cn } from '@/lib/utils';
 import { api, type AccountItem, type AuthStrategy, type QRStartResponse } from '../api';
 import { queryClient } from '../query';
+import { CredentialStatusBadge } from '../components/AccountAuthBadges';
 import { EmptyState, LinesSkeleton, Notice, PageHeading, Section, SettingRow } from '../components/common';
 
 const strategyOptions: { value: AuthStrategy; label: string; desc: string }[] = [
@@ -25,6 +27,11 @@ type AddTab = 'cookie-qr' | 'open-qr' | 'cookie-manual';
 export default function AccountsView() {
   const bootstrap = useQuery({ queryKey: ['bootstrap'], queryFn: api.bootstrap });
   const accountsQuery = useQuery({ queryKey: ['accounts'], queryFn: api.accounts });
+  const healthQuery = useQuery({
+    queryKey: ['accounts-health'],
+    queryFn: () => api.accountsHealth(false),
+    staleTime: 60_000,
+  });
   const bindingsQuery = useQuery({ queryKey: ['bindings'], queryFn: api.bindings });
 
   const [tab, setTab] = useState<AddTab>('cookie-qr');
@@ -69,8 +76,22 @@ export default function AccountsView() {
 
   function refreshAll() {
     void queryClient.invalidateQueries({ queryKey: ['accounts'] });
+    void queryClient.invalidateQueries({ queryKey: ['accounts-health'] });
     void queryClient.invalidateQueries({ queryKey: ['bootstrap'] });
     void queryClient.invalidateQueries({ queryKey: ['bindings'] });
+  }
+
+  async function recheckHealth() {
+    try {
+      await queryClient.fetchQuery({
+        queryKey: ['accounts-health'],
+        queryFn: () => api.accountsHealth(true),
+        staleTime: 0,
+      });
+      toast.success('已完成凭据有效性检测');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '凭据检测失败');
+    }
   }
 
   async function handleStrategyChange(account: AccountItem, next: AuthStrategy) {
@@ -197,28 +218,53 @@ export default function AccountsView() {
     <>
       <PageHeading title="115 账号与策略" />
 
-      <Section id="accounts-list" title="已接入账号" tip="同一账号可同时保存 Cookie 与 OpenAPI 凭据；缺少对应凭据的策略选项会被禁用。">
+      <Section
+        id="accounts-list"
+        title="已接入账号"
+        tip="同一账号可同时保存 Cookie 与 OpenAPI 凭据；缺少对应凭据的策略选项会被禁用。"
+        action={
+          <Button
+            variant="outline"
+            size="sm"
+            disabled={healthQuery.isFetching}
+            onClick={() => void recheckHealth()}
+          >
+            <RefreshCw className={cn(healthQuery.isFetching && 'animate-spin')} />
+            检测状态
+          </Button>
+        }
+      >
         {accountsQuery.isLoading ? (
           <LinesSkeleton rows={3} />
         ) : accounts.length === 0 ? (
           <EmptyState description="尚未添加任何 115 账号，请在下方扫码或手动录入 Cookie。" />
         ) : (
           <div className="flex flex-col gap-3">
-            {accounts.map((acc) => (
+            {accounts.map((acc) => {
+              const health = healthQuery.data?.items.find((h) => h.id === acc.id);
+              return (
               <SettingRow
                 key={acc.id}
                 label={
-                  <div className="flex flex-wrap items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <span>{acc.name}</span>
                     <Badge variant={acc.role === 'main' ? 'default' : 'secondary'}>
                       {acc.role === 'main' ? '主账号' : '子账号'}
                     </Badge>
-                    <Badge variant={acc.has_cookie ? 'outline' : 'secondary'} className={!acc.has_cookie ? 'opacity-50' : ''}>
-                      Cookie {acc.has_cookie ? '✓' : '未配置'}
-                    </Badge>
-                    <Badge variant={acc.has_open ? 'outline' : 'secondary'} className={!acc.has_open ? 'opacity-50' : ''}>
-                      OpenAPI {acc.has_open ? '✓' : '未配置'}
-                    </Badge>
+                    <CredentialStatusBadge
+                      label="Cookie"
+                      configured={acc.has_cookie}
+                      status={health?.cookie_status}
+                      loading={healthQuery.isLoading || healthQuery.isFetching}
+                      message={health?.cookie_message}
+                    />
+                    <CredentialStatusBadge
+                      label="OpenAPI"
+                      configured={acc.has_open}
+                      status={health?.open_status}
+                      loading={healthQuery.isLoading || healthQuery.isFetching}
+                      message={health?.open_message}
+                    />
                   </div>
                 }
                 help={`ID #${acc.id} · 客户端 ${acc.client_type} · 临时目录 ${acc.temp_folder_path}`}
@@ -247,7 +293,8 @@ export default function AccountsView() {
                   </SelectContent>
                 </Select>
               </SettingRow>
-            ))}
+              );
+            })}
           </div>
         )}
       </Section>

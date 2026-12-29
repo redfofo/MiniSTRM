@@ -33,6 +33,7 @@ func (e *PlaybackError) Error() string { return e.Message }
 type Delivery struct {
 	PickCode string
 	FilePath string
+	FileName string
 	Context  PlaybackRequestContext
 	Link     pan115.DownloadLink
 	Target   playbackTarget
@@ -307,6 +308,7 @@ func (s *Service) DecideDelivery(ctx context.Context, pickCode, filePath string,
 		delivery := Delivery{
 			PickCode: pickCode,
 			FilePath: filePath,
+			FileName: source.Name,
 			Context:  pctx,
 			Link:     link,
 			Target:   target,

@@ -83,6 +83,44 @@ func (c *Client) AccountSummary(ctx context.Context) (AccountSummary, error) {
 	return summary, nil
 }
 
+// CheckAuth probes whether this client's single credential (Cookie or Open API) is currently valid.
+// It intentionally does not invoke fallback clients so each credential can be verified independently.
+func (c *Client) CheckAuth(ctx context.Context) error {
+	if c == nil {
+		return errors.New("115 client not configured")
+	}
+	_, _, err := c.listFolderOnce(ctx, "0", 0, 1)
+	return err
+}
+
+// IsAuthError reports whether err indicates an invalid, expired, or revoked 115 credential
+// rather than a transient network issue or rate limit.
+func IsAuthError(err error) bool {
+	if err == nil || isRateLimitError(err) {
+		return false
+	}
+	var httpErr *HTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr.Code == http.StatusUnauthorized || httpErr.Code == http.StatusForbidden
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
+		if apiErr.Code == 99 || apiErr.Code == 990009 {
+			return true
+		}
+		if apiErr.Code >= 40140100 && apiErr.Code <= 40140199 {
+			return true
+		}
+	}
+	msg := strings.ToLower(err.Error())
+	for _, kw := range []string{"重新登录", "未登录", "请登录", "已失效", "已过期", "token", "unauthorized", "invalid_grant", "cookie"} {
+		if strings.Contains(msg, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 // isRateLimitError reports whether err indicates 115 request throttling (HTTP 405/429/503 or API 770004).
 func isRateLimitError(err error) bool {
 	if err == nil {

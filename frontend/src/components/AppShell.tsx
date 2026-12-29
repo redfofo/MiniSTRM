@@ -117,7 +117,7 @@ function AccountMenu() {
     queryFn: api.bootstrap,
     staleTime: 60_000,
   });
-  const version = bootstrap.data?.version || '0.1.2';
+  const version = bootstrap.data?.version || '0.1.3';
   const initial = (username || 'A').slice(0, 1).toUpperCase();
 
   async function signOut() {
@@ -331,7 +331,7 @@ export function AppShell() {
           <main
             id="main-content"
             tabIndex={-1}
-            className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-6 px-4 pt-5 pb-[calc(1.5rem+var(--bottom-nav-height))] outline-none sm:px-6"
+            className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-4 px-3 pt-4 pb-[calc(1rem+var(--bottom-nav-height))] outline-none sm:gap-6 sm:px-6 sm:pt-5 sm:pb-[calc(1.5rem+var(--bottom-nav-height))]"
           >
             {mustChange && (
               <Notice tone="warning" title="你正在使用首次启动生成的随机密码，请尽快前往系统设置修改。">
