@@ -145,6 +145,13 @@ func NewClient(baseURL, apiToken string) (*Client, error) {
 	}, nil
 }
 
+// CloseIdleConnections releases idle HTTP/2 connections held by this client.
+func (c *Client) CloseIdleConnections() {
+	if c != nil && c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
+}
+
 // GetSystemInfo verifies connectivity and login state against CloudDrive2.
 func (c *Client) GetSystemInfo(ctx context.Context) (SystemInfo, error) {
 	raw, err := c.unaryCall(ctx, "GetSystemInfo", nil)
@@ -349,6 +356,10 @@ func (c *Client) UploadFile(ctx context.Context, localPath, remoteDir, fileName 
 			report("uploading", done)
 		})
 		if err != nil {
+			// Best-effort handle cleanup so CloudDrive2 does not leak an open write handle.
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			_ = c.CloseFile(cleanupCtx, handle, false)
+			cancel()
 			return UploadResult{}, fmt.Errorf("CloudDrive2 WriteToFileStream(%s) 失败: %w", fullRemote, err)
 		}
 		bytesWritten = written
@@ -424,6 +435,11 @@ func (c *Client) streamFileChunks(
 		return 0, readHTTPError(resp)
 	}
 	msg, rerr := readSingleMessage(resp.Body)
+	if rerr != nil {
+		_ = pr.CloseWithError(rerr)
+	} else {
+		_ = pr.Close()
+	}
 	writeErr := <-errCh
 	if rerr != nil {
 		if statusErr := checkGRPCStatus(resp); statusErr != nil {
@@ -451,6 +467,11 @@ func (c *Client) streamFileChunks(
 }
 
 func (c *Client) unaryCall(ctx context.Context, method string, payload []byte) ([]byte, error) {
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 45*time.Second)
+		defer cancel()
+	}
 	resp, err := c.doGRPC(ctx, method, bytes.NewReader(frameMessage(payload)))
 	if err != nil {
 		return nil, err

@@ -246,12 +246,12 @@ func (n *Notifier) ReportCredentialState(accountID int64, accountName, credentia
 		n.mu.Unlock()
 		return
 	}
-	n.credInvalidState[key] = true
-	n.mu.Unlock()
-
 	if !n.Enabled() {
+		n.mu.Unlock()
 		return
 	}
+	n.credInvalidState[key] = true
+	n.mu.Unlock()
 	ev := AccountAuthAlertEvent{
 		AccountID:   accountID,
 		AccountName: accountName,

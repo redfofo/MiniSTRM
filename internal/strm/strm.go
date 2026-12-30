@@ -91,14 +91,23 @@ func RenderPlaybackURL(template, baseURL, fileID, pickCode, filePath string, enc
 		normPath = "/" + normPath
 	}
 	rawName := filepath.Base(normPath)
+	if rawName == "." || rawName == "/" || rawName == "" {
+		rawName = "video.mkv"
+	}
 	encodedName := EncodeRFC3986Segment(rawName)
-	encodedPath := strings.ReplaceAll(url.QueryEscape(normPath), "+", "%20")
+	pathParts := strings.Split(normPath, "/")
+	for i, part := range pathParts {
+		if part != "" {
+			pathParts[i] = EncodeRFC3986Segment(part)
+		}
+	}
+	encodedPath := strings.Join(pathParts, "/")
 	base := strings.TrimRight(baseURL, "/")
 
 	replacer := strings.NewReplacer(
 		"{{redirect_base}}", base,
-		"{{pick_code}}", url.QueryEscape(pickCode),
-		"{{file_id}}", url.QueryEscape(fileID),
+		"{{pick_code}}", url.PathEscape(pickCode),
+		"{{file_id}}", url.PathEscape(fileID),
 		"{{filename}}", rawName,
 		"{{encoded_filename}}", encodedName,
 		"{{cloud_path}}", normPath,

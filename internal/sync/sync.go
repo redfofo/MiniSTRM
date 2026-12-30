@@ -435,8 +435,14 @@ func (s *Service) runScheduled(ctx context.Context) (RunResult, error) {
 	if account == nil {
 		return RunResult{}, nil
 	}
-	lifeRules, _ := s.loadEnabledLifeEventRules(ctx)
-	strmRules, _ := s.loadEnabledSTRMRules(ctx)
+	lifeRules, err := s.loadEnabledLifeEventRules(ctx)
+	if err != nil {
+		return RunResult{}, fmt.Errorf("加载生活事件监控规则失败: %w", err)
+	}
+	strmRules, err := s.loadEnabledSTRMRules(ctx)
+	if err != nil {
+		return RunResult{}, fmt.Errorf("加载 STRM 规则失败: %w", err)
+	}
 	if len(lifeRules) == 0 && len(strmRules) == 0 {
 		return RunResult{}, nil
 	}
@@ -692,8 +698,14 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 	sort.SliceStable(events, func(i, j int) bool {
 		return events[i].IsDelete() && !events[j].IsDelete()
 	})
-	lifeRules, _ := s.loadEnabledLifeEventRules(ctx)
-	strmRules, _ := s.loadEnabledSTRMRules(ctx)
+	lifeRules, err := s.loadEnabledLifeEventRules(ctx)
+	if err != nil {
+		return fmt.Errorf("加载生活事件监控规则失败: %w", err)
+	}
+	strmRules, err := s.loadEnabledSTRMRules(ctx)
+	if err != nil {
+		return fmt.Errorf("加载 STRM 规则失败: %w", err)
+	}
 	// Prefer explicit life-event watch directories; fall back to enabled STRM rules.
 	activeRules := lifeRules
 	if len(activeRules) == 0 {
@@ -808,6 +820,10 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 		// items moved outside all watched directories are deleted from local STRM storage and SQLite.
 		rule, matched := matchSTRMRule(*item, activeRules)
 		if !matched {
+			if strings.TrimSpace(item.Path) == "" && len(item.AncestorIDs) == 0 {
+				s.logger.Warn("生活事件缺少路径与祖先信息，已跳过越界清理以防误删", "file_id", item.FileID, "event", ev.EventName)
+				continue
+			}
 			delDirs := s.lookupMediaTreeDirs(ctx, account.ID, item.FileID)
 			n, derr := s.lifecycle.DeleteMediaTree(ctx, account.ID, item.FileID)
 			if derr != nil {

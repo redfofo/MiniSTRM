@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 	"unicode/utf16"
+	"unicode/utf8"
 )
 
 const (
@@ -463,19 +464,97 @@ func utf16Len(s string) int {
 	return n
 }
 
+// truncateUTF16 trims HTML text to at most maxUnits UTF-16 code units without breaking tags
+// or HTML entities, closing any still-open tags cleanly.
 func truncateUTF16(s string, maxUnits int) string {
 	if utf16Len(s) <= maxUnits {
 		return s
 	}
+	var out strings.Builder
+	var openTags []string
 	units := 0
-	var b strings.Builder
-	for _, r := range s {
-		rl := utf16.RuneLen(r)
-		if units+rl > maxUnits {
+	const ellipsis = "…"
+
+	closingCost := func() int {
+		n := utf16Len(ellipsis)
+		for _, tag := range openTags {
+			n += len(tag) + 3
+		}
+		return n
+	}
+
+	i := 0
+	for i < len(s) {
+		if s[i] == '<' {
+			end := strings.IndexByte(s[i:], '>')
+			if end < 0 {
+				break
+			}
+			tok := s[i : i+end+1]
+			isClose := strings.HasPrefix(tok, "</")
+			tagName := ""
+			if isClose {
+				tagName = strings.TrimSpace(tok[2 : len(tok)-1])
+			} else if !strings.HasSuffix(tok, "/>") {
+				inner := strings.TrimSpace(tok[1 : len(tok)-1])
+				if sp := strings.IndexAny(inner, " \t\r\n"); sp >= 0 {
+					tagName = inner[:sp]
+				} else {
+					tagName = inner
+				}
+			}
+			tokUnits := utf16Len(tok)
+			if isClose {
+				out.WriteString(tok)
+				units += tokUnits
+				if len(openTags) > 0 && strings.EqualFold(openTags[len(openTags)-1], tagName) {
+					openTags = openTags[:len(openTags)-1]
+				}
+				i += end + 1
+				continue
+			}
+			extraClose := 0
+			if tagName != "" {
+				extraClose = len(tagName) + 3
+			}
+			if units+tokUnits+closingCost()+extraClose > maxUnits {
+				break
+			}
+			out.WriteString(tok)
+			units += tokUnits
+			if tagName != "" {
+				openTags = append(openTags, tagName)
+			}
+			i += end + 1
+			continue
+		}
+		if s[i] == '&' {
+			if semi := strings.IndexByte(s[i:], ';'); semi > 0 && semi <= 12 {
+				ent := s[i : i+semi+1]
+				entUnits := utf16Len(ent)
+				if units+entUnits+closingCost() > maxUnits {
+					break
+				}
+				out.WriteString(ent)
+				units += entUnits
+				i += semi + 1
+				continue
+			}
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		ru := utf16.RuneLen(r)
+		if units+ru+closingCost() > maxUnits {
 			break
 		}
-		b.WriteRune(r)
-		units += rl
+		out.WriteRune(r)
+		units += ru
+		i += size
 	}
-	return b.String()
+	out.WriteString(ellipsis)
+	for j := len(openTags) - 1; j >= 0; j-- {
+		out.WriteString("</")
+		out.WriteString(openTags[j])
+		out.WriteByte('>')
+	}
+	return out.String()
 }

@@ -80,7 +80,7 @@ func (s *Server) handleListCloudFolders(w http.ResponseWriter, r *http.Request) 
 			accountID = n
 		}
 	}
-	if accountID == 0 {
+	if accountID == 0 && s.sync != nil {
 		if acc, err := s.sync.MainAccount(r.Context()); err == nil && acc != nil {
 			accountID = acc.ID
 		}
@@ -241,21 +241,39 @@ func (s *Server) handleTestCD2(w http.ResponseWriter, r *http.Request) {
 }
 
 type uploadRulePayload struct {
-	Name           string `json:"name"`
-	LocalDir       string `json:"local_dir"`
-	TargetType     string `json:"target_type"`
-	RemotePath     string `json:"remote_path"`
-	STRMDir        string `json:"strm_dir"`
-	DeleteLocal    bool   `json:"delete_local"`
-	GenerateSTRM   bool   `json:"generate_strm"`
-	IncludeExts    string `json:"include_exts"`
-	IgnorePatterns string `json:"ignore_patterns"`
-	Enabled        *bool  `json:"enabled"`
+	Name                 string `json:"name"`
+	LocalDir             string `json:"local_dir"`
+	TargetType           string `json:"target_type"`
+	RemotePath           string `json:"remote_path"`
+	STRMDir              string `json:"strm_dir"`
+	DeleteLocal          bool   `json:"delete_local"`
+	GenerateSTRM         bool   `json:"generate_strm"`
+	IncludeExts          string `json:"include_exts"`
+	IgnorePatterns       string `json:"ignore_patterns"`
+	DelayUploadEnabled   bool   `json:"delay_upload_enabled"`
+	DelayIntervalMinutes int    `json:"delay_interval_minutes"`
+	DelayMaxChecks       int    `json:"delay_max_checks"`
+	DelayFallbackPolicy  string `json:"delay_fallback_policy"`
+	Enabled              *bool  `json:"enabled"`
+}
+
+func normalizeUploadDelayParams(enabled bool, interval, maxChecks int, fallback string, targetType string) (bool, int, int, string) {
+	if config.NormalizeUploadTargetType(targetType) != "115" {
+		enabled = false
+	}
+	if interval <= 0 {
+		interval = 15
+	}
+	if maxChecks <= 0 {
+		maxChecks = 4
+	}
+	return enabled, interval, maxChecks, config.NormalizeDelayFallbackPolicy(fallback)
 }
 
 func (s *Server) handleListUploadRules(w http.ResponseWriter, r *http.Request) {
 	rows, err := s.db.Query(r.Context(), `
-SELECT id, name, local_dir, target_type, remote_path, strm_dir, delete_local, generate_strm, include_exts, ignore_patterns, enabled, created_at, updated_at
+SELECT id, name, local_dir, target_type, remote_path, strm_dir, delete_local, generate_strm, include_exts, ignore_patterns,
+       delay_upload_enabled, delay_interval_minutes, delay_max_checks, delay_fallback_policy, enabled, created_at, updated_at
 FROM upload_watch_rules ORDER BY id`)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
@@ -265,18 +283,36 @@ FROM upload_watch_rules ORDER BY id`)
 	items := make([]map[string]any, 0)
 	for rows.Next() {
 		var id int64
-		var name, localDir, targetType, remotePath, strmDir, exts, ignores, createdAt, updatedAt string
-		var del, gen, enabled int
-		if err := rows.Scan(&id, &name, &localDir, &targetType, &remotePath, &strmDir, &del, &gen, &exts, &ignores, &enabled, &createdAt, &updatedAt); err != nil {
+		var name, localDir, targetType, remotePath, strmDir, exts, ignores, fallback, createdAt, updatedAt string
+		var del, gen, delayEnabled, delayInterval, delayMaxChecks, enabled int
+		if err := rows.Scan(
+			&id, &name, &localDir, &targetType, &remotePath, &strmDir, &del, &gen, &exts, &ignores,
+			&delayEnabled, &delayInterval, &delayMaxChecks, &fallback, &enabled, &createdAt, &updatedAt,
+		); err != nil {
 			continue
+		}
+		if delayInterval <= 0 {
+			delayInterval = 15
+		}
+		if delayMaxChecks <= 0 {
+			delayMaxChecks = 4
 		}
 		items = append(items, map[string]any{
 			"id": id, "name": name, "local_dir": localDir,
-			"target_type": config.NormalizeUploadTargetType(targetType),
-			"remote_path": remotePath,
-			"strm_dir": strmDir, "delete_local": del != 0, "generate_strm": gen != 0,
-			"include_exts": exts, "ignore_patterns": ignores, "enabled": enabled != 0,
-			"created_at": createdAt, "updated_at": updatedAt,
+			"target_type":            config.NormalizeUploadTargetType(targetType),
+			"remote_path":            remotePath,
+			"strm_dir":               strmDir,
+			"delete_local":           del != 0,
+			"generate_strm":          gen != 0,
+			"include_exts":           exts,
+			"ignore_patterns":        ignores,
+			"delay_upload_enabled":   delayEnabled != 0,
+			"delay_interval_minutes": delayInterval,
+			"delay_max_checks":       delayMaxChecks,
+			"delay_fallback_policy":  config.NormalizeDelayFallbackPolicy(fallback),
+			"enabled":                enabled != 0,
+			"created_at":             createdAt,
+			"updated_at":             updatedAt,
 		})
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
@@ -299,16 +335,22 @@ func (s *Server) handleCreateUploadRule(w http.ResponseWriter, r *http.Request) 
 	if exts == "" {
 		exts = strings.Join(config.DefaultVideoExts, ",")
 	}
+	delayEnabled, delayInterval, delayMaxChecks, delayFallback := normalizeUploadDelayParams(
+		body.DelayUploadEnabled, body.DelayIntervalMinutes, body.DelayMaxChecks, body.DelayFallbackPolicy, targetType,
+	)
 	enabled := 1
 	if body.Enabled != nil && !*body.Enabled {
 		enabled = 0
 	}
 	now := database.UTCNow()
 	res, err := s.db.Exec(r.Context(), `
-INSERT INTO upload_watch_rules(name, local_dir, target_type, remote_path, strm_dir, delete_local, generate_strm, include_exts, ignore_patterns, enabled, created_at, updated_at)
-VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+INSERT INTO upload_watch_rules(
+    name, local_dir, target_type, remote_path, strm_dir, delete_local, generate_strm, include_exts, ignore_patterns,
+    delay_upload_enabled, delay_interval_minutes, delay_max_checks, delay_fallback_policy, enabled, created_at, updated_at
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		strings.TrimSpace(body.Name), localDir, targetType, remotePath, strings.TrimSpace(body.STRMDir),
 		boolToInt(body.DeleteLocal), boolToInt(body.GenerateSTRM), exts, strings.TrimSpace(body.IgnorePatterns),
+		boolToInt(delayEnabled), delayInterval, delayMaxChecks, delayFallback,
 		enabled, now, now,
 	)
 	if err != nil {
@@ -344,16 +386,21 @@ func (s *Server) handleUpdateUploadRule(w http.ResponseWriter, r *http.Request) 
 	if exts == "" {
 		exts = strings.Join(config.DefaultVideoExts, ",")
 	}
+	delayEnabled, delayInterval, delayMaxChecks, delayFallback := normalizeUploadDelayParams(
+		body.DelayUploadEnabled, body.DelayIntervalMinutes, body.DelayMaxChecks, body.DelayFallbackPolicy, targetType,
+	)
 	enabled := 1
 	if body.Enabled != nil && !*body.Enabled {
 		enabled = 0
 	}
 	res, err := s.db.Exec(r.Context(), `
 UPDATE upload_watch_rules
-SET name=?, local_dir=?, target_type=?, remote_path=?, strm_dir=?, delete_local=?, generate_strm=?, include_exts=?, ignore_patterns=?, enabled=?, updated_at=?
+SET name=?, local_dir=?, target_type=?, remote_path=?, strm_dir=?, delete_local=?, generate_strm=?, include_exts=?, ignore_patterns=?,
+    delay_upload_enabled=?, delay_interval_minutes=?, delay_max_checks=?, delay_fallback_policy=?, enabled=?, updated_at=?
 WHERE id=?`,
 		strings.TrimSpace(body.Name), localDir, targetType, remotePath, strings.TrimSpace(body.STRMDir),
 		boolToInt(body.DeleteLocal), boolToInt(body.GenerateSTRM), exts, strings.TrimSpace(body.IgnorePatterns),
+		boolToInt(delayEnabled), delayInterval, delayMaxChecks, delayFallback,
 		enabled, database.UTCNow(), id,
 	)
 	if err != nil {
@@ -376,8 +423,13 @@ func (s *Server) handleDeleteUploadRule(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "invalid rule id"})
 		return
 	}
-	if _, err := s.db.Exec(r.Context(), `DELETE FROM upload_watch_rules WHERE id=?`, id); err != nil {
+	res, err := s.db.Exec(r.Context(), `DELETE FROM upload_watch_rules WHERE id=?`, id)
+	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		writeJSON(w, http.StatusNotFound, map[string]any{"detail": "rule not found"})
 		return
 	}
 	if s.upload != nil {
@@ -506,8 +558,13 @@ func (s *Server) handleDeleteSTRMRule(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "invalid rule id"})
 		return
 	}
-	if _, err := s.db.Exec(r.Context(), `DELETE FROM strm_rules WHERE id=?`, id); err != nil {
+	res, err := s.db.Exec(r.Context(), `DELETE FROM strm_rules WHERE id=?`, id)
+	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		writeJSON(w, http.StatusNotFound, map[string]any{"detail": "rule not found"})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
@@ -648,8 +705,13 @@ func (s *Server) handleDeleteLifeEventRule(w http.ResponseWriter, r *http.Reques
 		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "invalid rule id"})
 		return
 	}
-	if _, err := s.db.Exec(r.Context(), `DELETE FROM life_event_rules WHERE id=?`, id); err != nil {
+	res, err := s.db.Exec(r.Context(), `DELETE FROM life_event_rules WHERE id=?`, id)
+	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
+		return
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		writeJSON(w, http.StatusNotFound, map[string]any{"detail": "rule not found"})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"success": true})
@@ -832,12 +894,21 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated
 		}
 	}
 	// Apply updated values to runtime config + lifecycle + Emby proxy/client immediately.
+	if v, ok := body.Values["emby_url"].(string); ok {
+		if err := s.applyEmbyUpstream(v); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"detail": err.Error()})
+			return
+		}
+	}
+	s.cfgMu.Lock()
 	baseURL := s.cfg.EffectiveSTRMBaseURL()
 	strmDir := s.cfg.STRMDir
 	encoded := s.cfg.STRMContentEncoded
+	s.cfgMu.Unlock()
 	if s.lifecycle != nil {
 		baseURL, strmDir, encoded = s.lifecycle.RuntimeConfig()
 	}
+	s.cfgMu.Lock()
 	if v, ok := body.Values["strm_base_url"].(string); ok && strings.TrimSpace(v) != "" {
 		baseURL = strings.TrimRight(strings.TrimSpace(v), "/")
 		s.cfg.STRMBaseURL = baseURL
@@ -849,12 +920,6 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated
 	if v, ok := body.Values["strm_content_encoded"].(bool); ok {
 		encoded = v
 		s.cfg.STRMContentEncoded = v
-	}
-	if v, ok := body.Values["emby_url"].(string); ok {
-		if err := s.applyEmbyUpstream(v); err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"detail": err.Error()})
-			return
-		}
 	}
 	if v, ok := body.Values["emby_api_key"].(string); ok && strings.TrimSpace(v) != "" {
 		s.cfg.EmbyAPIKey = strings.TrimSpace(v)
@@ -905,34 +970,36 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated
 		}
 		s.cfg.SystemProxy = trimmed
 	}
-	if s.notifier != nil {
-		s.notifier.SetConfig(notify.Config{
-			Enabled:      s.cfg.TelegramEnabled,
-			BotToken:     s.cfg.TelegramBotToken,
-			ChatID:       s.cfg.TelegramChatID,
-			ThreadID:     s.cfg.TelegramThreadID,
-			APIBaseURL:   s.cfg.TelegramAPIBaseURL,
-			BatchSeconds: s.cfg.TelegramBatchSeconds,
-			Silent:       s.cfg.TelegramSilent,
-		})
-		if proxyChanged {
-			if cli, err := outbound.NewClient(s.cfg, true); err == nil {
-				s.notifier.SetHTTPClient(cli)
-			}
-		}
-	}
-	if s.upload != nil {
-		s.upload.SetCD2Config(s.cfg.CD2APIURL, s.cfg.CD2APIToken, s.cfg.CD2UploadImmediately)
-	}
-	if s.embyClient != nil {
-		mappings := s.loadSetting(r, "emby_delete_mappings")
-		s.embyClient.SetConfig(s.cfg.EmbyUpstream, s.cfg.EmbyAPIKey, mappings)
-	}
 	if v, ok := body.Values["sync_enabled"].(bool); ok {
 		s.cfg.SyncEnabled = v
 	}
 	if v, ok := body.Values["sync_interval_seconds"].(float64); ok && int(v) > 0 {
 		s.cfg.SyncInterval = time.Duration(int(v)) * time.Second
+	}
+	cfgSnap := s.cfg
+	s.cfgMu.Unlock()
+	if s.notifier != nil {
+		s.notifier.SetConfig(notify.Config{
+			Enabled:      cfgSnap.TelegramEnabled,
+			BotToken:     cfgSnap.TelegramBotToken,
+			ChatID:       cfgSnap.TelegramChatID,
+			ThreadID:     cfgSnap.TelegramThreadID,
+			APIBaseURL:   cfgSnap.TelegramAPIBaseURL,
+			BatchSeconds: cfgSnap.TelegramBatchSeconds,
+			Silent:       cfgSnap.TelegramSilent,
+		})
+		if proxyChanged {
+			if cli, err := outbound.NewClient(cfgSnap, true); err == nil {
+				s.notifier.SetHTTPClient(cli)
+			}
+		}
+	}
+	if s.upload != nil {
+		s.upload.SetCD2Config(cfgSnap.CD2APIURL, cfgSnap.CD2APIToken, cfgSnap.CD2UploadImmediately)
+	}
+	if s.embyClient != nil {
+		mappings := s.loadSetting(r, "emby_delete_mappings")
+		s.embyClient.SetConfig(cfgSnap.EmbyUpstream, cfgSnap.EmbyAPIKey, mappings)
 	}
 	if s.sync != nil {
 		rawExts := s.loadSetting(r, "video_extensions")
@@ -942,7 +1009,7 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated
 		}
 		s.sync.SetVideoFilter(rawExts, minMB)
 		s.sync.SetSubtitleExtensions(s.loadSetting(r, "subtitle_extensions"))
-		s.sync.SetScheduleConfig(s.cfg.SyncEnabled, s.cfg.SyncInterval)
+		s.sync.SetScheduleConfig(cfgSnap.SyncEnabled, cfgSnap.SyncInterval)
 	}
 	if s.lifecycle != nil {
 		s.lifecycle.SetRuntimeConfig(baseURL, strmDir, encoded)
@@ -960,20 +1027,20 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated
 		"strm_dir":                strmDir,
 		"strm_content_encoded":    encoded,
 		"strm_url_template":       tpl,
-		"emby_url":                 s.cfg.EmbyUpstream,
-		"emby_api_key_configured":  s.cfg.EmbyAPIKey != "",
-		"cd2_api_url":                   s.cfg.CD2APIURL,
-		"cd2_api_token_configured":      s.cfg.CD2APIToken != "",
-		"cd2_upload_immediately":        s.cfg.CD2UploadImmediately,
-		"telegram_enabled":              s.cfg.TelegramEnabled,
-		"telegram_bot_token_configured": s.cfg.TelegramBotToken != "",
-		"telegram_chat_id":              s.cfg.TelegramChatID,
-		"telegram_thread_id":            s.cfg.TelegramThreadID,
-		"telegram_api_base_url":         s.cfg.TelegramAPIBaseURL,
-		"telegram_batch_seconds":        notify.ClampBatchSeconds(s.cfg.TelegramBatchSeconds),
-		"telegram_silent":               s.cfg.TelegramSilent,
-		"sync_enabled":                  s.cfg.SyncEnabled,
-		"sync_interval_seconds":         int(s.cfg.SyncInterval.Seconds()),
+		"emby_url":                      cfgSnap.EmbyUpstream,
+		"emby_api_key_configured":       cfgSnap.EmbyAPIKey != "",
+		"cd2_api_url":                   cfgSnap.CD2APIURL,
+		"cd2_api_token_configured":      cfgSnap.CD2APIToken != "",
+		"cd2_upload_immediately":        cfgSnap.CD2UploadImmediately,
+		"telegram_enabled":              cfgSnap.TelegramEnabled,
+		"telegram_bot_token_configured": cfgSnap.TelegramBotToken != "",
+		"telegram_chat_id":              cfgSnap.TelegramChatID,
+		"telegram_thread_id":            cfgSnap.TelegramThreadID,
+		"telegram_api_base_url":         cfgSnap.TelegramAPIBaseURL,
+		"telegram_batch_seconds":        notify.ClampBatchSeconds(cfgSnap.TelegramBatchSeconds),
+		"telegram_silent":               cfgSnap.TelegramSilent,
+		"sync_enabled":                  cfgSnap.SyncEnabled,
+		"sync_interval_seconds":         int(cfgSnap.SyncInterval.Seconds()),
 	})
 }
 

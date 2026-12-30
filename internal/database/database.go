@@ -4,8 +4,10 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
@@ -36,7 +38,14 @@ func Open(path string) (*DB, error) {
 	}
 	dsn := path
 	if path != ":memory:" {
-		dsn = fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(30000)", path)
+		u := url.URL{
+			Scheme:   "file",
+			Opaque:   url.PathEscape(filepath.ToSlash(path)),
+			RawQuery: "_pragma=journal_mode(WAL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(30000)",
+		}
+		// Keep path separators unescaped for SQLite file URIs while escaping ?, #, %, etc.
+		u.Opaque = strings.ReplaceAll(u.Opaque, "%2F", "/")
+		dsn = u.String()
 	}
 	sqlDB, err := sql.Open("sqlite", dsn)
 	if err != nil {
@@ -112,7 +121,31 @@ func (db *DB) Initialize(ctx context.Context) error {
 	if err := ensureColumn(ctx, db.sqlDB, "sync_runs", "subtitles", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return fmt.Errorf("migrate sync_runs.subtitles: %w", err)
 	}
-	if currentVersion == 0 {
+	if err := ensureColumn(ctx, db.sqlDB, "upload_watch_rules", "delay_upload_enabled", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("migrate upload_watch_rules.delay_upload_enabled: %w", err)
+	}
+	if err := ensureColumn(ctx, db.sqlDB, "upload_watch_rules", "delay_interval_minutes", "INTEGER NOT NULL DEFAULT 15"); err != nil {
+		return fmt.Errorf("migrate upload_watch_rules.delay_interval_minutes: %w", err)
+	}
+	if err := ensureColumn(ctx, db.sqlDB, "upload_watch_rules", "delay_max_checks", "INTEGER NOT NULL DEFAULT 4"); err != nil {
+		return fmt.Errorf("migrate upload_watch_rules.delay_max_checks: %w", err)
+	}
+	if err := ensureColumn(ctx, db.sqlDB, "upload_watch_rules", "delay_fallback_policy", "TEXT NOT NULL DEFAULT 'upload'"); err != nil {
+		return fmt.Errorf("migrate upload_watch_rules.delay_fallback_policy: %w", err)
+	}
+	if err := ensureColumn(ctx, db.sqlDB, "upload_jobs", "rapid_checks", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("migrate upload_jobs.rapid_checks: %w", err)
+	}
+	if err := ensureColumn(ctx, db.sqlDB, "upload_jobs", "delay_max_checks", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("migrate upload_jobs.delay_max_checks: %w", err)
+	}
+	if err := ensureColumn(ctx, db.sqlDB, "upload_jobs", "next_check_at", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return fmt.Errorf("migrate upload_jobs.next_check_at: %w", err)
+	}
+	if err := ensureColumn(ctx, db.sqlDB, "upload_jobs", "local_strm_path", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return fmt.Errorf("migrate upload_jobs.local_strm_path: %w", err)
+	}
+	if currentVersion < SchemaVersion {
 		if _, err := db.sqlDB.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d;", SchemaVersion)); err != nil {
 			return err
 		}
@@ -371,6 +404,10 @@ CREATE TABLE IF NOT EXISTS upload_jobs (
     oss_upload_id TEXT NOT NULL DEFAULT '',
     oss_bucket TEXT NOT NULL DEFAULT '',
     oss_object TEXT NOT NULL DEFAULT '',
+    rapid_checks INTEGER NOT NULL DEFAULT 0,
+    delay_max_checks INTEGER NOT NULL DEFAULT 0,
+    next_check_at TEXT NOT NULL DEFAULT '',
+    local_strm_path TEXT NOT NULL DEFAULT '',
     last_error TEXT NOT NULL DEFAULT '',
     completed_at TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
@@ -399,6 +436,10 @@ CREATE TABLE IF NOT EXISTS upload_watch_rules (
     generate_strm INTEGER NOT NULL DEFAULT 1,
     include_exts TEXT NOT NULL DEFAULT '',
     ignore_patterns TEXT NOT NULL DEFAULT '',
+    delay_upload_enabled INTEGER NOT NULL DEFAULT 0,
+    delay_interval_minutes INTEGER NOT NULL DEFAULT 15,
+    delay_max_checks INTEGER NOT NULL DEFAULT 4,
+    delay_fallback_policy TEXT NOT NULL DEFAULT 'upload',
     enabled INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL

@@ -50,14 +50,30 @@ func BuildContext(r *http.Request, trustedProxies string, defaultUA string) Play
 
 	if isTrustedPeer(peerIP, trustedProxies) {
 		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-			first := strings.TrimSpace(strings.Split(xff, ",")[0])
-			if first != "" {
-				clientIP = first
+			// Walk right-to-left skipping trusted proxies and loopback hops; use the first valid untrusted IP.
+			parts := strings.Split(xff, ",")
+			resolved := ""
+			for i := len(parts) - 1; i >= 0; i-- {
+				cand := strings.TrimSpace(parts[i])
+				addr, err := netip.ParseAddr(cand)
+				if err != nil {
+					continue
+				}
+				norm := addr.Unmap().String()
+				if !isTrustedPeer(norm, trustedProxies) {
+					resolved = norm
+					break
+				}
+			}
+			if resolved != "" {
+				clientIP = resolved
 				ipSource = "x-forwarded-for"
 			}
 		} else if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-			clientIP = xri
-			ipSource = "x-real-ip"
+			if addr, err := netip.ParseAddr(xri); err == nil {
+				clientIP = addr.Unmap().String()
+				ipSource = "x-real-ip"
+			}
 		}
 	}
 

@@ -29,26 +29,33 @@ import (
 // ErrAlreadyUploading is returned when a duplicate upload is attempted while the same file is already in flight.
 var ErrAlreadyUploading = errors.New("upload already in progress")
 
+// ErrDelayWaiting is returned when a delayed rapid-check job is not yet due for its next check.
+var ErrDelayWaiting = errors.New("upload delayed waiting for next rapid check")
+
 // Job represents one row in the upload_jobs table.
 type Job struct {
-	ID         int64  `json:"id"`
-	AccountID  int64  `json:"account_id"`
-	TargetType string `json:"target_type"`
-	LocalPath  string `json:"local_path"`
-	RemoteRoot string `json:"remote_root"`
-	RemotePath string `json:"remote_path"`
-	Size       int64  `json:"size"`
-	SHA1       string `json:"sha1"`
-	MTime      int64  `json:"mtime"`
-	State       string `json:"state"`
-	UploadMode  string `json:"upload_mode"` // "" | "rapid" | "upload"
-	Attempt     int    `json:"attempt"`
-	FileID      string `json:"file_id"`
-	PickCode    string `json:"pick_code"`
-	LastError   string `json:"last_error"`
-	CompletedAt string `json:"completed_at"`
-	CreatedAt   string `json:"created_at"`
-	UpdatedAt   string `json:"updated_at"`
+	ID             int64  `json:"id"`
+	AccountID      int64  `json:"account_id"`
+	TargetType     string `json:"target_type"`
+	LocalPath      string `json:"local_path"`
+	RemoteRoot     string `json:"remote_root"`
+	RemotePath     string `json:"remote_path"`
+	Size           int64  `json:"size"`
+	SHA1           string `json:"sha1"`
+	MTime          int64  `json:"mtime"`
+	State          string `json:"state"`
+	UploadMode     string `json:"upload_mode"` // "" | "rapid" | "upload"
+	Attempt        int    `json:"attempt"`
+	RapidChecks    int    `json:"rapid_checks"`
+	DelayMaxChecks int    `json:"delay_max_checks"`
+	NextCheckAt    string `json:"next_check_at"`
+	LocalSTRMPath  string `json:"local_strm_path"`
+	FileID         string `json:"file_id"`
+	PickCode       string `json:"pick_code"`
+	LastError      string `json:"last_error"`
+	CompletedAt    string `json:"completed_at"`
+	CreatedAt      string `json:"created_at"`
+	UpdatedAt      string `json:"updated_at"`
 }
 
 // UploadStats aggregates daily (server local timezone) and cumulative upload vs rapid-hit counts.
@@ -124,6 +131,8 @@ type Service struct {
 	cd2APIURL            string
 	cd2APIToken          string
 	cd2UploadImmediately bool
+	cd2Client            *cd2.Client
+	delayMinBytes        int64
 	queue                chan pendingCandidate
 	reloadCh             chan struct{}
 }
@@ -160,6 +169,7 @@ func NewService(
 		cd2APIURL:            strings.TrimRight(strings.TrimSpace(cfg.CD2APIURL), "/"),
 		cd2APIToken:          strings.TrimSpace(cfg.CD2APIToken),
 		cd2UploadImmediately: cfg.CD2UploadImmediately,
+		delayMinBytes:        config.DelayUploadMinBytes,
 		queue:                make(chan pendingCandidate, 256),
 		reloadCh:             make(chan struct{}, 1),
 	}
@@ -168,14 +178,35 @@ func NewService(
 // SetCD2Config hot-updates CloudDrive2 API connection settings for upload rules targeting "cd2".
 func (s *Service) SetCD2Config(apiURL, apiToken string, uploadImmediately bool) {
 	norm := strings.TrimRight(strings.TrimSpace(apiURL), "/")
+	tok := strings.TrimSpace(apiToken)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.cd2APIURL != norm || s.cd2APIToken != tok {
+		if s.cd2Client != nil {
+			s.cd2Client.CloseIdleConnections()
+			s.cd2Client = nil
+		}
+	}
 	if s.cd2APIURL != norm {
 		s.cd2FolderCache = make(map[string]struct{})
 	}
 	s.cd2APIURL = norm
-	s.cd2APIToken = strings.TrimSpace(apiToken)
+	s.cd2APIToken = tok
 	s.cd2UploadImmediately = uploadImmediately
+}
+
+func (s *Service) getCD2Client() (*cd2.Client, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cd2Client != nil {
+		return s.cd2Client, s.cd2UploadImmediately, nil
+	}
+	cli, err := cd2.NewClient(s.cd2APIURL, s.cd2APIToken)
+	if err != nil {
+		return nil, s.cd2UploadImmediately, err
+	}
+	s.cd2Client = cli
+	return cli, s.cd2UploadImmediately, nil
 }
 
 func (s *Service) cd2Config() (string, string, bool) {
@@ -204,6 +235,12 @@ func (s *Service) ActiveUploads() []ActiveUpload {
 	return out
 }
 
+func (s *Service) deleteActiveUpload(key string) {
+	s.mu.Lock()
+	delete(s.active, key)
+	s.mu.Unlock()
+}
+
 func (s *Service) setActiveUpload(key string, jobID int64, ruleName, targetType, initialPhase, localPath, remotePath string, total int64) {
 	now := time.Now()
 	if targetType == "" {
@@ -213,6 +250,11 @@ func (s *Service) setActiveUpload(key string, jobID int64, ruleName, targetType,
 		initialPhase = "hashing"
 	}
 	s.mu.Lock()
+	for k, st := range s.active {
+		if !st.doneAt.IsZero() && now.Sub(st.doneAt) > 15*time.Second {
+			delete(s.active, k)
+		}
+	}
 	s.active[key] = &activeUploadState{
 		ActiveUpload: ActiveUpload{
 			Key:        key,
@@ -339,7 +381,8 @@ func (s *Service) SetNotifier(n *notify.Notifier) {
 // LoadRulesFromDB refreshes active watch rules from SQLite.
 func (s *Service) LoadRulesFromDB(ctx context.Context) ([]config.WatchRule, error) {
 	rows, err := s.db.Query(ctx, `
-SELECT id, name, local_dir, target_type, remote_path, strm_dir, delete_local, generate_strm, include_exts, ignore_patterns, enabled
+SELECT id, name, local_dir, target_type, remote_path, strm_dir, delete_local, generate_strm, include_exts, ignore_patterns,
+       delay_upload_enabled, delay_interval_minutes, delay_max_checks, delay_fallback_policy, enabled
 FROM upload_watch_rules ORDER BY id`)
 	if err != nil {
 		return nil, err
@@ -348,14 +391,25 @@ FROM upload_watch_rules ORDER BY id`)
 	var loaded []config.WatchRule
 	for rows.Next() {
 		var r config.WatchRule
-		var del, gen, enabled int
+		var del, gen, delayEnabled, enabled int
 		var extsStr, ignoreStr string
-		if err := rows.Scan(&r.ID, &r.Name, &r.LocalDir, &r.TargetType, &r.RemotePath, &r.STRMDir, &del, &gen, &extsStr, &ignoreStr, &enabled); err != nil {
+		if err := rows.Scan(
+			&r.ID, &r.Name, &r.LocalDir, &r.TargetType, &r.RemotePath, &r.STRMDir, &del, &gen, &extsStr, &ignoreStr,
+			&delayEnabled, &r.DelayIntervalMinutes, &r.DelayMaxChecks, &r.DelayFallbackPolicy, &enabled,
+		); err != nil {
 			return nil, err
 		}
 		r.TargetType = config.NormalizeUploadTargetType(r.TargetType)
 		r.DeleteLocal = del != 0
 		r.GenerateSTRM = gen != 0
+		r.DelayUploadEnabled = delayEnabled != 0
+		if r.DelayIntervalMinutes <= 0 {
+			r.DelayIntervalMinutes = 15
+		}
+		if r.DelayMaxChecks <= 0 {
+			r.DelayMaxChecks = 4
+		}
+		r.DelayFallbackPolicy = config.NormalizeDelayFallbackPolicy(r.DelayFallbackPolicy)
 		r.Enabled = enabled != 0
 		r.IncludeExts = splitCSV(extsStr)
 		if len(r.IncludeExts) == 0 {
@@ -404,10 +458,48 @@ func splitCSV(raw string) []string {
 	return out
 }
 
+// recoverStuckUploading resets orphaned 'uploading' rows left behind by a crash or restart.
+func (s *Service) recoverStuckUploading(ctx context.Context) {
+	if s.db == nil {
+		return
+	}
+	now := database.UTCNow()
+	nowRFC := time.Now().UTC().Format(time.RFC3339)
+	// Delayed jobs that still have remaining rapid checks return to 'pending' and run on the next tick.
+	res1, err := s.db.Exec(ctx, `
+UPDATE upload_jobs
+SET state='pending', next_check_at=?, last_error='', updated_at=?
+WHERE state='uploading' AND target_type='115' AND delay_max_checks>0 AND rapid_checks<delay_max_checks`,
+		nowRFC, now,
+	)
+	if err != nil {
+		s.logger.Warn("恢复中断的延迟检测任务失败", "error", err)
+	} else if n, _ := res1.RowsAffected(); n > 0 {
+		s.logger.Info("已恢复中断的延迟秒传检测任务", "count", n)
+	}
+	// Other interrupted uploads become 'failed' so users can retry or clean them up (resume parts preserved).
+	res2, err := s.db.Exec(ctx, `
+UPDATE upload_jobs
+SET state='failed', next_check_at='', last_error='服务重启，任务中断，可手动重试', updated_at=?
+WHERE state='uploading'`,
+		now,
+	)
+	if err != nil {
+		s.logger.Warn("恢复中断的上传任务失败", "error", err)
+	} else if n, _ := res2.RowsAffected(); n > 0 {
+		s.logger.Info("已将中断的上传任务重置为失败状态", "count", n)
+	}
+}
+
+func (s *Service) persistCtx(parent context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(parent), 5*time.Second)
+}
+
 // Run starts fsnotify watchers, periodic polling fallback, stability evaluator, and upload workers.
 // It stays alive even with zero rules and reloads watches whenever ReloadRules is called.
 func (s *Service) Run(ctx context.Context) error {
 	_, _ = s.LoadRulesFromDB(ctx)
+	s.recoverStuckUploading(ctx)
 
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
@@ -446,8 +538,13 @@ func (s *Service) Run(ctx context.Context) error {
 	stableCheck := max(s.cfg.UploadStableDuration/2, 200*time.Millisecond)
 	pollTicker := time.NewTicker(pollInterval)
 	stableTicker := time.NewTicker(stableCheck)
+	delayTicker := time.NewTicker(15 * time.Second)
 	defer pollTicker.Stop()
 	defer stableTicker.Stop()
+	defer delayTicker.Stop()
+
+	// Resume any overdue delayed rapid-check jobs immediately on startup.
+	s.enqueueDueDelayed(ctx)
 
 	for {
 		select {
@@ -496,8 +593,10 @@ func (s *Service) Run(ctx context.Context) error {
 			for _, rule := range s.activeRules() {
 				s.scanRule(rule)
 			}
+		case <-delayTicker.C:
+			s.enqueueDueDelayed(ctx)
 		case <-stableTicker.C:
-			s.flushStable(time.Now())
+			s.flushStable(ctx, time.Now())
 		}
 	}
 }
@@ -509,7 +608,8 @@ func (s *Service) ListJobs(ctx context.Context, limit int) ([]Job, error) {
 	}
 	rows, err := s.db.Query(ctx, `
 SELECT id, account_id, target_type, local_path, remote_root, remote_path, size, sha1, mtime,
-       state, upload_mode, attempt, file_id, pick_code, last_error, completed_at, created_at, updated_at
+       state, upload_mode, attempt, rapid_checks, delay_max_checks, next_check_at, local_strm_path,
+       file_id, pick_code, last_error, completed_at, created_at, updated_at
 FROM upload_jobs ORDER BY updated_at DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
@@ -520,7 +620,8 @@ FROM upload_jobs ORDER BY updated_at DESC LIMIT ?`, limit)
 		var j Job
 		if err := rows.Scan(
 			&j.ID, &j.AccountID, &j.TargetType, &j.LocalPath, &j.RemoteRoot, &j.RemotePath, &j.Size, &j.SHA1, &j.MTime,
-			&j.State, &j.UploadMode, &j.Attempt, &j.FileID, &j.PickCode, &j.LastError, &j.CompletedAt, &j.CreatedAt, &j.UpdatedAt,
+			&j.State, &j.UploadMode, &j.Attempt, &j.RapidChecks, &j.DelayMaxChecks, &j.NextCheckAt, &j.LocalSTRMPath,
+			&j.FileID, &j.PickCode, &j.LastError, &j.CompletedAt, &j.CreatedAt, &j.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -607,8 +708,102 @@ func (s *Service) FindRuleForTarget(remoteRoot, targetType string) (config.Watch
 	return config.WatchRule{}, false
 }
 
+// FindRuleForJob locates the active watch rule for a job whose LocalDir contains localPath.
+func (s *Service) FindRuleForJob(localPath, remoteRoot, targetType string) (config.WatchRule, bool) {
+	norm := config.NormalizeCloudPath(remoteRoot)
+	wantType := config.NormalizeUploadTargetType(targetType)
+	absLocal, localErr := filepath.Abs(localPath)
+	if localErr != nil {
+		return config.WatchRule{}, false
+	}
+	for _, r := range s.activeRules() {
+		if config.NormalizeCloudPath(r.RemotePath) != norm || config.NormalizeUploadTargetType(r.TargetType) != wantType {
+			continue
+		}
+		if absRoot, err := filepath.Abs(r.LocalDir); err == nil {
+			if rel, err := filepath.Rel(absRoot, absLocal); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return r, true
+			}
+		}
+	}
+	return config.WatchRule{}, false
+}
+
+func (s *Service) shouldDelayRapidCheck(rule config.WatchRule, localPath string, size int64) bool {
+	if !rule.DelayUploadEnabled || config.NormalizeUploadTargetType(rule.TargetType) != "115" {
+		return false
+	}
+	minBytes := s.delayMinBytes
+	if minBytes <= 0 {
+		minBytes = config.DelayUploadMinBytes
+	}
+	if size <= minBytes {
+		return false
+	}
+	if lifecycle.IsSubtitleFile(localPath) {
+		return false
+	}
+	return true
+}
+
+func (s *Service) writeLocalPlaceholderSTRM(rule config.WatchRule, localPath, remotePath string) (string, error) {
+	if !rule.GenerateSTRM || s.lifecycle == nil || !isVideoFile(localPath) {
+		return "", nil
+	}
+	targetDir := rule.STRMDir
+	if strings.TrimSpace(targetDir) == "" {
+		_, targetDir, _ = s.lifecycle.RuntimeConfig()
+	}
+	stripPrefix := ""
+	if strings.TrimSpace(rule.STRMDir) != "" {
+		stripPrefix = rule.RemotePath
+	}
+	localRel := remotePath
+	if stripPrefix != "" && stripPrefix != "/" {
+		prefix := strings.TrimRight(config.NormalizeCloudPath(stripPrefix), "/")
+		if strings.HasPrefix(localRel, prefix+"/") {
+			localRel = strings.TrimPrefix(localRel, prefix+"/")
+		}
+	}
+	strmPath, err := strm.TargetSTRMPath(targetDir, localRel)
+	if err != nil {
+		return "", err
+	}
+	absLocal, err := filepath.Abs(localPath)
+	if err != nil {
+		absLocal = localPath
+	}
+	if err := strm.AtomicWrite(strmPath, absLocal); err != nil {
+		return "", err
+	}
+	if s.embyClient != nil {
+		go func() {
+			s.embyClient.RefreshDirectories(context.Background(), []string{targetDir})
+		}()
+	}
+	return strmPath, nil
+}
+
 // ProcessFile uploads one local file synchronously under rule (used by workers and tests).
+// When rule.DelayUploadEnabled is true for 115 files > 10MB, it performs rapid-check scheduling.
 func (s *Service) ProcessFile(ctx context.Context, rule config.WatchRule, localPath string) (pan115.UploadResult, error) {
+	return s.processFile(ctx, rule, localPath, false)
+}
+
+// ProcessFileNow skips delayed rapid-check scheduling and immediately runs normal 115 upload
+// (one rapid check inside UploadFile, then OSS multipart if not instant-hit).
+func (s *Service) ProcessFileNow(ctx context.Context, rule config.WatchRule, localPath string) (pan115.UploadResult, error) {
+	return s.processFile(ctx, rule, localPath, true)
+}
+
+// IsInFlight reports whether localPath currently has an upload or rapid-check running.
+func (s *Service) IsInFlight(localPath string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inFlightLocal[localPath] > 0
+}
+
+func (s *Service) processFile(ctx context.Context, rule config.WatchRule, localPath string, forceUploadNow bool) (pan115.UploadResult, error) {
 	info, err := os.Stat(localPath)
 	if err != nil {
 		return pan115.UploadResult{}, err
@@ -636,18 +831,44 @@ func (s *Service) ProcessFile(ctx context.Context, rule config.WatchRule, localP
 		return s.processFileCD2(ctx, rule, localPath, remoteRoot, remotePath, info)
 	}
 
-	// Skip files already uploaded with the same size and mtime.
-	var prevState string
+	// Inspect prior job state (completed, skipped, delayed pending, cached SHA1, resume state).
+	var prevState, prevTarget, prevSHA1, prevNextCheckAt, prevLocalSTRM string
 	var prevSize, prevMTime int64
+	var prevRapidChecks int
 	err = s.db.QueryRow(ctx,
-		`SELECT state, size, mtime FROM upload_jobs WHERE local_path=? AND remote_path=?`,
+		`SELECT state, target_type, size, mtime, sha1, rapid_checks, next_check_at, local_strm_path FROM upload_jobs WHERE local_path=? AND remote_path=?`,
 		localPath, remotePath,
-	).Scan(&prevState, &prevSize, &prevMTime)
-	if err == nil && prevState == "completed" && prevSize == info.Size() && prevMTime == info.ModTime().Unix() {
-		return pan115.UploadResult{Name: filepath.Base(localPath), Size: info.Size()}, nil
-	}
+	).Scan(&prevState, &prevTarget, &prevSize, &prevMTime, &prevSHA1, &prevRapidChecks, &prevNextCheckAt, &prevLocalSTRM)
+	hasPrev := err == nil
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return pan115.UploadResult{}, err
+	}
+	sameTarget := hasPrev && config.NormalizeUploadTargetType(prevTarget) == "115"
+	sameFile := sameTarget && prevSize == info.Size() && prevMTime == info.ModTime().Unix()
+	if sameFile && prevState == "completed" {
+		return pan115.UploadResult{Name: filepath.Base(localPath), Size: info.Size()}, nil
+	}
+	if !forceUploadNow && sameFile && prevState == "skipped" {
+		return pan115.UploadResult{Name: filepath.Base(localPath), Size: info.Size()}, nil
+	}
+	if !sameFile {
+		prevSHA1 = ""
+		prevRapidChecks = 0
+		prevNextCheckAt = ""
+		prevLocalSTRM = ""
+	}
+	if !forceUploadNow && sameFile && prevState == "pending" && prevNextCheckAt != "" {
+		if nextAt, perr := parseTimestamp(prevNextCheckAt); perr == nil && time.Now().Before(nextAt) {
+			return pan115.UploadResult{}, ErrDelayWaiting
+		}
+	}
+
+	useDelay := !forceUploadNow && s.shouldDelayRapidCheck(rule, localPath, info.Size())
+	maxChecks := max(rule.DelayMaxChecks, 1)
+	interval := time.Duration(max(rule.DelayIntervalMinutes, 1)) * time.Minute
+	fallbackPolicy := config.NormalizeDelayFallbackPolicy(rule.DelayFallbackPolicy)
+	if !useDelay {
+		maxChecks = 0
 	}
 
 	accountID, cookiePath, err := s.mainAccount(ctx)
@@ -656,20 +877,26 @@ func (s *Service) ProcessFile(ctx context.Context, rule config.WatchRule, localP
 	}
 	now := database.UTCNow()
 	_, err = s.db.Exec(ctx, `
-INSERT INTO upload_jobs(account_id, target_type, local_path, remote_root, remote_path, size, mtime, state, attempt, created_at, updated_at)
-VALUES(?,?,?,?,?,?,?,'uploading',1,?,?)
+INSERT INTO upload_jobs(account_id, target_type, local_path, remote_root, remote_path, size, mtime, state, attempt, rapid_checks, delay_max_checks, next_check_at, local_strm_path, created_at, updated_at)
+VALUES(?,?,?,?,?,?,?,'uploading',1,?,?,?, ?,?,?)
 ON CONFLICT(local_path, remote_path) DO UPDATE SET
     account_id=excluded.account_id,
     target_type='115',
     size=excluded.size,
     mtime=excluded.mtime,
+    sha1=CASE WHEN upload_jobs.size=excluded.size AND upload_jobs.mtime=excluded.mtime THEN upload_jobs.sha1 ELSE '' END,
     state='uploading',
     upload_mode='',
     completed_at='',
     attempt=upload_jobs.attempt+1,
+    rapid_checks=excluded.rapid_checks,
+    delay_max_checks=excluded.delay_max_checks,
+    next_check_at='',
+    local_strm_path=excluded.local_strm_path,
     last_error='',
     updated_at=excluded.updated_at`,
-		accountID, "115", localPath, remoteRoot, remotePath, info.Size(), info.ModTime().Unix(), now, now,
+		accountID, "115", localPath, remoteRoot, remotePath, info.Size(), info.ModTime().Unix(),
+		prevRapidChecks, maxChecks, "", prevLocalSTRM, now, now,
 	)
 	if err != nil {
 		return pan115.UploadResult{}, err
@@ -697,7 +924,7 @@ ON CONFLICT(local_path, remote_path) DO UPDATE SET
 		return pan115.UploadResult{}, err
 	}
 	var resume *pan115.UploadResumeState
-	if prevUploadID != "" && prevBucket != "" && prevObject != "" && prevSize == info.Size() && prevMTime == info.ModTime().Unix() {
+	if prevUploadID != "" && prevBucket != "" && prevObject != "" && sameFile {
 		parts := make(map[int]string)
 		if rows, rerr := s.db.Query(ctx, `SELECT part_number, etag FROM upload_parts WHERE job_id=?`, jobID); rerr == nil {
 			for rows.Next() {
@@ -718,28 +945,148 @@ ON CONFLICT(local_path, remote_path) DO UPDATE SET
 	}
 
 	activeKey := localPath + "->" + remotePath
-	s.setActiveUpload(activeKey, jobID, rule.Name, "115", "hashing", localPath, remotePath, info.Size())
+	initialPhase := "hashing"
+	if prevSHA1 != "" {
+		initialPhase = "checking"
+	}
+	s.setActiveUpload(activeKey, jobID, rule.Name, "115", initialPhase, localPath, remotePath, info.Size())
 
-	res, err := client.UploadFile(ctx, localPath, parentID, filepath.Base(localPath), pan115.UploadOptions{
-		ChunkSize: s.cfg.UploadChunkSize,
-		Resume:    resume,
-		OnPhase: func(phase string, done, total int64) {
-			s.updateActiveUpload(activeKey, phase, done, total, phase == "rapid_hit", "")
-		},
-		OnMultipartInit: func(uploadID, bucket, object string) {
-			_, _ = s.db.Exec(ctx,
-				`UPDATE upload_jobs SET oss_upload_id=?, oss_bucket=?, oss_object=?, updated_at=? WHERE id=?`,
-				uploadID, bucket, object, database.UTCNow(), jobID,
-			)
-		},
-		OnPartDone: func(partNumber int, etag string, size int64) {
-			_, _ = s.db.Exec(ctx,
-				`INSERT INTO upload_parts(job_id, part_number, etag, size) VALUES(?,?,?,?)
+	knownSHA1 := prevSHA1
+	checksDone := prevRapidChecks
+	localSTRMPath := prevLocalSTRM
+	var res pan115.UploadResult
+
+	if useDelay {
+		// On the final check when fallback is "upload", skip RapidCheckOnly to avoid calling initupload.php twice.
+		doRapidCheck := checksDone < maxChecks && !(checksDone+1 >= maxChecks && fallbackPolicy == "upload")
+		if doRapidCheck {
+			res, err = client.UploadFile(ctx, localPath, parentID, filepath.Base(localPath), pan115.UploadOptions{
+				ChunkSize:      s.cfg.UploadChunkSize,
+				KnownSHA1:      knownSHA1,
+				RapidCheckOnly: true,
+				OnPhase: func(phase string, done, total int64) {
+					s.updateActiveUpload(activeKey, phase, done, total, phase == "rapid_hit", "")
+				},
+			})
+			if res.SHA1 != "" {
+				knownSHA1 = res.SHA1
+			}
+			if errors.Is(err, pan115.ErrRapidMiss) {
+				checksDone++
+				if checksDone < maxChecks {
+					if localSTRMPath == "" && rule.GenerateSTRM && s.lifecycle != nil && isVideoFile(localPath) {
+						if sp, serr := s.writeLocalPlaceholderSTRM(rule, localPath, remotePath); serr != nil {
+							s.logger.Warn("首次秒传未命中，生成本地路径 STRM 失败", "local", localPath, "error", serr)
+						} else if sp != "" {
+							localSTRMPath = sp
+							s.logger.Info("首次秒传未命中，已生成本地路径 STRM 并进入延迟检测",
+								"local", localPath, "strm", sp, "check", fmt.Sprintf("%d/%d", checksDone, maxChecks))
+						}
+					}
+					nextAt := time.Now().UTC().Add(interval).Format(time.RFC3339)
+					_, _ = s.db.Exec(ctx, `
+UPDATE upload_jobs SET state='pending', sha1=?, rapid_checks=?, delay_max_checks=?, next_check_at=?, local_strm_path=?, last_error='', updated_at=?
+WHERE id=?`,
+						knownSHA1, checksDone, maxChecks, nextAt, localSTRMPath, database.UTCNow(), jobID,
+					)
+					s.deleteActiveUpload(activeKey)
+					s.logger.Info("秒传未命中，等待下次间隔检测",
+						"file", filepath.Base(localPath),
+						"checks", fmt.Sprintf("%d/%d", checksDone, maxChecks),
+						"next_check_at", nextAt,
+					)
+					return pan115.UploadResult{Name: filepath.Base(localPath), Size: info.Size(), SHA1: knownSHA1}, nil
+				}
+				// Reached maxChecks — execute configured fallback policy below.
+				err = nil
+				if fallbackPolicy != "upload" {
+					if localSTRMPath == "" && rule.GenerateSTRM && s.lifecycle != nil && isVideoFile(localPath) {
+						if sp, serr := s.writeLocalPlaceholderSTRM(rule, localPath, remotePath); serr == nil && sp != "" {
+							localSTRMPath = sp
+						}
+					}
+					if fallbackPolicy == "skip" {
+						msg := fmt.Sprintf("秒传检测已达上限（%d 次），未命中，按兜底策略跳过上传并保留本地文件", maxChecks)
+						_, _ = s.db.Exec(ctx, `
+UPDATE upload_jobs SET state='skipped', sha1=?, rapid_checks=?, delay_max_checks=?, next_check_at='', local_strm_path=?, last_error=?, updated_at=?
+WHERE id=?`,
+							knownSHA1, checksDone, maxChecks, localSTRMPath, msg, database.UTCNow(), jobID,
+						)
+						s.deleteActiveUpload(activeKey)
+						s.logger.Info("延迟秒传检测达上限，按策略跳过上传", "file", filepath.Base(localPath), "checks", checksDone)
+						return pan115.UploadResult{Name: filepath.Base(localPath), Size: info.Size(), SHA1: knownSHA1}, nil
+					}
+					msg := fmt.Sprintf("秒传检测已达上限（%d 次），未命中，按兜底策略标记为失败", maxChecks)
+					ferr := errors.New(msg)
+					s.updateActiveUpload(activeKey, "failed", -1, info.Size(), false, msg)
+					_, _ = s.db.Exec(ctx, `
+UPDATE upload_jobs SET state='failed', sha1=?, rapid_checks=?, delay_max_checks=?, next_check_at='', local_strm_path=?, last_error=?, updated_at=?
+WHERE id=?`,
+						knownSHA1, checksDone, maxChecks, localSTRMPath, msg, database.UTCNow(), jobID,
+					)
+					s.notifyUploadFailure(ctx, accountID, rule, localPath, remotePath, ferr)
+					return pan115.UploadResult{}, ferr
+				}
+				s.logger.Info("延迟秒传检测达上限仍未命中，执行常规上传兜底", "file", filepath.Base(localPath), "checks", checksDone)
+			} else if err != nil {
+				s.updateActiveUpload(activeKey, "failed", -1, info.Size(), false, err.Error())
+				s.notifyUploadFailure(ctx, accountID, rule, localPath, remotePath, err)
+				s.markFailed(ctx, localPath, remotePath, err)
+				return pan115.UploadResult{}, err
+			} else {
+				// Rapid hit succeeded!
+				checksDone++
+			}
+		} else {
+			// Already reached maxChecks before (e.g. restarted right before fallback).
+			if fallbackPolicy == "skip" {
+				msg := fmt.Sprintf("秒传检测已达上限（%d 次），未命中，按兜底策略跳过上传并保留本地文件", maxChecks)
+				_, _ = s.db.Exec(ctx, `
+UPDATE upload_jobs SET state='skipped', sha1=?, rapid_checks=?, delay_max_checks=?, next_check_at='', local_strm_path=?, last_error=?, updated_at=?
+WHERE id=?`,
+					knownSHA1, checksDone, maxChecks, localSTRMPath, msg, database.UTCNow(), jobID,
+				)
+				s.deleteActiveUpload(activeKey)
+				return pan115.UploadResult{Name: filepath.Base(localPath), Size: info.Size(), SHA1: knownSHA1}, nil
+			}
+			if fallbackPolicy == "fail" {
+				msg := fmt.Sprintf("秒传检测已达上限（%d 次），未命中，按兜底策略标记为失败", maxChecks)
+				ferr := errors.New(msg)
+				s.updateActiveUpload(activeKey, "failed", -1, info.Size(), false, msg)
+				_, _ = s.db.Exec(ctx, `
+UPDATE upload_jobs SET state='failed', sha1=?, rapid_checks=?, delay_max_checks=?, next_check_at='', local_strm_path=?, last_error=?, updated_at=?
+WHERE id=?`,
+					knownSHA1, checksDone, maxChecks, localSTRMPath, msg, database.UTCNow(), jobID,
+				)
+				s.notifyUploadFailure(ctx, accountID, rule, localPath, remotePath, ferr)
+				return pan115.UploadResult{}, ferr
+			}
+		}
+	}
+
+	if !res.InstantHit {
+		res, err = client.UploadFile(ctx, localPath, parentID, filepath.Base(localPath), pan115.UploadOptions{
+			ChunkSize: s.cfg.UploadChunkSize,
+			KnownSHA1: knownSHA1,
+			Resume:    resume,
+			OnPhase: func(phase string, done, total int64) {
+				s.updateActiveUpload(activeKey, phase, done, total, phase == "rapid_hit", "")
+			},
+			OnMultipartInit: func(uploadID, bucket, object string) {
+				_, _ = s.db.Exec(ctx,
+					`UPDATE upload_jobs SET oss_upload_id=?, oss_bucket=?, oss_object=?, updated_at=? WHERE id=?`,
+					uploadID, bucket, object, database.UTCNow(), jobID,
+				)
+			},
+			OnPartDone: func(partNumber int, etag string, size int64) {
+				_, _ = s.db.Exec(ctx,
+					`INSERT INTO upload_parts(job_id, part_number, etag, size) VALUES(?,?,?,?)
                  ON CONFLICT(job_id, part_number) DO UPDATE SET etag=excluded.etag, size=excluded.size`,
-				jobID, partNumber, etag, size,
-			)
-		},
-	})
+					jobID, partNumber, etag, size,
+				)
+			},
+		})
+	}
 	if err != nil {
 		s.updateActiveUpload(activeKey, "failed", -1, info.Size(), false, err.Error())
 		if shouldResetResumeState(err) {
@@ -762,63 +1109,71 @@ ON CONFLICT(local_path, remote_path) DO UPDATE SET
 	if res.InstantHit {
 		uploadMode = "rapid"
 	}
-	_, _ = s.db.Exec(ctx, `DELETE FROM upload_parts WHERE job_id=?`, jobID)
-	_, _ = s.db.Exec(ctx, `
-UPDATE upload_jobs SET state='completed', upload_mode=?, completed_at=?, sha1=?, file_id=?, pick_code=?, oss_upload_id='', oss_bucket='', oss_object='', last_error='', updated_at=?
-WHERE id=?`,
-		uploadMode, doneAt, res.SHA1, res.FileID, res.PickCode, doneAt, jobID,
-	)
 
 	skipDeleteLocal := false
-	if rule.GenerateSTRM && s.lifecycle != nil && res.PickCode != "" && isVideoFile(localPath) {
-		s.updateActiveUpload(activeKey, "strm", info.Size(), info.Size(), res.InstantHit, "")
-		panItem := pan115.PanFile{
-			FileID:     res.FileID,
-			ParentID:   parentID,
-			Name:       res.Name,
-			IsDir:      false,
-			PickCode:   res.PickCode,
-			Size:       res.Size,
-			SHA1:       res.SHA1,
-			ModifiedAt: info.ModTime().Unix(),
-			Path:       remotePath,
-		}
-		stripPrefix := ""
-		if strings.TrimSpace(rule.STRMDir) != "" {
-			stripPrefix = rule.RemotePath
-		}
-		if _, _, serr := s.lifecycle.UpsertMediaAndSTRMTo(ctx, accountID, panItem, "upload", rule.STRMDir, "overwrite", stripPrefix); serr != nil {
-			s.logger.Warn("上传成功但生成 STRM 失败", "path", remotePath, "error", serr)
-			if s.notifier != nil {
-				s.notifier.EnqueueUploadLinkageFailure(notify.UploadLinkageFailureEvent{
-					FileName:   res.Name,
-					RemotePath: remotePath,
-					RuleName:   rule.Name,
-					Stage:      "strm",
-					Error:      serr.Error(),
-					OccurredAt: time.Now(),
-				})
+	strmErrMsg := ""
+	nextLocalSTRM := ""
+	if rule.GenerateSTRM && isVideoFile(localPath) {
+		if s.lifecycle == nil || res.PickCode == "" {
+			// Never delete the local file or clear placeholder STRM if we cannot replace it with a real pick_code URL.
+			skipDeleteLocal = true
+			nextLocalSTRM = localSTRMPath
+			if res.PickCode == "" {
+				strmErrMsg = "上传完成但未返回 pick_code，已保留本地文件与原 STRM"
+				s.logger.Warn(strmErrMsg, "path", remotePath)
 			}
 		} else {
-			targetDir := rule.STRMDir
-			if strings.TrimSpace(targetDir) == "" {
-				_, targetDir, _ = s.lifecycle.RuntimeConfig()
+			s.updateActiveUpload(activeKey, "strm", info.Size(), info.Size(), res.InstantHit, "")
+			panItem := pan115.PanFile{
+				FileID:     res.FileID,
+				ParentID:   parentID,
+				Name:       res.Name,
+				IsDir:      false,
+				PickCode:   res.PickCode,
+				Size:       res.Size,
+				SHA1:       res.SHA1,
+				ModifiedAt: info.ModTime().Unix(),
+				Path:       remotePath,
 			}
-			if s.embyClient != nil {
-				go func() {
-					s.embyClient.RefreshDirectories(context.Background(), []string{targetDir})
-				}()
+			stripPrefix := ""
+			if strings.TrimSpace(rule.STRMDir) != "" {
+				stripPrefix = rule.RemotePath
 			}
-			if s.notifier != nil {
-				localRel := remotePath
-				if stripPrefix != "" && stripPrefix != "/" {
-					prefix := strings.TrimRight(config.NormalizeCloudPath(stripPrefix), "/")
-					if strings.HasPrefix(localRel, prefix+"/") {
-						localRel = strings.TrimPrefix(localRel, prefix+"/")
-					}
+			if _, _, serr := s.lifecycle.UpsertMediaAndSTRMTo(ctx, accountID, panItem, "upload", rule.STRMDir, "overwrite", stripPrefix); serr != nil {
+				skipDeleteLocal = true
+				nextLocalSTRM = localSTRMPath
+				strmErrMsg = "STRM 更新失败，已保留本地文件: " + serr.Error()
+				s.logger.Warn("上传成功但生成/替换 STRM 失败，已保留本地文件", "path", remotePath, "error", serr)
+				if s.notifier != nil {
+					s.notifier.EnqueueUploadLinkageFailure(notify.UploadLinkageFailureEvent{
+						FileName:   res.Name,
+						RemotePath: remotePath,
+						RuleName:   rule.Name,
+						Stage:      "strm",
+						Error:      serr.Error(),
+						OccurredAt: time.Now(),
+					})
 				}
-				strmPath, _ := strm.TargetSTRMPath(targetDir, localRel)
-				s.notifier.EnqueueUploadSTRM(notify.UploadSTRMEvent{
+			} else {
+				targetDir := rule.STRMDir
+				if strings.TrimSpace(targetDir) == "" {
+					_, targetDir, _ = s.lifecycle.RuntimeConfig()
+				}
+				if s.embyClient != nil {
+					go func() {
+						s.embyClient.RefreshDirectories(context.Background(), []string{targetDir})
+					}()
+				}
+				if s.notifier != nil {
+					localRel := remotePath
+					if stripPrefix != "" && stripPrefix != "/" {
+						prefix := strings.TrimRight(config.NormalizeCloudPath(stripPrefix), "/")
+						if strings.HasPrefix(localRel, prefix+"/") {
+							localRel = strings.TrimPrefix(localRel, prefix+"/")
+						}
+					}
+					strmPath, _ := strm.TargetSTRMPath(targetDir, localRel)
+					s.notifier.EnqueueUploadSTRM(notify.UploadSTRMEvent{
 					FileName:    res.Name,
 					LocalPath:   localPath,
 					RemotePath:  remotePath,
@@ -831,6 +1186,7 @@ WHERE id=?`,
 					CompletedAt: time.Now(),
 				})
 			}
+		}
 		}
 	} else if rule.GenerateSTRM && s.lifecycle != nil && res.PickCode != "" && lifecycle.IsSubtitleFile(localPath) {
 		const maxLocalSubtitleBytes = 50 * 1024 * 1024
@@ -897,6 +1253,21 @@ WHERE id=?`,
 			}
 		}
 	}
+	pctx, cancelPersist := s.persistCtx(ctx)
+	defer cancelPersist()
+	if werr := s.db.WithWrite(pctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(pctx, `DELETE FROM upload_parts WHERE job_id=?`, jobID); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(pctx, `
+UPDATE upload_jobs SET state='completed', upload_mode=?, completed_at=?, sha1=?, rapid_checks=?, next_check_at='', local_strm_path=?, file_id=?, pick_code=?, oss_upload_id='', oss_bucket='', oss_object='', last_error=?, updated_at=?
+WHERE id=?`,
+			uploadMode, doneAt, res.SHA1, checksDone, nextLocalSTRM, res.FileID, res.PickCode, strmErrMsg, doneAt, jobID,
+		)
+		return err
+	}); werr != nil {
+		s.logger.Warn("写入上传完成状态失败", "job_id", jobID, "path", remotePath, "error", werr)
+	}
 	if rule.DeleteLocal && !skipDeleteLocal {
 		if rerr := os.Remove(localPath); rerr != nil {
 			s.logger.Warn("上传成功但删除本地文件失败", "path", localPath, "error", rerr)
@@ -939,7 +1310,6 @@ func (s *Service) processFileCD2(ctx context.Context, rule config.WatchRule, loc
 		return pan115.UploadResult{}, err
 	}
 
-	apiURL, apiToken, uploadImmediately := s.cd2Config()
 	now := database.UTCNow()
 	_, err = s.db.Exec(ctx, `
 INSERT INTO upload_jobs(account_id, target_type, local_path, remote_root, remote_path, size, mtime, state, attempt, created_at, updated_at)
@@ -975,7 +1345,7 @@ ON CONFLICT(local_path, remote_path) DO UPDATE SET
 	activeKey := "cd2:" + localPath + "->" + remotePath
 	s.setActiveUpload(activeKey, jobID, rule.Name, "cd2", "uploading", localPath, remotePath, info.Size())
 
-	client, err := cd2.NewClient(apiURL, apiToken)
+	client, uploadImmediately, err := s.getCD2Client()
 	if err != nil {
 		s.updateActiveUpload(activeKey, "failed", -1, info.Size(), false, err.Error())
 		s.markFailed(ctx, localPath, remotePath, err)
@@ -985,6 +1355,16 @@ ON CONFLICT(local_path, remote_path) DO UPDATE SET
 	remoteDir := config.NormalizeCloudPath(filepath.ToSlash(filepath.Dir(remotePath)))
 	if err := s.ensureCD2Dir(ctx, client, remoteDir); err != nil {
 		s.updateActiveUpload(activeKey, "failed", -1, info.Size(), false, err.Error())
+		if s.notifier != nil {
+			s.notifier.EnqueueUploadFailure(notify.UploadFailureEvent{
+				FileName:   filepath.Base(localPath),
+				LocalPath:  localPath,
+				RemotePath: remotePath,
+				RuleName:   rule.Name,
+				Error:      err.Error(),
+				OccurredAt: time.Now(),
+			})
+		}
 		s.markFailed(ctx, localPath, remotePath, err)
 		return pan115.UploadResult{}, err
 	}
@@ -997,6 +1377,16 @@ ON CONFLICT(local_path, remote_path) DO UPDATE SET
 	})
 	if err != nil {
 		s.updateActiveUpload(activeKey, "failed", -1, info.Size(), false, err.Error())
+		if s.notifier != nil {
+			s.notifier.EnqueueUploadFailure(notify.UploadFailureEvent{
+				FileName:   filepath.Base(localPath),
+				LocalPath:  localPath,
+				RemotePath: remotePath,
+				RuleName:   rule.Name,
+				Error:      err.Error(),
+				OccurredAt: time.Now(),
+			})
+		}
 		s.markFailed(ctx, localPath, remotePath, err)
 		return pan115.UploadResult{}, err
 	}
@@ -1110,11 +1500,13 @@ func (s *Service) ensureCD2Dir(ctx context.Context, client *cd2.Client, remoteDi
 	}
 	s.mu.Unlock()
 	err := client.EnsurePath(ctx, remoteDir, cacheCopy)
-	s.mu.Lock()
-	for k := range cacheCopy {
-		s.cd2FolderCache[k] = struct{}{}
+	if err == nil {
+		s.mu.Lock()
+		for k := range cacheCopy {
+			s.cd2FolderCache[k] = struct{}{}
+		}
+		s.mu.Unlock()
 	}
-	s.mu.Unlock()
 	return err
 }
 
@@ -1164,7 +1556,7 @@ func (s *Service) worker(ctx context.Context) {
 					s.mu.Unlock()
 				}()
 				if _, err := s.ProcessFile(ctx, cand.rule, cand.localPath); err != nil {
-					if errors.Is(err, ErrAlreadyUploading) {
+					if errors.Is(err, ErrAlreadyUploading) || errors.Is(err, ErrDelayWaiting) {
 						return
 					}
 					s.logger.Warn("上传任务失败", "local", cand.localPath, "error", err)
@@ -1195,7 +1587,8 @@ func (s *Service) scanDir(rule config.WatchRule, root string) {
 		if err != nil || d.IsDir() {
 			return nil
 		}
-		if info, serr := d.Info(); serr == nil {
+		// Use os.Stat so symlinked media files report target size/mtime matching flushStable.
+		if info, serr := os.Stat(path); serr == nil && !info.IsDir() {
 			s.trackCandidate(rule, path, info)
 		}
 		return nil
@@ -1233,7 +1626,104 @@ func (s *Service) trackCandidate(rule config.WatchRule, path string, info fs.Fil
 	}
 }
 
-func (s *Service) flushStable(now time.Time) {
+func (s *Service) shouldSkipAutoEnqueue(ctx context.Context, cand pendingCandidate) bool {
+	if s.db == nil || config.NormalizeUploadTargetType(cand.rule.TargetType) != "115" {
+		return false
+	}
+	rel, err := filepath.Rel(cand.rule.LocalDir, cand.localPath)
+	if err != nil {
+		return false
+	}
+	relSlash := strings.TrimLeft(filepath.ToSlash(rel), "/")
+	remoteRoot := config.NormalizeCloudPath(cand.rule.RemotePath)
+	remotePath := remoteRoot
+	if remoteRoot == "/" {
+		remotePath = "/" + relSlash
+	} else {
+		remotePath = remoteRoot + "/" + relSlash
+	}
+	var state, targetType, nextCheckAt string
+	var prevSize, prevMTime int64
+	if err := s.db.QueryRow(ctx,
+		`SELECT state, target_type, size, mtime, next_check_at FROM upload_jobs WHERE local_path=? AND remote_path=?`,
+		cand.localPath, remotePath,
+	).Scan(&state, &targetType, &prevSize, &prevMTime, &nextCheckAt); err != nil {
+		return false
+	}
+	if config.NormalizeUploadTargetType(targetType) != "115" {
+		return false
+	}
+	if prevSize != cand.size || prevMTime != cand.mtime {
+		return false
+	}
+	if state == "completed" || state == "skipped" || state == "failed" {
+		return true
+	}
+	if state == "pending" && nextCheckAt != "" {
+		if nextAt, perr := parseTimestamp(nextCheckAt); perr == nil && time.Now().Before(nextAt) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Service) enqueueDueDelayed(ctx context.Context) {
+	rows, err := s.db.Query(ctx, `
+SELECT id, local_path, remote_root, target_type, next_check_at
+FROM upload_jobs
+WHERE state='pending' AND next_check_at<>'' AND target_type='115'`)
+	if err != nil {
+		return
+	}
+	type dueRow struct {
+		id         int64
+		localPath  string
+		remoteRoot string
+		targetType string
+		nextRaw    string
+	}
+	var due []dueRow
+	now := time.Now()
+	for rows.Next() {
+		var r dueRow
+		if err := rows.Scan(&r.id, &r.localPath, &r.remoteRoot, &r.targetType, &r.nextRaw); err != nil {
+			continue
+		}
+		nextAt, perr := parseTimestamp(r.nextRaw)
+		if perr != nil || !now.Before(nextAt) {
+			due = append(due, r)
+		}
+	}
+	_ = rows.Close()
+
+	for _, r := range due {
+		if _, serr := os.Stat(r.localPath); serr != nil {
+			_, _ = s.db.Exec(ctx,
+				`UPDATE upload_jobs SET state='failed', next_check_at='', last_error=?, updated_at=? WHERE id=?`,
+				"本地文件不存在，无法继续延迟秒传检测", database.UTCNow(), r.id,
+			)
+			continue
+		}
+		rule, ok := s.FindRuleForJob(r.localPath, r.remoteRoot, r.targetType)
+		if !ok {
+			continue
+		}
+		s.mu.Lock()
+		if _, dup := s.queued[r.localPath]; dup || s.inFlightLocal[r.localPath] > 0 {
+			s.mu.Unlock()
+			continue
+		}
+		select {
+		case s.queue <- pendingCandidate{rule: rule, localPath: r.localPath}:
+			s.queued[r.localPath] = struct{}{}
+			s.mu.Unlock()
+		default:
+			s.mu.Unlock()
+		}
+	}
+}
+
+func (s *Service) flushStable(ctx context.Context, now time.Time) {
 	stableFor := s.cfg.UploadStableDuration
 	if stableFor <= 0 {
 		stableFor = 10 * time.Second
@@ -1267,6 +1757,9 @@ func (s *Service) flushStable(now time.Time) {
 	}
 	s.mu.Unlock()
 	for _, cand := range ready {
+		if s.shouldSkipAutoEnqueue(ctx, cand) {
+			continue
+		}
 		s.mu.Lock()
 		if _, dup := s.queued[cand.localPath]; dup || s.inFlightLocal[cand.localPath] > 0 {
 			s.mu.Unlock()
@@ -1353,14 +1846,14 @@ func (s *Service) ensureRemoteDir(ctx context.Context, client *pan115.Client, pa
 	}
 	s.mu.Unlock()
 	cid, err := client.EnsurePath(ctx, "0", parts, cacheCopy)
+	if err != nil {
+		return "", err
+	}
 	s.mu.Lock()
 	for k, v := range cacheCopy {
 		s.folderCache[k] = v
 	}
 	s.mu.Unlock()
-	if err != nil {
-		return "", err
-	}
 	return cid, nil
 }
 
@@ -1385,7 +1878,7 @@ func (s *Service) notifyUploadFailure(ctx context.Context, accountID int64, rule
 
 func (s *Service) markFailed(ctx context.Context, localPath, remotePath string, err error) {
 	_, _ = s.db.Exec(ctx,
-		`UPDATE upload_jobs SET state='failed', last_error=?, updated_at=? WHERE local_path=? AND remote_path=?`,
+		`UPDATE upload_jobs SET state='failed', next_check_at='', last_error=?, updated_at=? WHERE local_path=? AND remote_path=?`,
 		err.Error(), database.UTCNow(), localPath, remotePath,
 	)
 }

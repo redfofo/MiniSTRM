@@ -498,14 +498,14 @@ func TestFlushStableDeduplicatesQueuedFile(t *testing.T) {
 
 	svc.scanRule(rule)
 	t0 := time.Now().Add(time.Second)
-	svc.flushStable(t0)
+	svc.flushStable(context.Background(), t0)
 	if len(svc.queue) != 1 {
 		t.Fatalf("expected 1 queued candidate after first flush, got %d", len(svc.queue))
 	}
 
 	// Polling again while the file is still waiting in s.queue must not enqueue a duplicate.
 	svc.scanRule(rule)
-	svc.flushStable(t0.Add(time.Second))
+	svc.flushStable(context.Background(), t0.Add(time.Second))
 	if len(svc.queue) != 1 {
 		t.Fatalf("expected queue length to stay 1 when file already queued, got %d", len(svc.queue))
 	}

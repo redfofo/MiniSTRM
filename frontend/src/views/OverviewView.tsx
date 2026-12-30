@@ -1,6 +1,8 @@
-import { useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { Link } from 'react-router';
 import { useQuery } from '@tanstack/react-query';
+import { AnimatePresence } from 'motion/react';
+import * as m from 'motion/react-m';
 import { ArrowRight, Clock, Cloud, Cpu, Database, Film, HardDrive, MemoryStick, Play, Server, Trash2, Upload, Users, Zap } from 'lucide-react';
 import { toast } from 'sonner';
 import { Badge } from '@/components/ui/badge';
@@ -19,6 +21,7 @@ import {
   syncStatusLabel,
 } from '../api';
 import { queryClient } from '../query';
+import { useStatsHistory } from '../lib/stats-history';
 import {
   PlaybackSessionCard,
   StrmProgressCard,
@@ -27,11 +30,20 @@ import {
 } from '../components/ActivityCards';
 import { AuthStrategyBadge, CredentialStatusBadge } from '../components/AccountAuthBadges';
 import { EmptyState, LinesSkeleton, Section, StatePanel } from '../components/common';
+import { Skeleton } from '@/components/ui/skeleton';
+import { NumberTicker } from '../components/NumberTicker';
 import { RecordRow, SyncSummaryMetrics } from '../components/RecordRow';
+
+const ResourceTrendChart = lazy(() =>
+  import('../components/OverviewCharts').then((mod) => ({ default: mod.ResourceTrendChart })),
+);
+const BreakdownDonutCard = lazy(() =>
+  import('../components/OverviewCharts').then((mod) => ({ default: mod.BreakdownDonutCard })),
+);
 
 function UsageBar({ percent }: { percent: number }) {
   const pct = Math.max(0, Math.min(100, percent));
-  const tone = pct >= 90 ? 'bg-destructive' : pct >= 75 ? 'bg-amber-500' : 'bg-[#FF5A36]';
+  const tone = pct >= 90 ? 'bg-destructive' : pct >= 75 ? 'bg-amber-500' : 'bg-brand';
   return <Progress value={pct} className="h-1.5" indicatorClassName={tone} />;
 }
 
@@ -61,6 +73,15 @@ export default function OverviewView() {
     queryFn: api.systemStats,
     refetchInterval: 10000,
   });
+  const samples = useStatsHistory((state) => state.samples);
+  const recordSample = useStatsHistory((state) => state.record);
+
+  useEffect(() => {
+    if (!stats.data) return;
+    const cpu = stats.data.cpu_percent ?? 0;
+    const mem = stats.data.memory.host_total > 0 ? stats.data.memory.percent : null;
+    recordSample(cpu, mem, stats.dataUpdatedAt || Date.now());
+  }, [stats.data, stats.dataUpdatedAt, recordSample]);
 
   async function clearCaches() {
     setClearingCache(true);
@@ -95,13 +116,21 @@ export default function OverviewView() {
   const mainAccount = data.accounts.find((a) => a.role === 'main');
   const mainHealth = mainAccount ? accountHealth.data?.items.find((h) => h.id === mainAccount.id) : undefined;
   const subCount = data.accounts.filter((a) => a.role === 'sub').length;
-  const lastRun = data.status.last_run || data.runs[0];
+  const lastRun = data.status.last_run?.run_id ? data.status.last_run : data.runs[0];
   const counts = emby.data?.item_counts;
   const sessions = activity.data?.sessions ?? [];
   const uploads = activity.data?.uploads ?? [];
   const syncRunning = Boolean(activity.data?.sync?.running || data.status.running);
   const syncStatus = activity.data?.sync?.status;
   const hasLiveActivity = sessions.length > 0 || syncRunning || uploads.length > 0;
+  const movieCount = counts?.MovieCount ?? 0;
+  const seriesCount = counts?.SeriesCount ?? 0;
+  const episodeCount = counts?.EpisodeCount ?? 0;
+  const libraryTotal = movieCount + seriesCount + episodeCount;
+  const totalRapid = st?.upload_stats?.total_rapid ?? 0;
+  const totalUpload = st?.upload_stats?.total_upload ?? 0;
+  const uploadTotal = totalRapid + totalUpload;
+  const rapidRate = uploadTotal > 0 ? Math.round((totalRapid / uploadTotal) * 100) : 0;
 
   return (
     <>
@@ -188,7 +217,9 @@ export default function OverviewView() {
               <Play className="size-3.5 sm:size-4" />
               活跃播放
             </CardDescription>
-            <CardTitle className="text-base tabular-nums sm:text-lg">{sessions.length} 会话</CardTitle>
+            <CardTitle className="text-base tabular-nums sm:text-lg">
+              <NumberTicker value={sessions.length} /> 会话
+            </CardTitle>
           </CardHeader>
           <CardContent>
             <p className="truncate text-xs text-muted-foreground">
@@ -203,7 +234,9 @@ export default function OverviewView() {
               <Film className="size-3.5 sm:size-4" />
               媒体索引
             </CardDescription>
-            <CardTitle className="text-base tabular-nums sm:text-lg">{st?.counts.media_files ?? data.media.length}</CardTitle>
+            <CardTitle className="text-base tabular-nums sm:text-lg">
+              <NumberTicker value={st?.counts.media_files ?? data.media.length} />
+            </CardTitle>
           </CardHeader>
           <CardContent>
             <p className="truncate text-xs text-muted-foreground">
@@ -213,46 +246,80 @@ export default function OverviewView() {
         </Card>
       </div>
 
-      {hasLiveActivity && (
-        <Section id="overview-live" title="实时动态">
-          {sessions.length > 0 && (
-            <div className="flex flex-col gap-2">
-              <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
-                <span>正在播放</span>
-                <Badge variant="secondary" className="font-mono text-[11px]">{sessions.length}</Badge>
-              </div>
-              <div
-                className={cn(
-                  'grid gap-3',
-                  sessions.length === 1
-                    ? 'grid-cols-1'
-                    : sessions.length === 2
-                      ? 'grid-cols-1 lg:grid-cols-2'
-                      : 'grid-cols-[repeat(auto-fit,minmax(320px,1fr))]',
-                )}
-              >
-                {sessions.map((s) => (
-                  <PlaybackSessionCard key={s.id} session={s} />
-                ))}
-              </div>
-            </div>
-          )}
-          {syncRunning && syncStatus && <StrmProgressCard running={true} status={syncStatus} />}
-          {uploads.length > 0 && (
-            <div className="flex flex-col gap-2">
-              <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
-                <span>上传与秒传校验</span>
-                <Badge variant="secondary" className="font-mono text-[11px]">{uploads.length}</Badge>
-              </div>
-              <div className={cn('grid gap-3', uploads.length >= 2 ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1')}>
-                {uploads.map((u) => (
-                  <UploadProgressCard key={u.key} upload={u} />
-                ))}
-              </div>
-            </div>
-          )}
-        </Section>
-      )}
+      <AnimatePresence initial={false}>
+        {hasLiveActivity && (
+          <m.div
+            key="overview-live-wrapper"
+            initial={{ opacity: 0, y: 8 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -6 }}
+            transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
+          >
+            <Section id="overview-live" title="实时动态">
+              {sessions.length > 0 && (
+                <div className="flex flex-col gap-2">
+                  <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
+                    <span>正在播放</span>
+                    <Badge variant="secondary" className="font-mono text-[11px]">{sessions.length}</Badge>
+                  </div>
+                  <div
+                    className={cn(
+                      'grid gap-3',
+                      sessions.length === 1
+                        ? 'grid-cols-1'
+                        : sessions.length === 2
+                          ? 'grid-cols-1 lg:grid-cols-2'
+                          : 'grid-cols-[repeat(auto-fit,minmax(320px,1fr))]',
+                    )}
+                  >
+                    <AnimatePresence initial={false}>
+                      {sessions.map((s) => (
+                        <m.div
+                          key={s.id}
+                          layout
+                          initial={{ opacity: 0, scale: 0.98 }}
+                          animate={{ opacity: 1, scale: 1 }}
+                          exit={{ opacity: 0, scale: 0.98 }}
+                          transition={{ duration: 0.2 }}
+                          className="h-full"
+                        >
+                          <PlaybackSessionCard session={s} />
+                        </m.div>
+                      ))}
+                    </AnimatePresence>
+                  </div>
+                </div>
+              )}
+              {syncRunning && syncStatus && <StrmProgressCard running={true} status={syncStatus} />}
+              {uploads.length > 0 && (
+                <div className="flex flex-col gap-2">
+                  <div className="flex items-center gap-2 text-xs font-medium text-muted-foreground">
+                    <span>上传与秒传校验</span>
+                    <Badge variant="secondary" className="font-mono text-[11px]">{uploads.length}</Badge>
+                  </div>
+                  <div className={cn('grid gap-3', uploads.length >= 2 ? 'grid-cols-1 lg:grid-cols-2' : 'grid-cols-1')}>
+                    <AnimatePresence initial={false}>
+                      {uploads.map((u) => (
+                        <m.div
+                          key={u.key}
+                          layout
+                          initial={{ opacity: 0, scale: 0.98 }}
+                          animate={{ opacity: 1, scale: 1 }}
+                          exit={{ opacity: 0, scale: 0.98 }}
+                          transition={{ duration: 0.2 }}
+                          className="h-full"
+                        >
+                          <UploadProgressCard upload={u} />
+                        </m.div>
+                      ))}
+                    </AnimatePresence>
+                  </div>
+                </div>
+              )}
+            </Section>
+          </m.div>
+        )}
+      </AnimatePresence>
 
       <div className="grid gap-3 sm:gap-4 lg:grid-cols-2">
         <Section id="overview-runtime" title="服务器资源">
@@ -347,6 +414,12 @@ export default function OverviewView() {
                 <span>启用账号：{st.counts.accounts}</span>
                 <span className="font-mono">{st.go_version}</span>
               </div>
+
+              {samples.length > 0 && (
+                <Suspense fallback={<Skeleton className="h-[186px] w-full rounded-lg" />}>
+                  <ResourceTrendChart samples={samples} showMemory={st.memory.host_total > 0} />
+                </Suspense>
+              )}
             </div>
           )}
         </Section>
@@ -398,24 +471,56 @@ export default function OverviewView() {
                 <Zap className="size-3 text-amber-500" />
                 今日秒传
               </div>
-              <div className="font-mono text-sm font-semibold tabular-nums">{st?.upload_stats?.today_rapid ?? 0}</div>
-              <div className="text-[10px] text-muted-foreground tabular-nums">累计 {st?.upload_stats?.total_rapid ?? 0}</div>
+              <div className="font-mono text-sm font-semibold tabular-nums">
+                <NumberTicker value={st?.upload_stats?.today_rapid ?? 0} />
+              </div>
+              <div className="text-[10px] text-muted-foreground tabular-nums">累计 {totalRapid}</div>
             </div>
             <div>
               <div className="flex items-center justify-center gap-1 text-[11px] text-muted-foreground">
                 <Upload className="size-3 text-sky-500" />
                 今日上传
               </div>
-              <div className="font-mono text-sm font-semibold tabular-nums">{st?.upload_stats?.today_upload ?? 0}</div>
-              <div className="text-[10px] text-muted-foreground tabular-nums">累计 {st?.upload_stats?.total_upload ?? 0}</div>
+              <div className="font-mono text-sm font-semibold tabular-nums">
+                <NumberTicker value={st?.upload_stats?.today_upload ?? 0} />
+              </div>
+              <div className="text-[10px] text-muted-foreground tabular-nums">累计 {totalUpload}</div>
             </div>
             <div>
               <div className="text-[11px] text-muted-foreground">
                 今日合计{st?.upload_stats?.date ? ` (${st.upload_stats.date.slice(5)})` : ''}
               </div>
-              <div className="font-mono text-sm font-semibold tabular-nums">{st?.upload_stats?.today_total ?? 0}</div>
+              <div className="font-mono text-sm font-semibold tabular-nums">
+                <NumberTicker value={st?.upload_stats?.today_total ?? 0} />
+              </div>
               <div className="text-[10px] text-muted-foreground tabular-nums">累计 {st?.upload_stats?.total_completed ?? 0}</div>
             </div>
+          </div>
+
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 sm:gap-3">
+            <Suspense fallback={<Skeleton className="h-[138px] w-full rounded-lg" />}>
+              <BreakdownDonutCard
+                title="Emby 媒体库构成"
+                centerValue={libraryTotal > 0 ? String(libraryTotal) : '—'}
+                centerLabel="总条目"
+                slices={[
+                  { name: '电影', value: movieCount, colorKey: 'chart-1' },
+                  { name: '剧集', value: seriesCount, colorKey: 'chart-2' },
+                  { name: '单集', value: episodeCount, colorKey: 'chart-3' },
+                ]}
+              />
+            </Suspense>
+            <Suspense fallback={<Skeleton className="h-[138px] w-full rounded-lg" />}>
+              <BreakdownDonutCard
+                title="累计上传方式"
+                centerValue={uploadTotal > 0 ? `${rapidRate}%` : '—'}
+                centerLabel="秒传率"
+                slices={[
+                  { name: '秒传', value: totalRapid, colorKey: 'chart-4' },
+                  { name: '普通上传', value: totalUpload, colorKey: 'chart-2' },
+                ]}
+              />
+            </Suspense>
           </div>
 
           <div className="grid grid-cols-3 gap-2 rounded-lg border bg-muted/30 p-3 text-center">

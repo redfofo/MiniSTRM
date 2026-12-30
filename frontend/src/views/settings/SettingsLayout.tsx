@@ -1,4 +1,5 @@
 import { Link, Outlet, useLocation } from 'react-router';
+import * as m from 'motion/react-m';
 import { Bell, Cloud, FileCode2, Globe, Server, Shield } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
@@ -22,15 +23,21 @@ export default function SettingsLayout() {
             <Link
               key={item.to}
               to={item.to}
+              aria-current={active ? 'page' : undefined}
               className={cn(
-                'inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition-colors',
-                active
-                  ? 'bg-primary text-primary-foreground'
-                  : 'text-muted-foreground hover:bg-accent hover:text-foreground',
+                'relative inline-flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition-colors',
+                active ? 'text-primary-foreground' : 'text-muted-foreground hover:bg-accent hover:text-foreground',
               )}
             >
-              <item.icon className="size-4" />
-              <span>{item.label}</span>
+              {active && (
+                <m.span
+                  layoutId="settings-nav-active"
+                  className="absolute inset-0 rounded-lg bg-primary"
+                  transition={{ type: 'spring', stiffness: 500, damping: 40 }}
+                />
+              )}
+              <item.icon className="relative z-10 size-4" />
+              <span className="relative z-10">{item.label}</span>
             </Link>
           );
         })}

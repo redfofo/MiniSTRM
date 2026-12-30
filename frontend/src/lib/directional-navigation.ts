@@ -1,7 +1,7 @@
 // Widgets that handle arrow keys themselves: the player, Radix menus and radio groups, the panel
 // separator, and dnd-kit sortable handles (which move the picked-up item).
 const OWNS_ARROW_KEYS =
-  '.video-stage, [role="listbox"], [role="menu"], [role="radiogroup"], [role="radio"], [role="slider"], [role="separator"], [aria-roledescription="sortable"]';
+  '.video-stage, [role="listbox"], [role="menu"], [role="radiogroup"], [role="radio"], [role="slider"], [role="separator"], [aria-roledescription="sortable"], [cmdk-root], [cmdk-list], [role="dialog"]';
 
 /** Arrow keys move focus to the nearest focusable element in that direction (TV remotes, keyboards). */
 export function handleDirectionalNavigation(event: KeyboardEvent) {

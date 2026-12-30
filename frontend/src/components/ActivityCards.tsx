@@ -78,7 +78,7 @@ function ProgressFooter({
         ? 'bg-destructive'
         : tone === 'warning'
           ? 'bg-amber-500'
-          : 'bg-[#FF5A36]';
+          : 'bg-brand';
   const pct = Math.max(0, Math.min(100, percent ?? 0));
 
   return (
@@ -102,8 +102,8 @@ function ProgressFooter({
 }
 
 export function PlaybackSessionCard({ session }: { session: ActiveSession }) {
-  const [posterFailed, setPosterFailed] = useState(false);
-  const [backdropFailed, setBackdropFailed] = useState(false);
+  const [failedPosterURL, setFailedPosterURL] = useState('');
+  const [failedBackdropURL, setFailedBackdropURL] = useState('');
   const [failedAvatarURL, setFailedAvatarURL] = useState('');
   const fileName = session.media_path ? session.media_path.split(/[/\\]/).pop() || session.media_path : '';
   const playLabel =
@@ -143,10 +143,15 @@ export function PlaybackSessionCard({ session }: { session: ActiveSession }) {
   const bitrateLabel = formatBitrate(session.bitrate);
   if (bitrateLabel) metaSegments.push(bitrateLabel);
 
-  const hasBackdrop = Boolean(session.backdrop_item_id && session.backdrop_tag && !backdropFailed);
-  const backdropURL = hasBackdrop
-    ? api.embyPosterURL(session.backdrop_item_id!, session.backdrop_tag, session.backdrop_type)
+  const backdropURL =
+    session.backdrop_item_id && session.backdrop_tag
+      ? api.embyPosterURL(session.backdrop_item_id, session.backdrop_tag, session.backdrop_type)
+      : '';
+  const hasBackdrop = Boolean(backdropURL && failedBackdropURL !== backdropURL);
+  const posterURL = session.has_poster
+    ? api.embyPosterURL(session.poster_item_id || session.item_id, session.poster_tag)
     : '';
+  const showPoster = Boolean(posterURL && failedPosterURL !== posterURL);
 
   return (
     <Card className="relative h-full min-w-0 justify-between gap-0 p-3 sm:p-4">
@@ -157,7 +162,7 @@ export function PlaybackSessionCard({ session }: { session: ActiveSession }) {
             alt=""
             decoding="async"
             className="size-full scale-105 transform-gpu object-cover object-center blur-[2px] opacity-85 dark:opacity-75"
-            onError={() => setBackdropFailed(true)}
+            onError={() => setFailedBackdropURL(backdropURL)}
           />
           <div className="absolute inset-0 bg-gradient-to-r from-card/85 via-card/68 to-card/40 dark:from-card/85 dark:via-card/68 dark:to-card/38" />
         </div>
@@ -165,12 +170,12 @@ export function PlaybackSessionCard({ session }: { session: ActiveSession }) {
 
       <div className="relative z-10 flex gap-3 sm:gap-3.5">
         <div className="relative flex aspect-[2/3] w-16 shrink-0 self-start items-center justify-center overflow-hidden rounded-lg border bg-muted shadow-sm sm:w-20">
-          {session.has_poster && !posterFailed ? (
+          {showPoster ? (
             <img
-              src={api.embyPosterURL(session.poster_item_id || session.item_id, session.poster_tag)}
+              src={posterURL}
               alt={session.title}
               className="size-full object-cover"
-              onError={() => setPosterFailed(true)}
+              onError={() => setFailedPosterURL(posterURL)}
             />
           ) : (
             <Film className="size-8 text-muted-foreground/60" />
@@ -221,7 +226,7 @@ export function PlaybackSessionCard({ session }: { session: ActiveSession }) {
       <ProgressFooter
         left={
           <>
-            {session.is_paused ? <Pause className="size-3.5 text-amber-500" /> : <Play className="size-3.5 text-[#FF5A36]" />}
+            {session.is_paused ? <Pause className="size-3.5 text-amber-500" /> : <Play className="size-3.5 text-brand" />}
             <span>{session.is_paused ? '已暂停' : '播放中'}</span>
           </>
         }
@@ -249,7 +254,7 @@ export function StrmProgressCard({ running, status }: { running: boolean; status
     <Card className="min-w-0 justify-between gap-0 p-3 sm:p-4">
       <div className="flex gap-3 sm:gap-3.5">
         <div className="flex aspect-[2/3] w-16 shrink-0 self-start flex-col items-center justify-center gap-1 rounded-lg border bg-muted/60 sm:w-20">
-          <FileCode2 className={cn('size-7', isFail ? 'text-destructive' : isDone ? 'text-emerald-500' : 'text-[#FF5A36]')} />
+          <FileCode2 className={cn('size-7', isFail ? 'text-destructive' : isDone ? 'text-emerald-500' : 'text-brand')} />
           <span className="text-[10px] font-medium text-muted-foreground">STRM</span>
         </div>
 
@@ -342,7 +347,7 @@ export function UploadProgressCard({ upload }: { upload: ActiveUpload }) {
           ) : isDone ? (
             <CheckCircle2 className="size-7 text-emerald-500" />
           ) : (
-            <CloudUpload className="size-7 text-[#FF5A36]" />
+            <CloudUpload className="size-7 text-brand" />
           )}
           <span className="text-[10px] font-medium text-muted-foreground">{upload.instant_hit ? '秒传' : isHashing ? 'SHA1' : '上传'}</span>
         </div>

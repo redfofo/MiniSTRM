@@ -312,7 +312,9 @@ func refreshOpenTokenShared(ctx context.Context, hc *http.Client, qrBaseURL, ref
 	sharedOpenRefresher.inFlight[key] = flight
 	sharedOpenRefresher.mu.Unlock()
 
-	tok, err := RefreshOpenToken(ctx, hc, base, rt)
+	refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	tok, err := RefreshOpenToken(refreshCtx, hc, base, rt)
 
 	sharedOpenRefresher.mu.Lock()
 	delete(sharedOpenRefresher.inFlight, key)

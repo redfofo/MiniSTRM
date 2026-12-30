@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { Download, Pause, Play, Search, Trash2 } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowDown, Download, Pause, Play, Search, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -23,9 +23,26 @@ export default function LogsView() {
   const [hideAccess, setHideAccess] = useState(false);
   const [level, setLevel] = useState('ALL');
   const [query, setQuery] = useState('');
+  const [atBottom, setAtBottom] = useState(true);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
   const endRef = useRef<HTMLDivElement>(null);
   const pausedRef = useRef(false);
+  const stickToBottomRef = useRef(true);
   pausedRef.current = paused;
+
+  const handleScroll = useCallback(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 48;
+    stickToBottomRef.current = nearBottom;
+    setAtBottom((prev) => (prev === nearBottom ? prev : nearBottom));
+  }, []);
+
+  const scrollToBottom = useCallback(() => {
+    stickToBottomRef.current = true;
+    setAtBottom(true);
+    endRef.current?.scrollIntoView({ behavior: 'auto' });
+  }, []);
 
   useEffect(() => {
     const es = new EventSource('/api/logs/stream?tail=200', { withCredentials: true });
@@ -49,12 +66,6 @@ export default function LogsView() {
     };
   }, []);
 
-  useEffect(() => {
-    if (!paused) {
-      endRef.current?.scrollIntoView({ behavior: 'auto' });
-    }
-  }, [entries.length, paused]);
-
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     return entries.filter((e) => {
@@ -64,6 +75,16 @@ export default function LogsView() {
       return `${e.message || ''} ${e.logger || ''}`.toLowerCase().includes(q);
     });
   }, [entries, hideAccess, level, query]);
+
+  const lastEntryKey = filtered.length > 0 ? filtered[filtered.length - 1]?.id : '';
+
+  useEffect(() => {
+    // Track the latest entry id instead of entries.length so auto-scroll keeps working
+    // after the buffer reaches its 800-item cap and trims old rows.
+    if (!paused && stickToBottomRef.current && lastEntryKey !== '') {
+      endRef.current?.scrollIntoView({ behavior: 'auto' });
+    }
+  }, [lastEntryKey, paused]);
 
   async function handleClear() {
     try {
@@ -123,11 +144,25 @@ export default function LogsView() {
         </div>
       </div>
 
-      <Section id="logs-stream" title={`日志输出（${filtered.length}）`}>
+      <Section
+        id="logs-stream"
+        title={`日志输出（${filtered.length}）`}
+        action={
+          !atBottom && filtered.length > 0 ? (
+            <Button variant="outline" size="sm" onClick={scrollToBottom}>
+              <ArrowDown /> 回到底部
+            </Button>
+          ) : undefined
+        }
+      >
         {filtered.length === 0 ? (
           <EmptyState description="当前筛选条件下暂无日志。" />
         ) : (
-          <div className="h-[calc(100dvh-21rem)] min-h-72 overflow-auto rounded-lg border bg-muted/30 p-2 font-mono text-xs leading-relaxed sm:h-[64dvh] sm:p-3">
+          <div
+            ref={scrollContainerRef}
+            onScroll={handleScroll}
+            className="h-[calc(100dvh-21rem)] min-h-72 overflow-auto rounded-lg border bg-muted/30 p-2 font-mono text-xs leading-relaxed sm:h-[64dvh] sm:p-3"
+          >
             {filtered.map((entry) => {
               const d = entry.time ? new Date(entry.time) : null;
               const timeText = d && !Number.isNaN(d.getTime()) ? d.toLocaleTimeString('zh-CN', { hour12: false }) : '--:--:--';

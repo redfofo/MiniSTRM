@@ -1,17 +1,19 @@
+import { lazy } from 'react';
 import { createBrowserRouter, Navigate } from 'react-router';
 import { AppShell } from './components/AppShell';
-import AccountsView from './views/AccountsView';
-import LogsView from './views/LogsView';
-import OverviewView from './views/OverviewView';
-import RecordsView from './views/RecordsView';
-import RulesView from './views/RulesView';
-import EmbySettingsPage from './views/settings/EmbySettingsPage';
-import NetworkSettingsPage from './views/settings/NetworkSettingsPage';
-import NotifySettingsPage from './views/settings/NotifySettingsPage';
-import Pan115SettingsPage from './views/settings/Pan115SettingsPage';
-import SettingsLayout from './views/settings/SettingsLayout';
-import StrmSettingsPage from './views/settings/StrmSettingsPage';
-import SystemSettingsPage from './views/settings/SystemSettingsPage';
+
+const OverviewView = lazy(() => import('./views/OverviewView'));
+const RulesView = lazy(() => import('./views/RulesView'));
+const AccountsView = lazy(() => import('./views/AccountsView'));
+const RecordsView = lazy(() => import('./views/RecordsView'));
+const LogsView = lazy(() => import('./views/LogsView'));
+const SettingsLayout = lazy(() => import('./views/settings/SettingsLayout'));
+const EmbySettingsPage = lazy(() => import('./views/settings/EmbySettingsPage'));
+const StrmSettingsPage = lazy(() => import('./views/settings/StrmSettingsPage'));
+const Pan115SettingsPage = lazy(() => import('./views/settings/Pan115SettingsPage'));
+const NotifySettingsPage = lazy(() => import('./views/settings/NotifySettingsPage'));
+const NetworkSettingsPage = lazy(() => import('./views/settings/NetworkSettingsPage'));
+const SystemSettingsPage = lazy(() => import('./views/settings/SystemSettingsPage'));
 
 export interface RouteHandle {
   title: string;

@@ -3,6 +3,7 @@ package api
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -80,11 +81,19 @@ FROM sync_runs ORDER BY started_at DESC LIMIT 20`); err == nil {
 			var id, mode, status, startedAt, finishedAt, msg string
 			var scanned, created, updated, skipped, deleted, subtitles, failed int
 			if rows.Scan(&id, &mode, &status, &scanned, &created, &updated, &skipped, &deleted, &subtitles, &failed, &startedAt, &finishedAt, &msg) == nil {
+				var elapsed float64
+				if startedAt != "" && finishedAt != "" {
+					if t0, e0 := time.Parse(time.RFC3339Nano, startedAt); e0 == nil {
+						if t1, e1 := time.Parse(time.RFC3339Nano, finishedAt); e1 == nil && !t1.Before(t0) {
+							elapsed = t1.Sub(t0).Seconds()
+						}
+					}
+				}
 				runs = append(runs, map[string]any{
 					"id": id, "mode": mode, "status": status,
 					"scanned": scanned, "created": created, "updated": updated,
 					"skipped": skipped, "deleted": deleted, "subtitles": subtitles, "failed": failed,
-					"started_at": startedAt, "finished_at": finishedAt, "message": msg,
+					"started_at": startedAt, "finished_at": finishedAt, "elapsed_seconds": elapsed, "message": msg,
 				})
 			}
 		}
@@ -118,33 +127,46 @@ FROM media_files ORDER BY updated_at DESC LIMIT 100`); err == nil {
 		strmTemplate = s.lifecycle.STRMTemplate()
 	}
 
-	embyMappings := s.loadSetting(r, "emby_delete_mappings")
-	embyDeleteMode := s.loadSetting(r, "emby_delete_mode")
+	allSettings := make(map[string]string, 32)
+	if srows, serr := s.db.Query(ctx, `SELECT key, value FROM app_settings`); serr == nil {
+		for srows.Next() {
+			var k, v string
+			if srows.Scan(&k, &v) == nil {
+				allSettings[k] = strings.TrimSpace(v)
+			}
+		}
+		_ = srows.Close()
+	}
+	getSetting := func(key string) string {
+		return allSettings[key]
+	}
+	embyMappings := getSetting("emby_delete_mappings")
+	embyDeleteMode := getSetting("emby_delete_mode")
 	if embyDeleteMode != DeleteModeCloud {
 		embyDeleteMode = DeleteModeOff
 	}
-	embyWebhookSecret := s.loadSetting(r, "emby_webhook_secret")
+	embyWebhookSecret := getSetting("emby_webhook_secret")
 	hasWebhookSecret := embyWebhookSecret != ""
-	minVideoMB := s.loadSetting(r, "min_video_size_mb")
+	minVideoMB := getSetting("min_video_size_mb")
 	if minVideoMB == "" {
 		minVideoMB = "0"
 	}
-	videoExts := s.loadSetting(r, "video_extensions")
+	videoExts := getSetting("video_extensions")
 	if videoExts == "" {
 		videoExts = strings.Join(config.DefaultVideoExts, ",")
 	}
-	subtitleExts := s.loadSetting(r, "subtitle_extensions")
+	subtitleExts := getSetting("subtitle_extensions")
 	if subtitleExts == "" {
 		subtitleExts = strings.Join(config.DefaultSubtitleExts, ",")
 	}
 	settingOr := func(key, fallback string) string {
-		if v := s.loadSetting(r, key); v != "" {
+		if v := getSetting(key); v != "" {
 			return v
 		}
 		return fallback
 	}
 	boolSetting := func(key string, fallback bool) bool {
-		switch strings.ToLower(s.loadSetting(r, key)) {
+		switch strings.ToLower(getSetting(key)) {
 		case "true", "1":
 			return true
 		case "false", "0":
@@ -162,7 +184,7 @@ FROM media_files ORDER BY updated_at DESC LIMIT 100`); err == nil {
 
 	running, last := s.sync.Status()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version":               "0.1.10",
+		"version":               "0.2.0",
 		"accounts":                       accounts,
 		"emby_bindings":                  bindings,
 		"qr_clients":                     qrClients,
@@ -307,7 +329,7 @@ func (s *Server) handleLogsDownload(w http.ResponseWriter, _ *http.Request) {
 	mw, err := zw.Create("meta.json")
 	if err == nil {
 		meta, _ := json.Marshal(map[string]any{
-			"version":      "0.1.10",
+			"version":      "0.2.0",
 			"exported_at":  time.Now().UTC().Format(time.RFC3339),
 			"runtime":      "go",
 		})
@@ -327,6 +349,12 @@ func (s *Server) handleRetryUploadJob(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "invalid job id"})
 		return
 	}
+	var body struct {
+		Force bool `json:"force"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(r.Body).Decode(&body)
+	}
 	var localPath, remoteRoot, targetType string
 	err = s.db.QueryRow(r.Context(),
 		`SELECT local_path, remote_root, target_type FROM upload_jobs WHERE id=?`, id,
@@ -335,15 +363,36 @@ func (s *Server) handleRetryUploadJob(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"detail": "upload job not found"})
 		return
 	}
-	rule, ok := s.upload.FindRuleForTarget(remoteRoot, targetType)
+	if s.upload == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"detail": "upload service unavailable"})
+		return
+	}
+	rule, ok := s.upload.FindRuleForJob(localPath, remoteRoot, targetType)
 	if !ok {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "no matching watch rule for remote_root"})
+		return
+	}
+	if body.Force {
+		if s.upload.IsInFlight(localPath) {
+			writeJSON(w, http.StatusConflict, map[string]any{"detail": "任务正在上传中，请勿重复提交"})
+			return
+		}
+		go func() {
+			if _, perr := s.upload.ProcessFileNow(context.Background(), rule, localPath); perr != nil && !errors.Is(perr, upload.ErrAlreadyUploading) {
+				s.logger.Warn("手动立即上传失败", "job_id", id, "local", localPath, "error", perr)
+			}
+		}()
+		writeJSON(w, http.StatusAccepted, map[string]any{"queued": true, "id": id})
 		return
 	}
 	res, err := s.upload.ProcessFile(r.Context(), rule, localPath)
 	if err != nil {
 		if errors.Is(err, upload.ErrAlreadyUploading) {
 			writeJSON(w, http.StatusConflict, map[string]any{"detail": "任务正在上传中，请勿重复提交"})
+			return
+		}
+		if errors.Is(err, upload.ErrDelayWaiting) {
+			writeJSON(w, http.StatusConflict, map[string]any{"detail": "任务仍在延迟检测等待中，如需跳过等待请点击「立即上传」"})
 			return
 		}
 		writeJSON(w, http.StatusBadGateway, map[string]any{"detail": err.Error()})
@@ -358,8 +407,8 @@ func (s *Server) handleDeleteUploadJob(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "invalid job id"})
 		return
 	}
-	var state string
-	err = s.db.QueryRow(r.Context(), `SELECT state FROM upload_jobs WHERE id=?`, id).Scan(&state)
+	var state, localPath string
+	err = s.db.QueryRow(r.Context(), `SELECT state, local_path FROM upload_jobs WHERE id=?`, id).Scan(&state, &localPath)
 	if errors.Is(err, sql.ErrNoRows) {
 		writeJSON(w, http.StatusNotFound, map[string]any{"detail": "upload job not found"})
 		return
@@ -368,11 +417,15 @@ func (s *Server) handleDeleteUploadJob(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
 		return
 	}
-	if state != "failed" && state != "completed" {
+	if s.upload != nil && s.upload.IsInFlight(localPath) {
+		writeJSON(w, http.StatusConflict, map[string]any{"detail": "任务正在执行中，暂不支持删除"})
+		return
+	}
+	if state != "failed" && state != "completed" && state != "skipped" {
 		writeJSON(w, http.StatusConflict, map[string]any{"detail": "进行中的任务暂不支持删除"})
 		return
 	}
-	res, err := s.db.Exec(r.Context(), `DELETE FROM upload_jobs WHERE id=? AND state IN ('failed','completed')`, id)
+	res, err := s.db.Exec(r.Context(), `DELETE FROM upload_jobs WHERE id=? AND state IN ('failed','completed','skipped')`, id)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
 		return
@@ -403,8 +456,10 @@ func (s *Server) handleClearUploadJobs(w http.ResponseWriter, r *http.Request) {
 		query = `DELETE FROM upload_jobs WHERE state='failed'`
 	case "completed":
 		query = `DELETE FROM upload_jobs WHERE state='completed'`
+	case "skipped":
+		query = `DELETE FROM upload_jobs WHERE state='skipped'`
 	case "all":
-		query = `DELETE FROM upload_jobs WHERE state IN ('failed','completed')`
+		query = `DELETE FROM upload_jobs WHERE state IN ('failed','completed','skipped')`
 	default:
 		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "invalid scope"})
 		return

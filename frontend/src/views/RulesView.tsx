@@ -2,6 +2,16 @@ import { useState, type FormEvent } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { FolderOpen, Pencil, Play, Plus, Trash2 } from 'lucide-react';
 import { toast } from 'sonner';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -28,6 +38,7 @@ type PickerTarget =
 export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: RuleTab }) {
   const [tab, setTab] = useState<RuleTab>(defaultTab);
   const [picker, setPicker] = useState<PickerTarget>(null);
+  const [deleteConfirm, setDeleteConfirm] = useState<{ kind: RuleTab; id: number; label: string } | null>(null);
 
   const uploadRulesQuery = useQuery({ queryKey: ['upload-rules'], queryFn: api.uploadRules });
   const strmRulesQuery = useQuery({ queryKey: ['strm-rules'], queryFn: api.strmRules });
@@ -46,6 +57,10 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
   const [upDeleteLocal, setUpDeleteLocal] = useState(false);
   const [upExts, setUpExts] = useState('');
   const [upIgnore, setUpIgnore] = useState('');
+  const [upDelayEnabled, setUpDelayEnabled] = useState(false);
+  const [upDelayInterval, setUpDelayInterval] = useState('15');
+  const [upDelayMaxChecks, setUpDelayMaxChecks] = useState('4');
+  const [upDelayFallback, setUpDelayFallback] = useState<'upload' | 'fail' | 'skip'>('upload');
   const [upEnabled, setUpEnabled] = useState(true);
   const [upSaving, setUpSaving] = useState(false);
 
@@ -82,6 +97,10 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
     setUpDeleteLocal(false);
     setUpExts('');
     setUpIgnore('');
+    setUpDelayEnabled(false);
+    setUpDelayInterval('15');
+    setUpDelayMaxChecks('4');
+    setUpDelayFallback('upload');
     setUpEnabled(true);
   }
 
@@ -101,6 +120,14 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
     setUpDeleteLocal(rule.delete_local);
     setUpExts(rule.include_exts);
     setUpIgnore(rule.ignore_patterns);
+    setUpDelayEnabled(Boolean(rule.delay_upload_enabled));
+    setUpDelayInterval(String(rule.delay_interval_minutes ?? 15));
+    setUpDelayMaxChecks(String(rule.delay_max_checks ?? 4));
+    setUpDelayFallback(
+      rule.delay_fallback_policy === 'fail' || rule.delay_fallback_policy === 'skip'
+        ? rule.delay_fallback_policy
+        : 'upload',
+    );
     setUpEnabled(rule.enabled);
     setTab('upload');
     setUpDrawerOpen(true);
@@ -118,11 +145,15 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
       local_dir: upLocal.trim(),
       target_type: upTargetType,
       remote_path: upRemote.trim() || '/',
-      strm_dir: upSTRMDir.trim(),
+      strm_dir: upTargetType === 'cd2' ? '' : upSTRMDir.trim(),
       generate_strm: upTargetType === 'cd2' ? false : upGenSTRM,
       delete_local: upDeleteLocal,
       include_exts: upExts.trim(),
       ignore_patterns: upIgnore.trim(),
+      delay_upload_enabled: upTargetType === 'cd2' ? false : upDelayEnabled,
+      delay_interval_minutes: Math.max(1, Number.parseInt(upDelayInterval, 10) || 15),
+      delay_max_checks: Math.max(1, Number.parseInt(upDelayMaxChecks, 10) || 4),
+      delay_fallback_policy: upDelayFallback,
       enabled: upEnabled,
     };
     try {
@@ -241,6 +272,16 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
       void queryClient.invalidateQueries({ queryKey: ['activity'] });
     } finally {
       setRunningRuleId(null);
+    }
+  }
+
+  async function toggleSTRMRule(rule: STRMRule, enabled: boolean) {
+    try {
+      await api.updateSTRMRule(rule.id, { ...rule, enabled });
+      void queryClient.invalidateQueries({ queryKey: ['strm-rules'] });
+      toast.success(enabled ? '已启用该 STRM 规则' : '已暂停该 STRM 规则');
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '操作失败');
     }
   }
 
@@ -380,6 +421,16 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
                         <span>{rule.name || `规则 #${rule.id}`}</span>
                         {rule.target_type === 'cd2' && <Badge variant="secondary">CD2 API</Badge>}
                         {rule.target_type !== 'cd2' && rule.generate_strm && <Badge variant="secondary">自动生成 STRM</Badge>}
+                        {rule.target_type !== 'cd2' && rule.delay_upload_enabled && (
+                          <Badge variant="outline">
+                            延迟秒传 · {rule.delay_interval_minutes ?? 15}m×{rule.delay_max_checks ?? 4}
+                            {rule.delay_fallback_policy === 'fail'
+                              ? ' · 失败'
+                              : rule.delay_fallback_policy === 'skip'
+                                ? ' · 跳过'
+                                : ' · 常规上传'}
+                          </Badge>
+                        )}
                         {rule.delete_local && <Badge variant="outline">上传后删本地</Badge>}
                       </div>
                     }
@@ -399,7 +450,7 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
                       <Button variant="outline" size="icon-sm" aria-label="编辑" onClick={() => editUploadRule(rule)}>
                         <Pencil />
                       </Button>
-                      <Button variant="outline" size="icon-sm" aria-label="删除" onClick={() => void removeUploadRule(rule.id)}>
+                      <Button variant="outline" size="icon-sm" aria-label="删除" onClick={() => setDeleteConfirm({ kind: 'upload', id: rule.id, label: rule.name || `规则 #${rule.id}` })}>
                         <Trash2 />
                       </Button>
                     </div>
@@ -412,11 +463,12 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
           <Dialog
             open={upDrawerOpen}
             onOpenChange={(open) => {
+              if (!open && upSaving) return;
               setUpDrawerOpen(open);
               if (!open) resetUploadForm();
             }}
           >
-            <DialogContent className="sm:max-w-lg">
+            <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg">
               <DialogHeader>
                 <DialogTitle>{upEditId ? `编辑监控规则 #${upEditId}` : '新建监控上传规则'}</DialogTitle>
                 <DialogDescription>
@@ -523,6 +575,56 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
                     <Switch checked={upEnabled} onCheckedChange={setUpEnabled} />
                   </SettingRow>
                 </div>
+                {upTargetType !== 'cd2' && (
+                  <div className="flex flex-col gap-3 rounded-lg border p-3">
+                    <SettingRow
+                      label="延迟上传（秒传间隔检测）"
+                      help="首次立即检测秒传；未命中时先生成本地路径 STRM（若开启），间隔复检直至命中或执行兜底。≤10 MB 及字幕文件直接上传。"
+                    >
+                      <Switch checked={upDelayEnabled} onCheckedChange={setUpDelayEnabled} />
+                    </SettingRow>
+                    {upDelayEnabled && (
+                      <div className="grid gap-3 border-t pt-3 sm:grid-cols-3">
+                        <div className="flex flex-col gap-1.5">
+                          <Label htmlFor="up-delay-interval">检测间隔（分钟）</Label>
+                          <Input
+                            id="up-delay-interval"
+                            type="number"
+                            min={1}
+                            value={upDelayInterval}
+                            onChange={(e) => setUpDelayInterval(e.target.value)}
+                          />
+                        </div>
+                        <div className="flex flex-col gap-1.5">
+                          <Label htmlFor="up-delay-max">总检测次数（含首次）</Label>
+                          <Input
+                            id="up-delay-max"
+                            type="number"
+                            min={1}
+                            value={upDelayMaxChecks}
+                            onChange={(e) => setUpDelayMaxChecks(e.target.value)}
+                          />
+                        </div>
+                        <div className="flex flex-col gap-1.5">
+                          <Label htmlFor="up-delay-fallback">兜底策略</Label>
+                          <Select
+                            value={upDelayFallback}
+                            onValueChange={(v) => setUpDelayFallback(v as 'upload' | 'fail' | 'skip')}
+                          >
+                            <SelectTrigger id="up-delay-fallback">
+                              <SelectValue />
+                            </SelectTrigger>
+                            <SelectContent>
+                              <SelectItem value="upload">常规上传</SelectItem>
+                              <SelectItem value="fail">标记失败</SelectItem>
+                              <SelectItem value="skip">跳过保留本地</SelectItem>
+                            </SelectContent>
+                          </Select>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
                 <div className="flex items-center gap-2 pt-2">
                   <Button type="submit" disabled={upSaving} className="flex-1">
                     {upSaving ? <Spinner /> : <Plus />}
@@ -584,9 +686,14 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
                     }
                   >
                     <div className="flex items-center gap-2">
+                      <Switch
+                        checked={rule.enabled}
+                        aria-label={`启用 ${rule.name}`}
+                        onCheckedChange={(checked) => void toggleSTRMRule(rule, checked)}
+                      />
                       <Button
                         size="sm"
-                        disabled={runningRuleId === rule.id}
+                        disabled={runningRuleId !== null}
                         onClick={() => void runSTRMRule(rule)}
                       >
                         {runningRuleId === rule.id ? <Spinner /> : <Play />}
@@ -595,7 +702,7 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
                       <Button variant="outline" size="icon-sm" aria-label="编辑" onClick={() => editSTRMRule(rule)}>
                         <Pencil />
                       </Button>
-                      <Button variant="outline" size="icon-sm" aria-label="删除" onClick={() => void removeSTRMRule(rule.id)}>
+                      <Button variant="outline" size="icon-sm" aria-label="删除" onClick={() => setDeleteConfirm({ kind: 'strm', id: rule.id, label: rule.name || `STRM 规则 #${rule.id}` })}>
                         <Trash2 />
                       </Button>
                     </div>
@@ -608,11 +715,12 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
           <Dialog
             open={strmDrawerOpen}
             onOpenChange={(open) => {
+              if (!open && strmSaving) return;
               setStrmDrawerOpen(open);
               if (!open) resetSTRMForm();
             }}
           >
-            <DialogContent className="sm:max-w-lg">
+            <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg">
               <DialogHeader>
                 <DialogTitle>{strmEditId ? `编辑 STRM 规则 #${strmEditId}` : '新建 STRM 生成规则'}</DialogTitle>
                 <DialogDescription>选择云盘源目录时会自动记录目录 ID，生成时保留其下级文件夹结构。</DialogDescription>
@@ -670,6 +778,9 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
                     </Button>
                   </div>
                 </div>
+                <SettingRow label="启用规则">
+                  <Switch checked={strmEnabled} onCheckedChange={setStrmEnabled} />
+                </SettingRow>
                 <div className="flex items-center gap-2 pt-2">
                   <Button type="submit" disabled={strmSaving} className="flex-1">
                     {strmSaving ? <Spinner /> : <Plus />}
@@ -736,7 +847,7 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
                       <Button variant="outline" size="icon-sm" aria-label="编辑" onClick={() => editLifeRule(rule)}>
                         <Pencil />
                       </Button>
-                      <Button variant="outline" size="icon-sm" aria-label="删除" onClick={() => void removeLifeRule(rule.id)}>
+                      <Button variant="outline" size="icon-sm" aria-label="删除" onClick={() => setDeleteConfirm({ kind: 'life', id: rule.id, label: rule.name || `监控目录 #${rule.id}` })}>
                         <Trash2 />
                       </Button>
                     </div>
@@ -749,11 +860,12 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
           <Dialog
             open={lifeDrawerOpen}
             onOpenChange={(open) => {
+              if (!open && lifeSaving) return;
               setLifeDrawerOpen(open);
               if (!open) resetLifeForm();
             }}
           >
-            <DialogContent className="sm:max-w-lg">
+            <DialogContent className="max-h-[90vh] overflow-y-auto sm:max-w-lg">
               <DialogHeader>
                 <DialogTitle>{lifeEditId ? `编辑监控目录 #${lifeEditId}` : '添加生活事件监控目录'}</DialogTitle>
                 <DialogDescription>配置后仅处理该 115 目录及其子目录内的生活事件（新增、移动、重命名、删除），无需先执行全量同步。</DialogDescription>
@@ -869,6 +981,31 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
           else setStrmLocal(path);
         }}
       />
+
+      <AlertDialog open={Boolean(deleteConfirm)} onOpenChange={(open) => !open && setDeleteConfirm(null)}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>确认删除「{deleteConfirm?.label}」？</AlertDialogTitle>
+            <AlertDialogDescription>删除后将立即停止匹配该规则，不会删除云盘或本地已有文件。</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>取消</AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+              onClick={() => {
+                if (!deleteConfirm) return;
+                const target = deleteConfirm;
+                setDeleteConfirm(null);
+                if (target.kind === 'upload') void removeUploadRule(target.id);
+                else if (target.kind === 'strm') void removeSTRMRule(target.id);
+                else void removeLifeRule(target.id);
+              }}
+            >
+              删除
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </>
   );
 }

@@ -100,7 +100,11 @@ func (s *Server) registerActivityRoutes() {
 }
 
 func (s *Server) handleActivity(w http.ResponseWriter, r *http.Request) {
-	running, syncStatus := s.sync.Status()
+	running := false
+	var syncStatus any
+	if s.sync != nil {
+		running, syncStatus = s.sync.Status()
+	}
 	uploads := []upload.ActiveUpload{}
 	if s.upload != nil {
 		uploads = s.upload.ActiveUploads()

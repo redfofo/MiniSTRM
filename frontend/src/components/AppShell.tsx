@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { Suspense, useEffect, useState } from 'react';
 import { Link, Outlet, ScrollRestoration, useLocation, useMatches } from 'react-router';
 import { useQuery } from '@tanstack/react-query';
 import * as m from 'motion/react-m';
@@ -11,10 +11,9 @@ import {
   History,
   LayoutDashboard,
   LogOut,
-  Moon,
   RefreshCw,
+  Search,
   Settings,
-  Sun,
   Tag,
   UserRound,
   type LucideIcon,
@@ -57,7 +56,9 @@ import { queryClient } from '../query';
 import type { RouteHandle } from '../router';
 import LoginView from '../views/LoginView';
 import { useActivity } from './ActivityCards';
-import { Notice } from './common';
+import { CommandPalette } from './CommandPalette';
+import { LinesSkeleton, Notice } from './common';
+import { ThemeToggleIcon } from './ThemeToggleIcon';
 
 interface NavigationItem {
   to: string;
@@ -102,8 +103,8 @@ function StandalonePage({ children, showBrand = true }: { children: React.ReactN
     <div className="relative flex min-h-dvh w-full items-center justify-center overflow-hidden bg-background">
       {/* Subtle dual-tone ambient glow echoing the MiniSTRM logo (cloud blue + play coral) */}
       <div aria-hidden="true" className="pointer-events-none fixed inset-0 overflow-hidden">
-        <div className="absolute -top-32 -left-32 size-[32rem] rounded-full bg-[#38bdf8]/[0.09] blur-[110px] dark:bg-[#38bdf8]/[0.13]" />
-        <div className="absolute -right-32 -bottom-32 size-[30rem] rounded-full bg-[#ff5a36]/[0.08] blur-[110px] dark:bg-[#ff5a36]/[0.12]" />
+        <div className="absolute -top-32 -left-32 size-[32rem] rounded-full bg-brand-secondary/[0.09] blur-[110px] dark:bg-brand-secondary/[0.13]" />
+        <div className="absolute -right-32 -bottom-32 size-[30rem] rounded-full bg-brand/[0.08] blur-[110px] dark:bg-brand/[0.12]" />
         <div className="absolute inset-0 bg-[radial-gradient(color-mix(in_oklch,var(--foreground)_9%,transparent)_1px,transparent_1px)] [background-size:24px_24px] [mask-image:radial-gradient(ellipse_62%_56%_at_50%_50%,#000_25%,transparent_100%)]" />
       </div>
 
@@ -115,7 +116,7 @@ function StandalonePage({ children, showBrand = true }: { children: React.ReactN
         onClick={() => setTheme(dark ? 'light' : 'dark')}
         className="fixed top-4 right-4 z-10 size-9 rounded-full text-muted-foreground hover:bg-card/80 hover:text-foreground"
       >
-        {dark ? <Sun className="size-4" /> : <Moon className="size-4" />}
+        <ThemeToggleIcon dark={dark} />
       </Button>
 
       <main
@@ -142,7 +143,7 @@ function AccountMenu() {
     queryFn: api.bootstrap,
     staleTime: 60_000,
   });
-  const version = bootstrap.data?.version || '0.1.10';
+  const version = bootstrap.data?.version || '0.2.0';
 
   async function signOut() {
     if (loggingOut) return;
@@ -186,7 +187,7 @@ function AccountMenu() {
           <span className="font-mono text-xs tabular-nums text-foreground">v{version}</span>
         </div>
         <DropdownMenuItem onSelect={(e) => { e.preventDefault(); setTheme(dark ? 'light' : 'dark'); }}>
-          {dark ? <Sun /> : <Moon />}
+          <ThemeToggleIcon dark={dark} />
           <span className="flex-1">主题切换</span>
           <span className="text-xs text-muted-foreground">{dark ? '深色' : '浅色'}</span>
         </DropdownMenuItem>
@@ -261,6 +262,7 @@ export function AppShell() {
   const mustChange = useAuth((state) => state.mustChange);
   const authError = useAuth((state) => state.error);
   const [syncing, setSyncing] = useState(false);
+  const [commandOpen, setCommandOpen] = useState(false);
   const activity = useActivity(authenticated);
   const syncActive = syncing || Boolean(activity.data?.sync?.running);
 
@@ -334,6 +336,19 @@ export function AppShell() {
               <span className="truncate text-sm font-medium">{title || '控制台'}</span>
             </div>
             <div className="flex items-center gap-1">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => setCommandOpen(true)}
+                aria-label="打开命令面板"
+                className="h-8 gap-1.5 px-2 text-muted-foreground sm:px-2.5"
+              >
+                <Search className="size-3.5" />
+                <span className="hidden text-xs sm:inline">搜索</span>
+                <kbd className="pointer-events-none hidden rounded border bg-muted px-1 py-px font-mono text-[10px] text-muted-foreground sm:inline-block">
+                  ⌘K
+                </kbd>
+              </Button>
               <Button variant={syncActive ? 'secondary' : 'ghost'} size="sm" disabled={syncing} onClick={quickSync}>
                 <RefreshCw className={cn(syncActive && 'animate-spin')} />
                 <span className="hidden sm:inline">{syncActive ? '同步中' : '同步'}</span>
@@ -364,10 +379,14 @@ export function AppShell() {
                 </Link>
               </Notice>
             )}
-            <Outlet />
+            <Suspense fallback={<LinesSkeleton rows={6} />}>
+              <Outlet />
+            </Suspense>
           </main>
         </SidebarInset>
       </SidebarProvider>
+
+      <CommandPalette open={commandOpen} onOpenChange={setCommandOpen} onQuickSync={() => void quickSync()} />
 
       <nav
         aria-label="底部导航"

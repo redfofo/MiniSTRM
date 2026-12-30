@@ -52,6 +52,8 @@ type Manager struct {
 
 	mu       sync.Mutex
 	failures map[string][]time.Time
+	inflight map[string]int
+	sem      chan struct{}
 }
 
 // NewManager constructs an auth manager backed by SQLite admin_auth/auth_sessions tables.
@@ -59,6 +61,8 @@ func NewManager(db *database.DB) *Manager {
 	return &Manager{
 		db:       db,
 		failures: make(map[string][]time.Time),
+		inflight: make(map[string]int),
+		sem:      make(chan struct{}, 8),
 	}
 }
 
@@ -143,9 +147,18 @@ func WriteInitialPassword(configDir, password string) (string, error) {
 
 // Login validates credentials (with per-IP rate limiting) and returns a new session token.
 func (m *Manager) Login(ctx context.Context, username, password, clientIP string) (string, Status, error) {
-	if m.isRateLimited(clientIP) {
+	if !m.tryReserveAttempt(clientIP) {
 		return "", Status{}, ErrRateLimited
 	}
+	defer m.releaseAttempt(clientIP)
+
+	select {
+	case m.sem <- struct{}{}:
+		defer func() { <-m.sem }()
+	case <-ctx.Done():
+		return "", Status{}, ctx.Err()
+	}
+
 	var dbUser, dbHash string
 	var mustChange int
 	err := m.db.QueryRow(ctx,
@@ -161,6 +174,7 @@ func (m *Manager) Login(ctx context.Context, username, password, clientIP string
 		return "", Status{}, ErrInvalidCredentials
 	}
 	m.clearFailures(clientIP)
+	_, _ = m.db.Exec(ctx, `DELETE FROM auth_sessions WHERE expires_at <= ?`, float64(time.Now().UnixNano())/1e9)
 
 	tokenBytes := make([]byte, 32)
 	if _, err := rand.Read(tokenBytes); err != nil {
@@ -249,14 +263,18 @@ func (m *Manager) ChangePassword(ctx context.Context, currentPassword, newPasswo
 	if err != nil {
 		return err
 	}
-	if _, err := m.db.Exec(ctx,
-		`UPDATE admin_auth SET password_hash=?, must_change=0, updated_at=? WHERE id=1`,
-		encoded, database.UTCNow(),
-	); err != nil {
-		return err
-	}
-	_, _ = m.db.Exec(ctx, `DELETE FROM auth_sessions`)
-	return nil
+	return m.db.WithWrite(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE admin_auth SET password_hash=?, must_change=0, updated_at=? WHERE id=1`,
+			encoded, database.UTCNow(),
+		); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM auth_sessions`); err != nil {
+			return err
+		}
+		return nil
+	})
 }
 
 // HashPassword produces a Python MiniSTRM-compatible pbkdf2_sha256$310000$<salt>$<digest> string.
@@ -306,28 +324,55 @@ func sessionTokenHash(token string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (m *Manager) isRateLimited(clientIP string) bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	cutoff := time.Now().Add(-LoginWindow)
-	entries := m.failures[clientIP]
-	kept := entries[:0]
-	for _, ts := range entries {
-		if ts.After(cutoff) {
-			kept = append(kept, ts)
+func (m *Manager) sweepExpiredLocked(cutoff time.Time) {
+	for ip, entries := range m.failures {
+		kept := entries[:0]
+		for _, ts := range entries {
+			if ts.After(cutoff) {
+				kept = append(kept, ts)
+			}
+		}
+		if len(kept) == 0 {
+			delete(m.failures, ip)
+		} else {
+			m.failures[ip] = kept
 		}
 	}
-	if len(kept) == 0 {
-		delete(m.failures, clientIP)
+	if len(m.failures) > 4096 {
+		for ip := range m.failures {
+			delete(m.failures, ip)
+			if len(m.failures) <= 2048 {
+				break
+			}
+		}
+	}
+}
+
+func (m *Manager) tryReserveAttempt(clientIP string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.sweepExpiredLocked(time.Now().Add(-LoginWindow))
+	if len(m.failures[clientIP])+m.inflight[clientIP] >= MaxLoginFailures {
 		return false
 	}
-	m.failures[clientIP] = kept
-	return len(kept) >= MaxLoginFailures
+	m.inflight[clientIP]++
+	return true
+}
+
+func (m *Manager) releaseAttempt(clientIP string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if n := m.inflight[clientIP]; n <= 1 {
+		delete(m.inflight, clientIP)
+	} else {
+		m.inflight[clientIP] = n - 1
+	}
 }
 
 func (m *Manager) recordFailure(clientIP string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.sweepExpiredLocked(time.Now().Add(-LoginWindow))
 	m.failures[clientIP] = append(m.failures[clientIP], time.Now())
 }
 

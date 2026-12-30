@@ -248,9 +248,11 @@ FROM main_playback_copies c JOIN accounts a ON a.id=c.source_account_id`)
 	_ = rows.Close()
 	deleted, failed := 0, 0
 	for _, r := range list {
+		release := s.acquireTransferLock(fmt.Sprintf("copy:%d:%s:%s", r.srcAcct, r.srcFile, r.identity))
 		cli := s.clientFactory(r.ref)
 		if r.targetID != "" {
 			if err := cli.Delete(ctx, r.targetID); err != nil && !errors.Is(err, pan115.ErrNotFound) {
+				release()
 				failed++
 				continue
 			}
@@ -260,6 +262,7 @@ FROM main_playback_copies c JOIN accounts a ON a.id=c.source_account_id`)
 			`DELETE FROM main_playback_copies WHERE source_account_id=? AND source_file_id=? AND playback_identity=?`,
 			r.srcAcct, r.srcFile, r.identity,
 		)
+		release()
 		deleted++
 	}
 	return deleted, failed
@@ -317,7 +320,7 @@ func (s *Service) DecideDelivery(ctx context.Context, pickCode, filePath string,
 				"duration_ms", time.Since(resolveStart).Milliseconds(),
 				"error", err,
 			)
-			if (target.IsSub || target.IsCopy) && attempt == 0 {
+			if (target.IsSub || target.IsCopy) && attempt == 0 && shouldInvalidateTransferError(err) {
 				_ = s.invalidateTransfer(ctx, *source, target)
 				forceRefresh = true
 				continue
@@ -632,20 +635,45 @@ func (s *Service) resolveDirectLink(ctx context.Context, target playbackTarget, 
 	s.cacheMu.Unlock()
 
 	s.inflightMu.Lock()
-	if call, ok := s.inflight[cacheKey]; ok {
-		s.inflightMu.Unlock()
-		<-call.done
-		return call.link, call.err
+	if !forceRefresh {
+		if call, ok := s.inflight[cacheKey]; ok {
+			s.inflightMu.Unlock()
+			select {
+			case <-call.done:
+				return call.link, call.err
+			case <-ctx.Done():
+				return pan115.DownloadLink{}, ctx.Err()
+			}
+		}
+	}
+	flightKey := cacheKey
+	if forceRefresh {
+		flightKey = cacheKey + "\x00refresh"
+		if call, ok := s.inflight[flightKey]; ok {
+			s.inflightMu.Unlock()
+			select {
+			case <-call.done:
+				return call.link, call.err
+			case <-ctx.Done():
+				return pan115.DownloadLink{}, ctx.Err()
+			}
+		}
 	}
 	call := &inflightCall{done: make(chan struct{})}
-	s.inflight[cacheKey] = call
+	s.inflight[flightKey] = call
 	s.inflightMu.Unlock()
 
 	dlRef := target.DownloadRef
 	if dlRef == "" {
 		dlRef = target.CookiePath
 	}
-	link, err := s.clientFactory(dlRef).DownloadLink(ctx, target.PickCode, userAgent)
+	reqTimeout := s.cfg.RequestTimeout
+	if reqTimeout <= 0 {
+		reqTimeout = 30 * time.Second
+	}
+	fetchCtx, cancelFetch := context.WithTimeout(context.WithoutCancel(ctx), reqTimeout+10*time.Second)
+	link, err := s.clientFactory(dlRef).DownloadLink(fetchCtx, target.PickCode, userAgent)
+	cancelFetch()
 	if err == nil {
 		ttl := s.cfg.DirectLinkCacheTTL
 		if ttl <= 0 {
@@ -677,7 +705,7 @@ func (s *Service) resolveDirectLink(ctx context.Context, target playbackTarget, 
 	close(call.done)
 
 	s.inflightMu.Lock()
-	delete(s.inflight, cacheKey)
+	delete(s.inflight, flightKey)
 	s.inflightMu.Unlock()
 	return link, err
 }
@@ -900,9 +928,24 @@ WHERE a.role='main' AND c.updated_at<=? ORDER BY c.updated_at`, cutoff)
 	}
 	_ = rows.Close()
 	for _, r := range due {
+		release := s.acquireTransferLock(fmt.Sprintf("copy:%d:%s:%s", r.accountID, r.fileID, r.identity))
+		// Re-check expiration under the lock so concurrent ensureMainCopy renewals are never deleted.
+		var curUpdated string
+		if err := s.db.QueryRow(ctx,
+			`SELECT updated_at FROM main_playback_copies WHERE source_account_id=? AND source_file_id=? AND playback_identity=? AND target_file_id=?`,
+			r.accountID, r.fileID, r.identity, r.targetID,
+		).Scan(&curUpdated); err != nil || curUpdated > cutoff {
+			release()
+			continue
+		}
+		if _, active := s.activeCopyIdentities(retention)[r.identity]; active {
+			release()
+			continue
+		}
 		cli := s.clientFactory(r.ref)
 		if r.targetID != "" {
 			if err := cli.Delete(ctx, r.targetID); err != nil && !errors.Is(err, pan115.ErrNotFound) {
+				release()
 				s.logger.Warn("删除过期播放副本失败", "target_file_id", r.targetID, "error", err)
 				continue
 			}
@@ -912,8 +955,34 @@ WHERE a.role='main' AND c.updated_at<=? ORDER BY c.updated_at`, cutoff)
 			`DELETE FROM main_playback_copies WHERE source_account_id=? AND source_file_id=? AND playback_identity=? AND target_file_id=?`,
 			r.accountID, r.fileID, r.identity, r.targetID,
 		)
+		release()
 	}
 	return nil
+}
+
+func shouldInvalidateTransferError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, pan115.ErrNotFound) {
+		return true
+	}
+	if pan115.IsRateLimitError(err) {
+		return false
+	}
+	var apiErr *pan115.APIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.Code {
+		case 20004, 20005, 50001, 50003:
+			return true
+		case 770004, 405:
+			return false
+		}
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "not found") ||
+		strings.Contains(msg, "不存在") ||
+		strings.Contains(msg, "已删除")
 }
 
 func (s *Service) activeCopyIdentities(retention time.Duration) map[string]struct{} {

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { ChevronDown, RefreshCw, RotateCcw, Search, Trash2, Upload, Zap } from 'lucide-react';
+import { ChevronDown, Clock, RefreshCw, RotateCcw, Search, Trash2, Upload, Zap } from 'lucide-react';
 import { toast } from 'sonner';
 import {
   AlertDialog,
@@ -41,9 +41,9 @@ import { EmptyState, LinesSkeleton, Section } from '../components/common';
 import { RecordRow, SyncSummaryMetrics } from '../components/RecordRow';
 
 type TabKey = 'runs' | 'uploads' | 'playback' | 'media';
-type UploadFilter = 'all' | 'rapid' | 'upload' | 'failed' | 'uploading' | 'completed';
+type UploadFilter = 'all' | 'waiting' | 'rapid' | 'upload' | 'failed' | 'uploading' | 'completed' | 'skipped';
 type ConfirmAction =
-  | { kind: 'clear-uploads'; scope: 'failed' | 'completed' | 'all'; title: string; description: string }
+  | { kind: 'clear-uploads'; scope: 'failed' | 'completed' | 'skipped' | 'all'; title: string; description: string }
   | { kind: 'clear-runs'; title: string; description: string }
   | { kind: 'clear-playback'; title: string; description: string };
 
@@ -64,7 +64,7 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
   const bootstrap = useQuery({ queryKey: ['bootstrap'], queryFn: api.bootstrap });
   const uploads = useQuery({
     queryKey: ['upload-jobs'],
-    queryFn: () => api.uploadJobs(100),
+    queryFn: () => api.uploadJobs(200),
     enabled: tab === 'uploads',
   });
   const activity = useActivity(tab === 'uploads');
@@ -82,6 +82,14 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
     () => (uploads.data?.items ?? []).filter((j) => j.state === 'completed'),
     [uploads.data?.items],
   );
+  const waitingUploads = useMemo(
+    () => (uploads.data?.items ?? []).filter((j) => j.state === 'pending'),
+    [uploads.data?.items],
+  );
+  const skippedUploads = useMemo(
+    () => (uploads.data?.items ?? []).filter((j) => j.state === 'skipped'),
+    [uploads.data?.items],
+  );
   const clearableRunsCount = useMemo(
     () => (bootstrap.data?.runs ?? []).filter((r) => r.status !== 'running').length,
     [bootstrap.data?.runs],
@@ -90,11 +98,13 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
   const filteredUploads = useMemo(() => {
     const q = search.trim().toLowerCase();
     return (uploads.data?.items ?? []).filter((job) => {
+      if (uploadFilter === 'waiting' && job.state !== 'pending') return false;
+      if (uploadFilter === 'skipped' && job.state !== 'skipped') return false;
       if (uploadFilter === 'rapid' && (job.state !== 'completed' || job.upload_mode !== 'rapid')) return false;
       if (uploadFilter === 'upload' && (job.state !== 'completed' || job.upload_mode !== 'upload')) return false;
       if (uploadFilter === 'failed' && job.state !== 'failed') return false;
       if (uploadFilter === 'completed' && job.state !== 'completed') return false;
-      if (uploadFilter === 'uploading' && (job.state === 'failed' || job.state === 'completed')) return false;
+      if (uploadFilter === 'uploading' && (job.state === 'failed' || job.state === 'completed' || job.state === 'skipped')) return false;
       if (!q) return true;
       return `${job.remote_path} ${job.local_path} ${job.last_error || ''}`.toLowerCase().includes(q);
     });
@@ -118,14 +128,15 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
     });
   }, [bootstrap.data?.media, search]);
 
-  async function retryJob(id: number) {
+  async function retryJob(id: number, force = false) {
     setRetryingId(id);
     try {
-      await api.retryUploadJob(id);
-      toast.success(`上传任务 #${id} 重试成功`);
+      await api.retryUploadJob(id, force);
+      toast.success(force ? `已跳过延迟检测，上传任务 #${id} 已开始立即上传` : `上传任务 #${id} 重试成功`);
       void queryClient.invalidateQueries({ queryKey: ['upload-jobs'] });
+      void queryClient.invalidateQueries({ queryKey: ['activity'] });
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '重试失败');
+      toast.error(err instanceof Error ? err.message : force ? '触发立即上传失败' : '重试失败');
     } finally {
       setRetryingId(null);
     }
@@ -145,7 +156,13 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
       }
     }
     setRetryingAll(false);
-    toast.success(`批量重试完成：成功 ${ok}${fail > 0 ? `，失败 ${fail}` : ''}`);
+    if (ok === 0 && fail > 0) {
+      toast.error(`批量重试失败：全部 ${fail} 条均失败`);
+    } else if (fail > 0) {
+      toast.warning(`批量重试完成：成功 ${ok}，失败 ${fail}`);
+    } else {
+      toast.success(`批量重试完成：成功 ${ok}`);
+    }
     void queryClient.invalidateQueries({ queryKey: ['upload-jobs'] });
   }
 
@@ -233,7 +250,12 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
           type="single"
           variant="outline"
           value={tab}
-          onValueChange={(v) => v && setTab(v as TabKey)}
+          onValueChange={(v) => {
+            if (!v) return;
+            const next = v as TabKey;
+            setTab(next);
+            if (next === 'runs') setSearch('');
+          }}
         >
           <ToggleGroupItem value="runs">同步记录</ToggleGroupItem>
           <ToggleGroupItem value="uploads">上传任务</ToggleGroupItem>
@@ -363,11 +385,13 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
                   onValueChange={(v) => v && setUploadFilter(v as UploadFilter)}
                 >
                   <ToggleGroupItem value="all">全部</ToggleGroupItem>
+                  <ToggleGroupItem value="waiting">等待秒传 ({waitingUploads.length})</ToggleGroupItem>
                   <ToggleGroupItem value="rapid">秒传</ToggleGroupItem>
                   <ToggleGroupItem value="upload">上传</ToggleGroupItem>
                   <ToggleGroupItem value="failed">失败 ({failedUploads.length})</ToggleGroupItem>
                   <ToggleGroupItem value="uploading">进行中</ToggleGroupItem>
                   <ToggleGroupItem value="completed">已完成</ToggleGroupItem>
+                  {skippedUploads.length > 0 && <ToggleGroupItem value="skipped">已跳过 ({skippedUploads.length})</ToggleGroupItem>}
                 </ToggleGroup>
                 {failedUploads.length > 0 && (
                   <Button variant="outline" size="sm" disabled={retryingAll || clearing} onClick={() => void retryAllFailed()}>
@@ -375,7 +399,7 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
                     重试全部失败
                   </Button>
                 )}
-                {(failedUploads.length > 0 || completedUploads.length > 0) && (
+                {(failedUploads.length > 0 || completedUploads.length > 0 || skippedUploads.length > 0) && (
                   <DropdownMenu>
                     <DropdownMenuTrigger asChild>
                       <Button variant="outline" size="sm" disabled={retryingAll || clearing}>
@@ -412,13 +436,26 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
                         清理已完成记录 ({completedUploads.length})
                       </DropdownMenuItem>
                       <DropdownMenuItem
+                        disabled={skippedUploads.length === 0}
+                        onClick={() =>
+                          setConfirmAction({
+                            kind: 'clear-uploads',
+                            scope: 'skipped',
+                            title: '清理所有已跳过记录？',
+                            description: '将删除所有因秒传检测达上限而跳过的记录，不会删除本地文件。',
+                          })
+                        }
+                      >
+                        清理已跳过记录 ({skippedUploads.length})
+                      </DropdownMenuItem>
+                      <DropdownMenuItem
                         variant="destructive"
                         onClick={() =>
                           setConfirmAction({
                             kind: 'clear-uploads',
                             scope: 'all',
                             title: '清理全部已结束任务？',
-                            description: '将删除所有失败和已完成的上传任务记录（进行中的任务保留），不会影响云盘或 STRM 文件。',
+                            description: '将删除所有失败、已跳过和已完成的上传任务记录（进行中与等待中的任务保留），不会影响云盘或 STRM 文件。',
                           })
                         }
                       >
@@ -474,7 +511,8 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
                         <span className="min-w-0 truncate" title={job.remote_path}>
                           {remote.name || job.remote_path}
                         </span>
-                        <Badge variant={job.state === 'failed' ? 'destructive' : job.state === 'completed' ? 'secondary' : 'outline'}>
+                        <Badge variant={job.state === 'failed' ? 'destructive' : job.state === 'completed' ? 'secondary' : 'outline'} className={job.state === 'pending' ? 'gap-1 border-amber-500/40 text-amber-700 dark:text-amber-300' : undefined}>
+                          {job.state === 'pending' && <Clock className="size-3" />}
                           {uploadStateLabel(job.state)}
                         </Badge>
                         {job.state === 'completed' && job.upload_mode === 'rapid' && (
@@ -489,13 +527,28 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
                             上传
                           </Badge>
                         )}
+                        {job.state === 'pending' && job.local_strm_path && (
+                          <Badge variant="secondary" className="font-normal">
+                            本地 STRM
+                          </Badge>
+                        )}
                         {job.target_type === 'cd2' && <Badge variant="outline">CD2</Badge>}
                       </>
                     }
                     meta={
                       <>
                         <span className="tabular-nums">{formatBytes(job.size)}</span>
-                        {showAttempt && (
+                        {(job.delay_max_checks ?? 0) > 0 && (
+                          <span className="tabular-nums">
+                            检测 {job.rapid_checks ?? 0}/{job.delay_max_checks}
+                          </span>
+                        )}
+                        {job.state === 'pending' && job.next_check_at && (
+                          <span title={formatTime(job.next_check_at)}>
+                            下次检测 {formatCompactTime(job.next_check_at)}
+                          </span>
+                        )}
+                        {showAttempt && job.state !== 'pending' && (
                           <span className={job.state === 'failed' ? 'text-destructive/90' : undefined}>
                             第 {job.attempt} 次
                           </span>
@@ -517,21 +570,33 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
                       </div>
                     }
                     error={job.last_error || undefined}
+                    errorTone={job.state === 'skipped' ? 'warning' : 'error'}
                     aside={<span title={formatTime(job.updated_at)}>{formatCompactTime(job.updated_at)}</span>}
                     actions={
                       <>
+                        {(job.state === 'pending' || job.state === 'skipped') && (
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            disabled={retryingId === job.id || retryingAll || deletingKey === `upload:${job.id}`}
+                            onClick={() => void retryJob(job.id, true)}
+                          >
+                            {retryingId === job.id ? <Spinner /> : <Upload />}
+                            立即上传
+                          </Button>
+                        )}
                         {job.state === 'failed' && (
                           <Button
                             variant="outline"
                             size="sm"
                             disabled={retryingId === job.id || retryingAll || deletingKey === `upload:${job.id}`}
-                            onClick={() => void retryJob(job.id)}
+                            onClick={() => void retryJob(job.id, false)}
                           >
                             {retryingId === job.id ? <Spinner /> : <RotateCcw />}
                             重试
                           </Button>
                         )}
-                        {(job.state === 'failed' || job.state === 'completed') && (
+                        {(job.state === 'failed' || job.state === 'completed' || job.state === 'skipped') && (
                           <Button
                             variant="ghost"
                             size="icon-sm"

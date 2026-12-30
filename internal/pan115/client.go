@@ -35,8 +35,9 @@ type Endpoints struct {
 
 // Client is MiniSTRM's Go client for 115 cloud storage APIs (supports both Cookie and official Open API).
 type Client struct {
-	httpClient  *http.Client
-	authMode    string // "cookie" or "open"
+	httpClient       *http.Client
+	uploadHTTPClient *http.Client // optional streaming client with no total Timeout for OSS uploads
+	authMode         string       // "cookie" or "open"
 	cookie      string
 	appID       string
 	accessTok   string
@@ -61,6 +62,22 @@ func WithHTTPClient(hc *http.Client) Option {
 			c.httpClient = hc
 		}
 	}
+}
+
+// WithUploadHTTPClient injects a streaming HTTP client (no total request timeout) for OSS multipart uploads.
+func WithUploadHTTPClient(hc *http.Client) Option {
+	return func(c *Client) {
+		if hc != nil {
+			c.uploadHTTPClient = hc
+		}
+	}
+}
+
+func (c *Client) uploadClient() *http.Client {
+	if c.uploadHTTPClient != nil {
+		return c.uploadHTTPClient
+	}
+	return c.httpClient
 }
 
 // WithEndpoints overrides 115 API origins.

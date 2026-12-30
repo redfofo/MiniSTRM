@@ -52,9 +52,14 @@ type UploadResumeState struct {
 	CompletedParts map[int]string // partNumber -> ETag
 }
 
+// ErrRapidMiss is returned when UploadOptions.RapidCheckOnly is true and 115 does not instant-hit.
+var ErrRapidMiss = errors.New("115 rapid upload not hit")
+
 // UploadOptions tunes local-to-115 uploading.
 type UploadOptions struct {
 	ChunkSize       int64
+	KnownSHA1       string
+	RapidCheckOnly  bool
 	Resume          *UploadResumeState
 	OnMultipartInit func(uploadID, bucket, object string)
 	OnPartDone      func(partNumber int, etag string, size int64)
@@ -111,6 +116,27 @@ func (w *preIDWriter) Write(p []byte) (int, error) {
 	}
 	w.remaining -= int64(len(chunk))
 	return len(p), nil
+}
+
+func computeFilePreID(localPath string) (string, int64, error) {
+	f, err := os.Open(localPath)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		return "", 0, err
+	}
+	size := st.Size()
+	if size == 0 {
+		return "", 0, nil
+	}
+	preH := sha1.New()
+	if _, err := io.CopyN(preH, f, preIDMaxBytes); err != nil && !errors.Is(err, io.EOF) {
+		return "", 0, err
+	}
+	return strings.ToUpper(hex.EncodeToString(preH.Sum(nil))), size, nil
 }
 
 func computeFileSHA1AndPreIDWithProgress(localPath string, onProgress func(done, total int64)) (string, string, int64, error) {
@@ -301,8 +327,11 @@ func (c *Client) fetchOSSCredentials(ctx context.Context) (OSSCredentials, error
 // and falling back to Aliyun OSS multipart upload when the file is not yet on 115.
 func (c *Client) UploadFile(ctx context.Context, localPath, parentID, remoteName string, opts UploadOptions) (UploadResult, error) {
 	res, err := c.uploadFileOnce(ctx, localPath, parentID, remoteName, opts)
-	if err != nil && !isLocalFileError(err) && c.shouldFallback(ctx) {
-		fbRes, fbErr := c.fallback.UploadFile(ctx, localPath, parentID, remoteName, opts)
+	if err != nil && !isLocalFileError(err) && !errors.Is(err, ErrRapidMiss) && c.shouldFallback(ctx) {
+		fbOpts := opts
+		// Clear resume state so fallback never pairs primary upload's parts with a new UploadId.
+		fbOpts.Resume = nil
+		fbRes, fbErr := c.fallback.UploadFile(ctx, localPath, parentID, remoteName, fbOpts)
 		if fbErr == nil {
 			return fbRes, nil
 		}
@@ -348,13 +377,21 @@ func (c *Client) uploadFileOnce(ctx context.Context, localPath, parentID, remote
 	if parentID == "" {
 		parentID = "0"
 	}
-	var hashProgress func(done, total int64)
-	if opts.OnPhase != nil {
-		hashProgress = func(done, total int64) {
-			opts.OnPhase("hashing", done, total)
+	var fileSHA1, preID string
+	var size int64
+	var err error
+	if known := strings.ToUpper(strings.TrimSpace(opts.KnownSHA1)); known != "" {
+		preID, size, err = computeFilePreID(localPath)
+		fileSHA1 = known
+	} else {
+		var hashProgress func(done, total int64)
+		if opts.OnPhase != nil {
+			hashProgress = func(done, total int64) {
+				opts.OnPhase("hashing", done, total)
+			}
 		}
+		fileSHA1, preID, size, err = computeFileSHA1AndPreIDWithProgress(localPath, hashProgress)
 	}
-	fileSHA1, preID, size, err := computeFileSHA1AndPreIDWithProgress(localPath, hashProgress)
 	if err != nil {
 		return UploadResult{}, err
 	}
@@ -400,6 +437,15 @@ func (c *Client) uploadFileOnce(ctx context.Context, localPath, parentID, remote
 	}
 	if initRes.Status != 1 {
 		return UploadResult{}, fmt.Errorf("115 upload init failed (status=%d msg=%s)", initRes.Status, initRes.RequestError)
+	}
+	if opts.RapidCheckOnly {
+		return UploadResult{
+			Name:         remoteName,
+			Size:         size,
+			SHA1:         fileSHA1,
+			InstantHit:   false,
+			RemoteParent: parentID,
+		}, ErrRapidMiss
 	}
 	creds, err := c.fetchOSSCredentials(ctx)
 	if err != nil {
@@ -552,7 +598,7 @@ func (c *Client) uploadOSSMultipart(
 			partReq.ContentLength = int64(n)
 			partReq.Header.Set("Content-Type", "application/octet-stream")
 			signOSSRequest(partReq, creds, canonObj+fmt.Sprintf("?partNumber=%d&uploadId=%s", partNum, uploadID), "application/octet-stream")
-			partResp, err := c.httpClient.Do(partReq)
+			partResp, err := c.uploadClient().Do(partReq)
 			if err != nil {
 				partErr = err
 			} else {
@@ -614,7 +660,7 @@ func (c *Client) uploadOSSMultipart(
 		doneReq.Header.Set("x-oss-callback-var", base64.StdEncoding.EncodeToString([]byte(initRes.CallbackVar)))
 	}
 	signOSSRequest(doneReq, creds, canonObj+fmt.Sprintf("?uploadId=%s", uploadID), "application/xml")
-	doneResp, err := c.httpClient.Do(doneReq)
+	doneResp, err := c.uploadClient().Do(doneReq)
 	if err != nil {
 		return nil, err
 	}
@@ -627,8 +673,9 @@ func (c *Client) uploadOSSMultipart(
 		return nil, &HTTPError{Code: doneResp.StatusCode, Message: formatOSSError("OSS complete multipart failed", doneBody)}
 	}
 	var cb map[string]any
-	if len(doneBody) > 0 && doneBody[0] == '{' {
-		_ = json.Unmarshal(doneBody, &cb)
+	trimmedDone := bytes.TrimSpace(doneBody)
+	if len(trimmedDone) > 0 && trimmedDone[0] == '{' {
+		_ = json.Unmarshal(trimmedDone, &cb)
 	}
 	return cb, nil
 }

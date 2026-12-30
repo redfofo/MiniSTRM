@@ -111,7 +111,9 @@ export function uploadStateLabel(state?: string): string {
     case 'uploading':
       return '上传中';
     case 'pending':
-      return '等待中';
+      return '等待秒传';
+    case 'skipped':
+      return '已跳过';
     case 'hashing':
       return '校验中';
     case 'checking':
@@ -365,6 +367,10 @@ export interface UploadJob {
   state: string;
   upload_mode?: 'rapid' | 'upload' | '' | string;
   attempt: number;
+  rapid_checks?: number;
+  delay_max_checks?: number;
+  next_check_at?: string;
+  local_strm_path?: string;
   file_id: string;
   pick_code: string;
   last_error: string;
@@ -429,6 +435,10 @@ export interface UploadRule {
   generate_strm: boolean;
   include_exts: string;
   ignore_patterns: string;
+  delay_upload_enabled?: boolean;
+  delay_interval_minutes?: number;
+  delay_max_checks?: number;
+  delay_fallback_policy?: 'upload' | 'fail' | 'skip';
   enabled: boolean;
   created_at?: string;
   updated_at?: string;
@@ -511,7 +521,14 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     }
     throw new ApiError(res.status, msg);
   }
-  return (await res.json()) as T;
+  if (res.status === 204 || res.headers.get('content-length') === '0') {
+    return {} as T;
+  }
+  const text = await res.text();
+  if (!text.trim()) {
+    return {} as T;
+  }
+  return JSON.parse(text) as T;
 }
 
 export const api = {
@@ -585,11 +602,14 @@ export const api = {
 
   uploadJobs: (limit = 100) =>
     request<{ items: UploadJob[]; stats?: UploadStats }>(`/api/upload/jobs?limit=${limit}`),
-  retryUploadJob: (id: number) =>
-    request<Record<string, unknown>>(`/api/upload/jobs/${id}/retry`, { method: 'POST' }),
+  retryUploadJob: (id: number, force = false) =>
+    request<Record<string, unknown>>(`/api/upload/jobs/${id}/retry`, {
+      method: 'POST',
+      ...(force ? { body: JSON.stringify({ force: true }) } : {}),
+    }),
   deleteUploadJob: (id: number) =>
     request<{ ok: boolean; deleted: number }>(`/api/upload/jobs/${id}`, { method: 'DELETE' }),
-  clearUploadJobs: (scope: 'failed' | 'completed' | 'all') =>
+  clearUploadJobs: (scope: 'failed' | 'completed' | 'skipped' | 'all') =>
     request<{ ok: boolean; deleted: number }>('/api/upload/jobs/clear', {
       method: 'POST',
       body: JSON.stringify({ scope }),

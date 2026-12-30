@@ -31,6 +31,7 @@ type Service struct {
 	db  *database.DB
 
 	mu            sync.RWMutex
+	fileMu        sync.Mutex // serializes disk write+DB commit and DB delete+disk unlink
 	strmBaseURL   string
 	strmDir       string
 	encodeContent bool
@@ -166,6 +167,8 @@ func (s *Service) UpsertMediaAndSTRMTo(
 			needWrite = false
 		}
 	}
+	s.fileMu.Lock()
+	defer s.fileMu.Unlock()
 	if needWrite {
 		if err := strm.AtomicWrite(strmPath, urlContent); err != nil {
 			return false, false, err
@@ -308,6 +311,8 @@ func (s *Service) UpsertSubtitleFile(
 		needDownload = false
 	}
 
+	s.fileMu.Lock()
+	defer s.fileMu.Unlock()
 	if needDownload {
 		if downloadFn == nil {
 			return false, false, errors.New("subtitle downloader unavailable")
@@ -387,6 +392,8 @@ ON CONFLICT(account_id, file_id) DO UPDATE SET
 // DeleteMediaTree removes a media file, companion subtitle files, or all indexed descendants
 // of a folder, deleting local files only after database references are gone and unshared.
 func (s *Service) DeleteMediaTree(ctx context.Context, accountID int64, fileOrFolderID string) (int, error) {
+	s.fileMu.Lock()
+	defer s.fileMu.Unlock()
 	var targets []struct {
 		fileID   string
 		strmPath string
@@ -509,22 +516,27 @@ func (s *Service) RefreshPlaybackURLs(ctx context.Context, baseURL string, encod
 	type record struct {
 		strmPath   string
 		remotePath string
+		fileID     string
 		pickCode   string
 	}
 	var records []record
 	rows, err := s.db.Query(ctx,
-		`SELECT strm_path, COALESCE(NULLIF(remote_path,''), source_path, target_path, source_name), pick_code FROM media_files WHERE status='ready' AND strm_path<>''`,
+		`SELECT strm_path, COALESCE(NULLIF(remote_path,''), source_path, target_path, source_name), file_id, pick_code FROM media_files WHERE status='ready' AND strm_path<>''`,
 	)
 	if err != nil {
 		return 0, err
 	}
 	for rows.Next() {
 		var r record
-		if err := rows.Scan(&r.strmPath, &r.remotePath, &r.pickCode); err != nil {
+		if err := rows.Scan(&r.strmPath, &r.remotePath, &r.fileID, &r.pickCode); err != nil {
 			_ = rows.Close()
 			return 0, err
 		}
 		records = append(records, r)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return 0, err
 	}
 	_ = rows.Close()
 
@@ -541,7 +553,7 @@ func (s *Service) RefreshPlaybackURLs(ctx context.Context, baseURL string, encod
 		if err != nil {
 			continue
 		}
-		next := strm.RenderPlaybackURL(s.STRMTemplate(), baseURL, "", r.pickCode, r.remotePath, encodeContent)
+		next := strm.RenderPlaybackURL(s.STRMTemplate(), baseURL, r.fileID, r.pickCode, r.remotePath, encodeContent)
 		if strings.TrimSpace(string(prevBytes)) == next {
 			continue
 		}

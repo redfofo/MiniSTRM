@@ -42,7 +42,8 @@ var downloadForwardHeaders = []string{
 
 // Server exposes MiniSTRM's Go playback, Emby interception, SSE logs, and control API routes.
 type Server struct {
-	cfg        config.Config
+	cfgMu          sync.RWMutex
+	cfg            config.Config
 	db         *database.DB
 	logs       *observability.LiveLogBuffer
 	logger     *slog.Logger
@@ -127,6 +128,18 @@ func (s *Server) SetEmbyUpstreamHook(fn func(string) error) {
 	s.onEmbyUpstream = fn
 }
 
+func (s *Server) configSnapshot() config.Config {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	return s.cfg
+}
+
+func (s *Server) getEmbyProxy() *httputil.ReverseProxy {
+	s.cfgMu.RLock()
+	defer s.cfgMu.RUnlock()
+	return s.embyProxy
+}
+
 func (s *Server) applyEmbyUpstream(raw string) error {
 	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
 	var rp *httputil.ReverseProxy
@@ -147,8 +160,10 @@ func (s *Server) applyEmbyUpstream(raw string) error {
 			return err
 		}
 	}
+	s.cfgMu.Lock()
 	s.embyProxy = rp
 	s.cfg.EmbyUpstream = trimmed
+	s.cfgMu.Unlock()
 	return nil
 }
 
@@ -486,7 +501,8 @@ func (s *Server) handleEmbySessionEvent(stopped bool, stripPrefix string) http.H
 
 func (s *Server) handleEmbyVideoProxy(stripPrefix string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if s.embyProxy == nil {
+		rp := s.getEmbyProxy()
+		if rp == nil {
 			http.Error(w, "Emby proxy not configured", http.StatusServiceUnavailable)
 			return
 		}
@@ -495,7 +511,8 @@ func (s *Server) handleEmbyVideoProxy(stripPrefix string) http.HandlerFunc {
 		}
 		// For direct stream requests (/Videos/{itemId}/stream|original...), try resolving the
 		// underlying 115 pickcode via Emby API and issuing a 302 directly to the 115 CDN.
-		if (r.Method == http.MethodGet || r.Method == http.MethodHead) && s.cfg.EmbyAPIKey != "" && s.cfg.EmbyUpstream != "" {
+		snap := s.configSnapshot()
+		if (r.Method == http.MethodGet || r.Method == http.MethodHead) && snap.EmbyAPIKey != "" && snap.EmbyUpstream != "" {
 			if itemID, isStream := parseEmbyVideoStreamPath(r.URL.Path); isStream {
 				if pickCode, filePath, ok := s.resolveEmbyItem115Target(r, itemID); ok {
 					fileName := path.Base(strings.ReplaceAll(filePath, "\\", "/"))
@@ -511,7 +528,7 @@ func (s *Server) handleEmbyVideoProxy(stripPrefix string) http.HandlerFunc {
 				}
 			}
 		}
-		s.embyProxy.ServeHTTP(w, r)
+		rp.ServeHTTP(w, r)
 	}
 }
 
@@ -581,9 +598,10 @@ func extractPickCodeFromSTRMURL(raw string) (pickCode, filePath string, ok bool)
 }
 
 func (s *Server) handleEmbyPlaybackInfo(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.EmbyUpstream == "" {
-		if s.embyProxy != nil {
-			s.embyProxy.ServeHTTP(w, r)
+	snap := s.configSnapshot()
+	if snap.EmbyUpstream == "" {
+		if rp := s.getEmbyProxy(); rp != nil {
+			rp.ServeHTTP(w, r)
 			return
 		}
 		http.Error(w, "Emby proxy not configured", http.StatusServiceUnavailable)
@@ -593,7 +611,7 @@ func (s *Server) handleEmbyPlaybackInfo(w http.ResponseWriter, r *http.Request) 
 	if strings.HasPrefix(strings.ToLower(targetPath), "/emby/") {
 		targetPath = targetPath[len("/emby"):]
 	}
-	upstreamURL := s.cfg.EmbyUpstream + targetPath
+	upstreamURL := snap.EmbyUpstream + targetPath
 	if r.URL.RawQuery != "" {
 		upstreamURL += "?" + r.URL.RawQuery
 	}

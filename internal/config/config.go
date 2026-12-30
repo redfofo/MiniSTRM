@@ -13,19 +13,38 @@ import (
 	"ministrm/internal/pan115"
 )
 
+// Default threshold below which files skip delayed rapid-check and upload directly.
+const DelayUploadMinBytes int64 = 10 * 1024 * 1024
+
 // WatchRule describes one local directory monitored for uploads to a 115 or CloudDrive2 folder.
 type WatchRule struct {
-	ID             int64    `json:"id" yaml:"id"`
-	Name           string   `json:"name" yaml:"name"`
-	LocalDir       string   `json:"local_dir" yaml:"local_dir"`
-	TargetType     string   `json:"target_type" yaml:"target_type"` // "115" (default) | "cd2"
-	RemotePath     string   `json:"remote_path" yaml:"remote_path"`
-	STRMDir        string   `json:"strm_dir" yaml:"strm_dir"`
-	DeleteLocal    bool     `json:"delete_local" yaml:"delete_local"`
-	GenerateSTRM   bool     `json:"generate_strm" yaml:"generate_strm"`
-	IncludeExts    []string `json:"include_exts" yaml:"include_exts"`
-	IgnorePatterns []string `json:"ignore_patterns" yaml:"ignore_patterns"`
-	Enabled        bool     `json:"enabled" yaml:"enabled"`
+	ID                   int64    `json:"id" yaml:"id"`
+	Name                 string   `json:"name" yaml:"name"`
+	LocalDir             string   `json:"local_dir" yaml:"local_dir"`
+	TargetType           string   `json:"target_type" yaml:"target_type"` // "115" (default) | "cd2"
+	RemotePath           string   `json:"remote_path" yaml:"remote_path"`
+	STRMDir              string   `json:"strm_dir" yaml:"strm_dir"`
+	DeleteLocal          bool     `json:"delete_local" yaml:"delete_local"`
+	GenerateSTRM         bool     `json:"generate_strm" yaml:"generate_strm"`
+	IncludeExts          []string `json:"include_exts" yaml:"include_exts"`
+	IgnorePatterns       []string `json:"ignore_patterns" yaml:"ignore_patterns"`
+	DelayUploadEnabled   bool     `json:"delay_upload_enabled" yaml:"delay_upload_enabled"`
+	DelayIntervalMinutes int      `json:"delay_interval_minutes" yaml:"delay_interval_minutes"`
+	DelayMaxChecks       int      `json:"delay_max_checks" yaml:"delay_max_checks"`
+	DelayFallbackPolicy  string   `json:"delay_fallback_policy" yaml:"delay_fallback_policy"` // "upload" | "fail" | "skip"
+	Enabled              bool     `json:"enabled" yaml:"enabled"`
+}
+
+// NormalizeDelayFallbackPolicy returns "upload" (default), "fail", or "skip".
+func NormalizeDelayFallbackPolicy(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "fail":
+		return "fail"
+	case "skip":
+		return "skip"
+	default:
+		return "upload"
+	}
 }
 
 // NormalizeUploadTargetType returns "cd2" or "115" (default).

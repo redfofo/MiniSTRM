@@ -37,6 +37,7 @@ func (s *Server) registerFrontendRoutes() {
 			s.mux.HandleFunc("GET /{$}", s.handleSPAShell)
 		} else {
 			s.mux.HandleFunc("GET "+route, s.handleSPAShell)
+			s.mux.HandleFunc("GET "+route+"/", s.handleSPAShell)
 		}
 	}
 }

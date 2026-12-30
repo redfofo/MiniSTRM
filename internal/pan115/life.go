@@ -88,13 +88,13 @@ func (c *Client) fetchLifeEventsForApp(ctx context.Context, app string, fromID i
 			if ev.FileID == "" {
 				continue
 			}
+			if _, skip := IgnoredBehaviorTypes[ev.Type]; skip {
+				continue
+			}
 			if _, dup := seen[ev.FileID]; dup {
 				continue
 			}
 			seen[ev.FileID] = struct{}{}
-			if _, skip := IgnoredBehaviorTypes[ev.Type]; skip {
-				continue
-			}
 			out = append(out, ev)
 		}
 		offset += len(list)

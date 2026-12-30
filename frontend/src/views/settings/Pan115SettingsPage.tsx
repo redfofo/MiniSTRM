@@ -112,7 +112,7 @@ export default function Pan115SettingsPage() {
         cd2_upload_immediately: cd2Immediate,
       });
       setCD2Token('');
-      toast.success('已保存（115 策略与 CD2 配置立即生效，定时同步与上传参数重启容器后生效）');
+      toast.success('已保存（115 策略、CD2 配置与定时同步立即生效；临时目录与上传参数重启容器后生效）');
       await queryClient.invalidateQueries({ queryKey: ['bootstrap'] });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : '保存失败');
@@ -128,7 +128,7 @@ export default function Pan115SettingsPage() {
   return (
     <>
       <form onSubmit={save} className="flex flex-col gap-4">
-        <Section id="p115-strategy" title="接口策略" tip="保存后立即生效。">
+        <Section id="p115-strategy" title="接口策略" tip="策略保存后立即生效；临时目录重启后生效。">
           <div className="grid gap-3 sm:grid-cols-2">
             {[
               { id: 'st-global', label: '全局默认', value: globalStrategy, set: setGlobalStrategy },
