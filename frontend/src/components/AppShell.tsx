@@ -142,7 +142,7 @@ function AccountMenu() {
     queryFn: api.bootstrap,
     staleTime: 60_000,
   });
-  const version = bootstrap.data?.version || '0.1.9';
+  const version = bootstrap.data?.version || '0.1.10';
 
   async function signOut() {
     if (loggingOut) return;

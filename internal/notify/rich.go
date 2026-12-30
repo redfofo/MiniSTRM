@@ -142,17 +142,11 @@ func joinRulesText(ruleSet map[string]struct{}) string {
 func compactUploadModeSummary(instant, uploaded int) string {
 	switch {
 	case instant > 0 && uploaded == 0:
-		if instant == 1 {
-			return "秒传"
-		}
-		return fmt.Sprintf("%d 秒传", instant)
+		return "秒传"
 	case uploaded > 0 && instant == 0:
-		if uploaded == 1 {
-			return "上传"
-		}
-		return fmt.Sprintf("%d 上传", uploaded)
+		return "上传"
 	default:
-		return fmt.Sprintf("%d 秒传 / %d 上传", instant, uploaded)
+		return fmt.Sprintf("秒传 %d / 上传 %d", instant, uploaded)
 	}
 }
 

@@ -159,7 +159,7 @@ func TestFormatUploadSTRMMergesSameShowAcrossSeasons(t *testing.T) {
 		"S01E11–E12 · S02E09",
 		"4.0 GB",
 		"1080p",
-		"⚡ 2 秒传 / ⬆️ 1 上传",
+		"⚡ 秒传 2 / ⬆️ 上传 1",
 		"<blockquote expandable>",
 		"动漫上传",
 	} {

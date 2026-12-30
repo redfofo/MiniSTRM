@@ -77,7 +77,7 @@ func TestFormatRichMessagesCompactTables(t *testing.T) {
 		"S01E26–E27",
 		"ADWeb",
 		"mplink",
-		"2 秒传",
+		"<td><b>秒传</b></td>",
 		"1080p NF WEB-DL x264 DDP 5.1",
 		"<details><summary>展开明细（2 集）</summary>",
 	} {

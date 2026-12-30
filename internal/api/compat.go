@@ -162,7 +162,7 @@ FROM media_files ORDER BY updated_at DESC LIMIT 100`); err == nil {
 
 	running, last := s.sync.Status()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version":               "0.1.9",
+		"version":               "0.1.10",
 		"accounts":                       accounts,
 		"emby_bindings":                  bindings,
 		"qr_clients":                     qrClients,
@@ -307,7 +307,7 @@ func (s *Server) handleLogsDownload(w http.ResponseWriter, _ *http.Request) {
 	mw, err := zw.Create("meta.json")
 	if err == nil {
 		meta, _ := json.Marshal(map[string]any{
-			"version":      "0.1.9",
+			"version":      "0.1.10",
 			"exported_at":  time.Now().UTC().Format(time.RFC3339),
 			"runtime":      "go",
 		})
