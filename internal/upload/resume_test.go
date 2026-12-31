@@ -307,3 +307,89 @@ func TestCompleteMultipartFailureClearsStaleResumeState(t *testing.T) {
 		t.Fatalf("expected stale resume state cleared, got upload_id=%q parts=%d", savedUploadID, savedParts)
 	}
 }
+
+func TestCompleteCallback10002ClearsStaleResumeState(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	watchDir := filepath.Join(tmp, "watch")
+	if err := os.MkdirAll(watchDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	localFile := filepath.Join(watchDir, "Ep10002.mkv")
+	if err := os.WriteFile(localFile, []byte("episode-10002-data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	db, err := database.Open(filepath.Join(tmp, "ministrm.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Initialize(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := database.UTCNow()
+	_, _ = db.Exec(ctx,
+		`INSERT INTO accounts(name, client_type, cookie_path, role, enabled, created_at, updated_at) VALUES('Main','web','UID=1_A_1','main',1,?,?)`,
+		now, now,
+	)
+
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/files":
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": true, "count": 0, "data": []any{}})
+		case r.URL.Path == "/4.0/initupload.php":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": 1, "bucket": "bkt", "object": "obj/Ep10002.mkv",
+			})
+		case r.URL.Path == "/3.0/getuploadinfo.php":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"endpoint": srvURL + "/oss", "gettokenurl": srvURL + "/3.0/gettoken.php",
+			})
+		case r.URL.Path == "/3.0/gettoken.php":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"AccessKeyId": "ak", "AccessKeySecret": "sk", "SecurityToken": "st",
+			})
+		case r.Method == http.MethodPost && r.URL.Query().Has("uploads"):
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = io.WriteString(w, `<InitiateMultipartUploadResult><UploadId>cb-10002-id</UploadId></InitiateMultipartUploadResult>`)
+		case r.Method == http.MethodPut:
+			_, _ = io.Copy(io.Discard, r.Body)
+			w.Header().Set("ETag", `"etag-1"`)
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && r.URL.Query().Get("uploadId") == "cb-10002-id":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state":   false,
+				"code":    10002,
+				"message": "校验文件失败，请重新上传。",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	cfg := config.Config{STRMDir: filepath.Join(tmp, "media"), UploadChunkSize: 1024, UploadStableDuration: 20 * time.Millisecond}
+	lc := lifecycle.NewService(cfg, db)
+	svc := NewService(cfg, db, lc, func(c string) *pan115.Client {
+		return pan115.NewClient(c, pan115.WithEndpoints(pan115.Endpoints{WebAPI: srv.URL, UplbAPI: srv.URL}))
+	}, nil)
+	rule := config.WatchRule{LocalDir: watchDir, RemotePath: "/", IncludeExts: config.DefaultVideoExts}
+
+	if _, err := svc.ProcessFile(ctx, rule, localFile); err == nil {
+		t.Fatal("expected callback 10002 failure")
+	}
+	var savedUploadID string
+	var savedParts int
+	if err := db.QueryRow(ctx, `SELECT oss_upload_id FROM upload_jobs WHERE local_path=?`, localFile).Scan(&savedUploadID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(ctx, `SELECT COUNT(*) FROM upload_parts`).Scan(&savedParts); err != nil {
+		t.Fatal(err)
+	}
+	if savedUploadID != "" || savedParts != 0 {
+		t.Fatalf("expected stale resume state cleared on 10002 callback error, got upload_id=%q parts=%d", savedUploadID, savedParts)
+	}
+}

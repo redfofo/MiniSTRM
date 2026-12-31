@@ -55,16 +55,48 @@ type UploadResumeState struct {
 // ErrRapidMiss is returned when UploadOptions.RapidCheckOnly is true and 115 does not instant-hit.
 var ErrRapidMiss = errors.New("115 rapid upload not hit")
 
+// ErrUploadCallbackFailed indicates OSS merged the multipart object but 115's
+// callback rejected it (for example API error 10002).
+var ErrUploadCallbackFailed = errors.New("OSS complete multipart callback failed")
+
+const defaultRapidRecheckInterval = 10 * time.Minute
+
+type uploadCallbackError struct {
+	size    int64
+	parts   int
+	resumed int
+	elapsed time.Duration
+	err     error
+}
+
+func (e *uploadCallbackError) Error() string {
+	return fmt.Sprintf("OSS complete multipart callback failed (size=%d parts=%d resumed=%d elapsed=%s): %v",
+		e.size, e.parts, e.resumed, e.elapsed.Round(time.Second), e.err)
+}
+
+func (e *uploadCallbackError) Unwrap() error { return e.err }
+
+func (e *uploadCallbackError) Is(target error) bool {
+	return target == ErrUploadCallbackFailed
+}
+
+type ossUploadMeta struct {
+	parts   int
+	resumed int
+	elapsed time.Duration
+}
+
 // UploadOptions tunes local-to-115 uploading.
 type UploadOptions struct {
-	ChunkSize       int64
-	KnownSHA1       string
-	RapidCheckOnly  bool
-	Resume          *UploadResumeState
-	OnMultipartInit func(uploadID, bucket, object string)
-	OnPartDone      func(partNumber int, etag string, size int64)
-	OnProgress      func(uploaded, total int64)
-	OnPhase         func(phase string, done, total int64)
+	ChunkSize            int64
+	KnownSHA1            string
+	RapidCheckOnly       bool
+	RapidRecheckInterval time.Duration // 0 defaults to 10m; negative disables mid-upload rapid checks
+	Resume               *UploadResumeState
+	OnMultipartInit      func(uploadID, bucket, object string)
+	OnPartDone           func(partNumber int, etag string, size int64)
+	OnProgress           func(uploaded, total int64)
+	OnPhase              func(phase string, done, total int64)
 }
 
 type progressReader struct {
@@ -330,7 +362,7 @@ func (c *Client) fetchOSSCredentials(ctx context.Context) (OSSCredentials, error
 // and falling back to Aliyun OSS multipart upload when the file is not yet on 115.
 func (c *Client) UploadFile(ctx context.Context, localPath, parentID, remoteName string, opts UploadOptions) (UploadResult, error) {
 	res, err := c.uploadFileOnce(ctx, localPath, parentID, remoteName, opts)
-	if err != nil && !isLocalFileError(err) && !errors.Is(err, ErrRapidMiss) && c.shouldFallback(ctx) {
+	if err != nil && !isLocalFileError(err) && !errors.Is(err, ErrRapidMiss) && !errors.Is(err, ErrUploadCallbackFailed) && c.shouldFallback(ctx) {
 		fbOpts := opts
 		// Clear resume state so fallback never pairs primary upload's parts with a new UploadId.
 		fbOpts.Resume = nil
@@ -371,6 +403,35 @@ func formatOSSError(prefix string, body []byte) string {
 		trimmed = trimmed[:200] + "..."
 	}
 	return fmt.Sprintf("%s: %s", prefix, trimmed)
+}
+
+func (c *Client) tryRapidCheck(ctx context.Context, localPath, parentID, remoteName, fileSHA1, preID string, size int64) (UploadResult, bool, error) {
+	initRes, err := c.uploadInitWithPreID(ctx, remoteName, size, fileSHA1, preID, parentID, "", "")
+	if err != nil {
+		return UploadResult{}, false, err
+	}
+	if initRes.Status == 7 && initRes.SignKey != "" && initRes.SignCheck != "" {
+		signVal, err := computeLocalRangeSHA1(localPath, initRes.SignCheck)
+		if err != nil {
+			return UploadResult{}, false, err
+		}
+		initRes, err = c.uploadInitWithPreID(ctx, remoteName, size, fileSHA1, preID, parentID, initRes.SignKey, signVal)
+		if err != nil {
+			return UploadResult{}, false, err
+		}
+	}
+	if initRes.Status == 2 {
+		return UploadResult{
+			FileID:       initRes.FileID,
+			PickCode:     initRes.PickCode,
+			Name:         remoteName,
+			Size:         size,
+			SHA1:         fileSHA1,
+			InstantHit:   true,
+			RemoteParent: parentID,
+		}, true, nil
+	}
+	return UploadResult{}, false, nil
 }
 
 func (c *Client) uploadFileOnce(ctx context.Context, localPath, parentID, remoteName string, opts UploadOptions) (UploadResult, error) {
@@ -464,14 +525,51 @@ func (c *Client) uploadFileOnce(ctx context.Context, localPath, parentID, remote
 	if opts.OnPhase != nil {
 		opts.OnPhase("uploading", 0, size)
 	}
-	cbResp, err := c.uploadOSSMultipart(ctx, creds, initRes, localPath, size, chunkSize, opts)
+	rapidInterval := opts.RapidRecheckInterval
+	if rapidInterval == 0 {
+		rapidInterval = defaultRapidRecheckInterval
+	}
+	var midRapidCheck func() (UploadResult, bool, error)
+	if rapidInterval > 0 {
+		midRapidCheck = func() (UploadResult, bool, error) {
+			return c.tryRapidCheck(ctx, localPath, parentID, remoteName, fileSHA1, preID, size)
+		}
+	}
+	cbResp, rapidRes, meta, err := c.uploadOSSMultipart(ctx, creds, initRes, localPath, size, chunkSize, opts, rapidInterval, midRapidCheck)
 	if err != nil {
 		return UploadResult{}, err
 	}
+	if rapidRes != nil {
+		if opts.OnPhase != nil {
+			opts.OnPhase("rapid_hit", size, size)
+		}
+		if opts.OnProgress != nil {
+			opts.OnProgress(size, size)
+		}
+		return *rapidRes, nil
+	}
 	if cbResp != nil {
 		if _, hasState := cbResp["state"]; hasState {
-			if err := CheckResponse(cbResp); err != nil {
-				return UploadResult{}, err
+			if cbErr := CheckResponse(cbResp); cbErr != nil {
+				// Another uploader may have completed the exact same file during a long
+				// multipart upload (115 returns 10002 on callback); re-check rapid upload
+				// once before failing and resetting resume state.
+				if hitRes, hit, _ := c.tryRapidCheck(ctx, localPath, parentID, remoteName, fileSHA1, preID, size); hit {
+					if opts.OnPhase != nil {
+						opts.OnPhase("rapid_hit", size, size)
+					}
+					if opts.OnProgress != nil {
+						opts.OnProgress(size, size)
+					}
+					return hitRes, nil
+				}
+				return UploadResult{}, &uploadCallbackError{
+					size:    size,
+					parts:   meta.parts,
+					resumed: meta.resumed,
+					elapsed: meta.elapsed,
+					err:     cbErr,
+				}
 			}
 		}
 	}
@@ -614,7 +712,12 @@ func (c *Client) uploadOSSMultipart(
 	totalSize int64,
 	chunkSize int64,
 	opts UploadOptions,
-) (map[string]any, error) {
+	rapidInterval time.Duration,
+	midRapidCheck func() (UploadResult, bool, error),
+) (map[string]any, *UploadResult, ossUploadMeta, error) {
+	startedAt := time.Now()
+	lastRapidCheck := startedAt
+	var meta ossUploadMeta
 	bucket := initRes.Bucket
 	object := initRes.Object
 	uploadID := ""
@@ -635,24 +738,24 @@ func (c *Client) uploadOSSMultipart(
 	if uploadID == "" {
 		initReq, err := http.NewRequestWithContext(ctx, http.MethodPost, objectBase+"?uploads", nil)
 		if err != nil {
-			return nil, err
+			return nil, nil, meta, err
 		}
 		signOSSRequest(initReq, creds, canonObj+"?uploads", "")
 		initResp, err := c.httpClient.Do(initReq)
 		if err != nil {
-			return nil, err
+			return nil, nil, meta, err
 		}
 		initBody, err := io.ReadAll(initResp.Body)
 		_ = initResp.Body.Close()
 		if err != nil {
-			return nil, err
+			return nil, nil, meta, err
 		}
 		if initResp.StatusCode >= 400 {
-			return nil, &HTTPError{Code: initResp.StatusCode, Message: formatOSSError("OSS init multipart failed", initBody)}
+			return nil, nil, meta, &HTTPError{Code: initResp.StatusCode, Message: formatOSSError("OSS init multipart failed", initBody)}
 		}
 		var initXML ossInitResult
 		if err := xml.Unmarshal(initBody, &initXML); err != nil || initXML.UploadID == "" {
-			return nil, fmt.Errorf("invalid OSS multipart init response")
+			return nil, nil, meta, fmt.Errorf("invalid OSS multipart init response")
 		}
 		uploadID = initXML.UploadID
 		if opts.OnMultipartInit != nil {
@@ -663,7 +766,7 @@ func (c *Client) uploadOSSMultipart(
 	// 2. Upload parts sequentially (constant memory, skips already-persisted parts on resume).
 	f, err := os.Open(localPath)
 	if err != nil {
-		return nil, err
+		return nil, nil, meta, err
 	}
 	defer f.Close()
 
@@ -671,18 +774,27 @@ func (c *Client) uploadOSSMultipart(
 	var uploaded int64
 	buf := make([]byte, chunkSize)
 	for partNum := 1; ; partNum++ {
+		if partNum > 1 && midRapidCheck != nil && rapidInterval > 0 && time.Since(lastRapidCheck) >= rapidInterval {
+			lastRapidCheck = time.Now()
+			if hitRes, hit, _ := midRapidCheck(); hit {
+				meta.parts = len(parts)
+				meta.elapsed = time.Since(startedAt)
+				return nil, &hitRes, meta, nil
+			}
+		}
 		n, readErr := io.ReadFull(f, buf)
 		if readErr == io.EOF && partNum > 1 {
 			break
 		}
 		if readErr != nil && readErr != io.ErrUnexpectedEOF && readErr != io.EOF {
-			return nil, readErr
+			return nil, nil, meta, readErr
 		}
 		if n == 0 && totalSize > 0 {
 			break
 		}
 		if prevETag, done := completed[partNum]; done && prevETag != "" {
 			parts = append(parts, ossCompletePart{PartNumber: partNum, ETag: prevETag})
+			meta.resumed++
 			uploaded += int64(n)
 			if opts.OnProgress != nil {
 				opts.OnProgress(uploaded, totalSize)
@@ -711,7 +823,7 @@ func (c *Client) uploadOSSMultipart(
 			}
 			partReq, err := http.NewRequestWithContext(ctx, http.MethodPut, objectBase+subRes, bodyReader)
 			if err != nil {
-				return nil, err
+				return nil, nil, meta, err
 			}
 			partReq.ContentLength = int64(n)
 			partReq.Header.Set("Content-Type", "application/octet-stream")
@@ -730,19 +842,19 @@ func (c *Client) uploadOSSMultipart(
 				}
 				partErr = &HTTPError{Code: partResp.StatusCode, Message: formatOSSError(fmt.Sprintf("OSS upload part %d failed", partNum), errBody)}
 				if partResp.StatusCode < 500 && partResp.StatusCode != http.StatusTooManyRequests {
-					return nil, partErr
+					return nil, nil, meta, partErr
 				}
 			}
 			if attempt < 2 {
 				select {
 				case <-ctx.Done():
-					return nil, ctx.Err()
+					return nil, nil, meta, ctx.Err()
 				case <-time.After(time.Duration(attempt+1) * 500 * time.Millisecond):
 				}
 			}
 		}
 		if partErr != nil {
-			return nil, partErr
+			return nil, nil, meta, partErr
 		}
 		if opts.OnPartDone != nil {
 			opts.OnPartDone(partNum, etag, int64(n))
@@ -756,6 +868,8 @@ func (c *Client) uploadOSSMultipart(
 			break
 		}
 	}
+	meta.parts = len(parts)
+	meta.elapsed = time.Since(startedAt)
 
 	// 3. Complete multipart upload with 115 callback headers.
 	if opts.OnPhase != nil {
@@ -763,12 +877,12 @@ func (c *Client) uploadOSSMultipart(
 	}
 	payload, err := xml.Marshal(ossCompleteRequest{Parts: parts})
 	if err != nil {
-		return nil, err
+		return nil, nil, meta, err
 	}
 	subRes := fmt.Sprintf("?uploadId=%s", url.QueryEscape(uploadID))
 	doneReq, err := http.NewRequestWithContext(ctx, http.MethodPost, objectBase+subRes, bytes.NewReader(payload))
 	if err != nil {
-		return nil, err
+		return nil, nil, meta, err
 	}
 	doneReq.Header.Set("Content-Type", "application/xml")
 	if initRes.Callback != "" {
@@ -780,29 +894,30 @@ func (c *Client) uploadOSSMultipart(
 	signOSSRequest(doneReq, creds, canonObj+fmt.Sprintf("?uploadId=%s", uploadID), "application/xml")
 	doneResp, err := c.uploadClient().Do(doneReq)
 	if err != nil {
-		return nil, err
+		return nil, nil, meta, err
 	}
 	doneBody, err := io.ReadAll(doneResp.Body)
 	_ = doneResp.Body.Close()
 	if err != nil {
-		return nil, err
+		return nil, nil, meta, err
 	}
+	meta.elapsed = time.Since(startedAt)
 	// Aliyun OSS returns HTTP 203 (CallbackFailed) when parts merge on OSS but the
 	// callback to 115 fails; treating anything outside 200/201 as an error prevents
 	// silent data loss when local files are deleted after upload.
 	if doneResp.StatusCode != http.StatusOK && doneResp.StatusCode != http.StatusCreated {
-		return nil, &HTTPError{Code: doneResp.StatusCode, Message: formatOSSError("OSS complete multipart failed", doneBody)}
+		return nil, nil, meta, &HTTPError{Code: doneResp.StatusCode, Message: formatOSSError("OSS complete multipart failed", doneBody)}
 	}
 	var cb map[string]any
 	trimmedDone := bytes.TrimSpace(doneBody)
 	if len(trimmedDone) > 0 && trimmedDone[0] == '{' {
 		if err := json.Unmarshal(trimmedDone, &cb); err != nil {
-			return nil, &HTTPError{Code: doneResp.StatusCode, Message: fmt.Sprintf("OSS complete multipart failed (invalid callback JSON): %v", err)}
+			return nil, nil, meta, &HTTPError{Code: doneResp.StatusCode, Message: fmt.Sprintf("OSS complete multipart failed (invalid callback JSON): %v", err)}
 		}
 	} else if initRes.Callback != "" {
-		return nil, &HTTPError{Code: doneResp.StatusCode, Message: formatOSSError("OSS complete multipart failed (callback returned non-JSON)", doneBody)}
+		return nil, nil, meta, &HTTPError{Code: doneResp.StatusCode, Message: formatOSSError("OSS complete multipart failed (callback returned non-JSON)", doneBody)}
 	}
-	return cb, nil
+	return cb, nil, meta, nil
 }
 
 func ossObjectURL(endpoint, bucket, object string) string {

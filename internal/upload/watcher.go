@@ -1548,8 +1548,13 @@ func shouldResetResumeState(err error) bool {
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, pan115.ErrUploadCallbackFailed) {
+		return true
+	}
 	msg := err.Error()
 	return strings.Contains(msg, "OSS complete multipart failed") ||
+		strings.Contains(msg, "OSS complete multipart callback failed") ||
+		strings.Contains(msg, "115 API error 10002:") ||
 		strings.Contains(msg, "NoSuchUpload") ||
 		strings.Contains(msg, "InvalidPart") ||
 		strings.Contains(msg, "InvalidPartOrder")
