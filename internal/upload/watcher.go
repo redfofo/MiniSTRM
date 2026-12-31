@@ -32,6 +32,9 @@ var ErrAlreadyUploading = errors.New("upload already in progress")
 // ErrDelayWaiting is returned when a delayed rapid-check job is not yet due for its next check.
 var ErrDelayWaiting = errors.New("upload delayed waiting for next rapid check")
 
+// errFallbackUploadNeeded signals rapidWorker to hand an exhausted delayed job to the normal upload queue.
+var errFallbackUploadNeeded = errors.New("rapid check missed; fallback upload queued")
+
 // Job represents one row in the upload_jobs table.
 type Job struct {
 	ID             int64  `json:"id"`
@@ -123,6 +126,7 @@ type Service struct {
 	rules                []config.WatchRule
 	candidates           map[string]*pendingCandidate
 	queued               map[string]struct{}
+	rapidQueued          map[string]struct{}
 	inFlight             map[string]struct{}
 	inFlightLocal        map[string]int
 	active               map[string]*activeUploadState
@@ -134,6 +138,7 @@ type Service struct {
 	cd2Client            *cd2.Client
 	delayMinBytes        int64
 	queue                chan pendingCandidate
+	rapidQueue           chan pendingCandidate
 	reloadCh             chan struct{}
 }
 
@@ -161,6 +166,7 @@ func NewService(
 		logger:               logger.With("logger", "ministrm.upload"),
 		candidates:           make(map[string]*pendingCandidate),
 		queued:               make(map[string]struct{}),
+		rapidQueued:          make(map[string]struct{}),
 		inFlight:             make(map[string]struct{}),
 		inFlightLocal:        make(map[string]int),
 		active:               make(map[string]*activeUploadState),
@@ -171,6 +177,7 @@ func NewService(
 		cd2UploadImmediately: cfg.CD2UploadImmediately,
 		delayMinBytes:        config.DelayUploadMinBytes,
 		queue:                make(chan pendingCandidate, 256),
+		rapidQueue:           make(chan pendingCandidate, 256),
 		reloadCh:             make(chan struct{}, 1),
 	}
 }
@@ -459,13 +466,16 @@ func splitCSV(raw string) []string {
 }
 
 // recoverStuckUploading resets orphaned 'uploading' rows left behind by a crash or restart.
+// Interrupted 115 jobs automatically return to 'pending' (preserving resume parts) unless
+// they appear to be crash-looping; CD2 uploads become 'failed' because they lack resume state.
 func (s *Service) recoverStuckUploading(ctx context.Context) {
 	if s.db == nil {
 		return
 	}
+	const maxAutoResumeAttempts = 5
 	now := database.UTCNow()
 	nowRFC := time.Now().UTC().Format(time.RFC3339)
-	// Delayed jobs that still have remaining rapid checks return to 'pending' and run on the next tick.
+	// Delayed jobs that still have remaining rapid checks return to 'pending' for rapidWorker.
 	res1, err := s.db.Exec(ctx, `
 UPDATE upload_jobs
 SET state='pending', next_check_at=?, last_error='', updated_at=?
@@ -477,16 +487,29 @@ WHERE state='uploading' AND target_type='115' AND delay_max_checks>0 AND rapid_c
 	} else if n, _ := res1.RowsAffected(); n > 0 {
 		s.logger.Info("已恢复中断的延迟秒传检测任务", "count", n)
 	}
-	// Other interrupted uploads become 'failed' so users can retry or clean them up (resume parts preserved).
+	// Interrupted 115 uploads auto-resume via the upload queue (keeping oss_upload_id & upload_parts).
+	// Guard against crash loops by capping non-rapid-check retries.
 	res2, err := s.db.Exec(ctx, `
+UPDATE upload_jobs
+SET state='pending', next_check_at=?, last_error='', updated_at=?
+WHERE state='uploading' AND target_type='115' AND (attempt - rapid_checks) < ?`,
+		nowRFC, now, maxAutoResumeAttempts,
+	)
+	if err != nil {
+		s.logger.Warn("恢复中断的 115 上传任务失败", "error", err)
+	} else if n, _ := res2.RowsAffected(); n > 0 {
+		s.logger.Info("已恢复中断的 115 上传任务，将自动续传", "count", n)
+	}
+	// Remaining interrupted uploads (e.g. CD2 or crash-looping 115 jobs) become 'failed' for manual retry.
+	res3, err := s.db.Exec(ctx, `
 UPDATE upload_jobs
 SET state='failed', next_check_at='', last_error='服务重启，任务中断，可手动重试', updated_at=?
 WHERE state='uploading'`,
 		now,
 	)
 	if err != nil {
-		s.logger.Warn("恢复中断的上传任务失败", "error", err)
-	} else if n, _ := res2.RowsAffected(); n > 0 {
+		s.logger.Warn("标记中断上传任务为失败时出错", "error", err)
+	} else if n, _ := res3.RowsAffected(); n > 0 {
 		s.logger.Info("已将中断的上传任务重置为失败状态", "count", n)
 	}
 }
@@ -530,6 +553,11 @@ func (s *Service) Run(ctx context.Context) error {
 			s.worker(ctx)
 		}()
 	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		s.rapidWorker(ctx)
+	}()
 
 	pollInterval := s.cfg.UploadPollInterval
 	if pollInterval <= 0 {
@@ -787,13 +815,13 @@ func (s *Service) writeLocalPlaceholderSTRM(rule config.WatchRule, localPath, re
 // ProcessFile uploads one local file synchronously under rule (used by workers and tests).
 // When rule.DelayUploadEnabled is true for 115 files > 10MB, it performs rapid-check scheduling.
 func (s *Service) ProcessFile(ctx context.Context, rule config.WatchRule, localPath string) (pan115.UploadResult, error) {
-	return s.processFile(ctx, rule, localPath, false)
+	return s.processFile(ctx, rule, localPath, false, false)
 }
 
 // ProcessFileNow skips delayed rapid-check scheduling and immediately runs normal 115 upload
 // (one rapid check inside UploadFile, then OSS multipart if not instant-hit).
 func (s *Service) ProcessFileNow(ctx context.Context, rule config.WatchRule, localPath string) (pan115.UploadResult, error) {
-	return s.processFile(ctx, rule, localPath, true)
+	return s.processFile(ctx, rule, localPath, true, false)
 }
 
 // IsInFlight reports whether localPath currently has an upload or rapid-check running.
@@ -803,7 +831,7 @@ func (s *Service) IsInFlight(localPath string) bool {
 	return s.inFlightLocal[localPath] > 0
 }
 
-func (s *Service) processFile(ctx context.Context, rule config.WatchRule, localPath string, forceUploadNow bool) (pan115.UploadResult, error) {
+func (s *Service) processFile(ctx context.Context, rule config.WatchRule, localPath string, forceUploadNow, rapidOnly bool) (pan115.UploadResult, error) {
 	info, err := os.Stat(localPath)
 	if err != nil {
 		return pan115.UploadResult{}, err
@@ -868,6 +896,9 @@ func (s *Service) processFile(ctx context.Context, rule config.WatchRule, localP
 	interval := time.Duration(max(rule.DelayIntervalMinutes, 1)) * time.Minute
 	fallbackPolicy := config.NormalizeDelayFallbackPolicy(rule.DelayFallbackPolicy)
 	if !useDelay {
+		if rapidOnly {
+			return pan115.UploadResult{}, errFallbackUploadNeeded
+		}
 		maxChecks = 0
 	}
 
@@ -957,8 +988,9 @@ ON CONFLICT(local_path, remote_path) DO UPDATE SET
 	var res pan115.UploadResult
 
 	if useDelay {
-		// On the final check when fallback is "upload", skip RapidCheckOnly to avoid calling initupload.php twice.
-		doRapidCheck := checksDone < maxChecks && !(checksDone+1 >= maxChecks && fallbackPolicy == "upload")
+		// On the final check when fallback is "upload", normal workers skip RapidCheckOnly to avoid
+		// calling initupload.php twice; rapidWorker still runs RapidCheckOnly so it never blocks on OSS uploads.
+		doRapidCheck := checksDone < maxChecks && (rapidOnly || !(checksDone+1 >= maxChecks && fallbackPolicy == "upload"))
 		if doRapidCheck {
 			res, err = client.UploadFile(ctx, localPath, parentID, filepath.Base(localPath), pan115.UploadOptions{
 				ChunkSize:      s.cfg.UploadChunkSize,
@@ -983,7 +1015,8 @@ ON CONFLICT(local_path, remote_path) DO UPDATE SET
 								"local", localPath, "strm", sp, "check", fmt.Sprintf("%d/%d", checksDone, maxChecks))
 						}
 					}
-					nextAt := time.Now().UTC().Add(interval).Format(time.RFC3339)
+					nextAtTime := time.Now().Add(interval)
+					nextAt := nextAtTime.UTC().Format(time.RFC3339)
 					_, _ = s.db.Exec(ctx, `
 UPDATE upload_jobs SET state='pending', sha1=?, rapid_checks=?, delay_max_checks=?, next_check_at=?, local_strm_path=?, last_error='', updated_at=?
 WHERE id=?`,
@@ -993,7 +1026,7 @@ WHERE id=?`,
 					s.logger.Info("秒传未命中，等待下次间隔检测",
 						"file", filepath.Base(localPath),
 						"checks", fmt.Sprintf("%d/%d", checksDone, maxChecks),
-						"next_check_at", nextAt,
+						"next_check_at", nextAtTime.Local().Format(time.RFC3339),
 					)
 					return pan115.UploadResult{Name: filepath.Base(localPath), Size: info.Size(), SHA1: knownSHA1}, nil
 				}
@@ -1026,6 +1059,23 @@ WHERE id=?`,
 					)
 					s.notifyUploadFailure(ctx, accountID, rule, localPath, remotePath, ferr)
 					return pan115.UploadResult{}, ferr
+				}
+				if rapidOnly {
+					if localSTRMPath == "" && rule.GenerateSTRM && s.lifecycle != nil && isVideoFile(localPath) {
+						if sp, serr := s.writeLocalPlaceholderSTRM(rule, localPath, remotePath); serr == nil && sp != "" {
+							localSTRMPath = sp
+						}
+					}
+					nowRFC := time.Now().UTC().Format(time.RFC3339)
+					_, _ = s.db.Exec(ctx, `
+UPDATE upload_jobs SET state='pending', sha1=?, rapid_checks=?, delay_max_checks=?, next_check_at=?, local_strm_path=?, last_error='', updated_at=?
+WHERE id=?`,
+						knownSHA1, checksDone, maxChecks, nowRFC, localSTRMPath, database.UTCNow(), jobID,
+					)
+					s.deleteActiveUpload(activeKey)
+					s.logger.Info("延迟秒传检测达上限仍未命中，已转交常规上传队列等待空闲通道",
+						"file", filepath.Base(localPath), "checks", checksDone)
+					return pan115.UploadResult{Name: filepath.Base(localPath), Size: info.Size(), SHA1: knownSHA1}, errFallbackUploadNeeded
 				}
 				s.logger.Info("延迟秒传检测达上限仍未命中，执行常规上传兜底", "file", filepath.Base(localPath), "checks", checksDone)
 			} else if err != nil {
@@ -1060,6 +1110,16 @@ WHERE id=?`,
 				)
 				s.notifyUploadFailure(ctx, accountID, rule, localPath, remotePath, ferr)
 				return pan115.UploadResult{}, ferr
+			}
+			if rapidOnly {
+				nowRFC := time.Now().UTC().Format(time.RFC3339)
+				_, _ = s.db.Exec(ctx, `
+UPDATE upload_jobs SET state='pending', next_check_at=?, last_error='', updated_at=?
+WHERE id=?`,
+					nowRFC, database.UTCNow(), jobID,
+				)
+				s.deleteActiveUpload(activeKey)
+				return pan115.UploadResult{Name: filepath.Base(localPath), Size: info.Size(), SHA1: knownSHA1}, errFallbackUploadNeeded
 			}
 			if checksDone < maxChecks {
 				checksDone++
@@ -1560,6 +1620,14 @@ func shouldResetResumeState(err error) bool {
 		strings.Contains(msg, "InvalidPartOrder")
 }
 
+func (s *Service) isQueuedLocked(path string) bool {
+	if _, ok := s.queued[path]; ok {
+		return true
+	}
+	_, ok := s.rapidQueued[path]
+	return ok
+}
+
 func (s *Service) worker(ctx context.Context) {
 	for {
 		select {
@@ -1577,6 +1645,39 @@ func (s *Service) worker(ctx context.Context) {
 						return
 					}
 					s.logger.Warn("上传任务失败", "local", cand.localPath, "error", err)
+				}
+			}()
+		}
+	}
+}
+
+func (s *Service) rapidWorker(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case cand := <-s.rapidQueue:
+			func() {
+				_, err := s.processFile(ctx, cand.rule, cand.localPath, false, true)
+				if errors.Is(err, errFallbackUploadNeeded) {
+					s.mu.Lock()
+					delete(s.rapidQueued, cand.localPath)
+					if _, dup := s.queued[cand.localPath]; !dup && s.inFlightLocal[cand.localPath] == 0 {
+						select {
+						case s.queue <- cand:
+							s.queued[cand.localPath] = struct{}{}
+						default:
+							s.logger.Warn("上传队列已满，兜底上传等待下轮扫描", "local", cand.localPath)
+						}
+					}
+					s.mu.Unlock()
+					return
+				}
+				s.mu.Lock()
+				delete(s.rapidQueued, cand.localPath)
+				s.mu.Unlock()
+				if err != nil && !errors.Is(err, ErrAlreadyUploading) && !errors.Is(err, ErrDelayWaiting) {
+					s.logger.Warn("延迟秒传检测失败", "local", cand.localPath, "error", err)
 				}
 			}()
 		}
@@ -1622,7 +1723,7 @@ func (s *Service) trackCandidate(rule config.WatchRule, path string, info fs.Fil
 		delete(s.candidates, path)
 		return
 	}
-	if _, q := s.queued[path]; q {
+	if s.isQueuedLocked(path) {
 		delete(s.candidates, path)
 		return
 	}
@@ -1676,34 +1777,36 @@ func (s *Service) shouldSkipAutoEnqueue(ctx context.Context, cand pendingCandida
 	if state == "completed" || state == "skipped" || state == "failed" {
 		return true
 	}
+	// Delayed jobs with next_check_at are exclusively scheduled by enqueueDueDelayed
+	// so they run on the dedicated rapid-check worker instead of blocking behind OSS uploads.
 	if state == "pending" && nextCheckAt != "" {
-		if nextAt, perr := parseTimestamp(nextCheckAt); perr == nil && time.Now().Before(nextAt) {
-			return true
-		}
+		return true
 	}
 	return false
 }
 
 func (s *Service) enqueueDueDelayed(ctx context.Context) {
 	rows, err := s.db.Query(ctx, `
-SELECT id, local_path, remote_root, target_type, next_check_at
+SELECT id, local_path, remote_root, target_type, next_check_at, rapid_checks, delay_max_checks
 FROM upload_jobs
 WHERE state='pending' AND next_check_at<>'' AND target_type='115'`)
 	if err != nil {
 		return
 	}
 	type dueRow struct {
-		id         int64
-		localPath  string
-		remoteRoot string
-		targetType string
-		nextRaw    string
+		id             int64
+		localPath      string
+		remoteRoot     string
+		targetType     string
+		nextRaw        string
+		rapidChecks    int
+		delayMaxChecks int
 	}
 	var due []dueRow
 	now := time.Now()
 	for rows.Next() {
 		var r dueRow
-		if err := rows.Scan(&r.id, &r.localPath, &r.remoteRoot, &r.targetType, &r.nextRaw); err != nil {
+		if err := rows.Scan(&r.id, &r.localPath, &r.remoteRoot, &r.targetType, &r.nextRaw, &r.rapidChecks, &r.delayMaxChecks); err != nil {
 			continue
 		}
 		nextAt, perr := parseTimestamp(r.nextRaw)
@@ -1725,18 +1828,27 @@ WHERE state='pending' AND next_check_at<>'' AND target_type='115'`)
 		if !ok {
 			continue
 		}
+		routeToUpload := r.delayMaxChecks <= 0 || r.rapidChecks >= r.delayMaxChecks
+		cand := pendingCandidate{rule: rule, localPath: r.localPath}
 		s.mu.Lock()
-		if _, dup := s.queued[r.localPath]; dup || s.inFlightLocal[r.localPath] > 0 {
+		if s.isQueuedLocked(r.localPath) || s.inFlightLocal[r.localPath] > 0 {
 			s.mu.Unlock()
 			continue
 		}
-		select {
-		case s.queue <- pendingCandidate{rule: rule, localPath: r.localPath}:
-			s.queued[r.localPath] = struct{}{}
-			s.mu.Unlock()
-		default:
-			s.mu.Unlock()
+		if routeToUpload {
+			select {
+			case s.queue <- cand:
+				s.queued[r.localPath] = struct{}{}
+			default:
+			}
+		} else {
+			select {
+			case s.rapidQueue <- cand:
+				s.rapidQueued[r.localPath] = struct{}{}
+			default:
+			}
 		}
+		s.mu.Unlock()
 	}
 }
 
@@ -1752,7 +1864,7 @@ func (s *Service) flushStable(ctx context.Context, now time.Time) {
 			delete(s.candidates, path)
 			continue
 		}
-		if _, q := s.queued[path]; q {
+		if s.isQueuedLocked(path) {
 			delete(s.candidates, path)
 			continue
 		}
@@ -1777,9 +1889,21 @@ func (s *Service) flushStable(ctx context.Context, now time.Time) {
 		if s.shouldSkipAutoEnqueue(ctx, cand) {
 			continue
 		}
+		useRapid := s.shouldDelayRapidCheck(cand.rule, cand.localPath, cand.size)
 		s.mu.Lock()
-		if _, dup := s.queued[cand.localPath]; dup || s.inFlightLocal[cand.localPath] > 0 {
+		if s.isQueuedLocked(cand.localPath) || s.inFlightLocal[cand.localPath] > 0 {
 			s.mu.Unlock()
+			continue
+		}
+		if useRapid {
+			select {
+			case s.rapidQueue <- cand:
+				s.rapidQueued[cand.localPath] = struct{}{}
+				s.mu.Unlock()
+			default:
+				s.mu.Unlock()
+				s.logger.Warn("秒传检测队列已满，等待下轮扫描", "local", cand.localPath)
+			}
 			continue
 		}
 		select {

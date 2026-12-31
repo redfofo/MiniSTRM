@@ -94,7 +94,7 @@ func (b *LiveLogBuffer) Append(level, loggerName, message string) LogEntry {
 	b.nextID++
 	entry := LogEntry{
 		ID:      b.nextID,
-		Time:    time.Now().UTC().Format(time.RFC3339Nano),
+		Time:    time.Now().Local().Format(time.RFC3339Nano),
 		Level:   level,
 		Logger:  loggerName,
 		Message: Redact(message),

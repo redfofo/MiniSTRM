@@ -16,6 +16,14 @@ const levelColors: Record<string, string> = {
   DEBUG: 'text-muted-foreground',
 };
 
+function formatLogTime(raw?: string): string {
+  if (!raw) return '--:--:--';
+  const match = raw.match(/T(\d{2}:\d{2}:\d{2})(?:\.\d+)?([+-]\d{2}:\d{2})$/);
+  if (match) return match[1];
+  const d = new Date(raw);
+  return !Number.isNaN(d.getTime()) ? d.toLocaleTimeString('zh-CN', { hour12: false }) : '--:--:--';
+}
+
 export default function LogsView() {
   const [entries, setEntries] = useState<LogEntry[]>([]);
   const [connected, setConnected] = useState(false);
@@ -164,8 +172,7 @@ export default function LogsView() {
             className="h-[calc(100dvh-21rem)] min-h-72 overflow-auto rounded-lg border bg-muted/30 p-2 font-mono text-xs leading-relaxed sm:h-[64dvh] sm:p-3"
           >
             {filtered.map((entry) => {
-              const d = entry.time ? new Date(entry.time) : null;
-              const timeText = d && !Number.isNaN(d.getTime()) ? d.toLocaleTimeString('zh-CN', { hour12: false }) : '--:--:--';
+              const timeText = formatLogTime(entry.time);
               const lvl = entry.level.toUpperCase();
               return (
                 <div

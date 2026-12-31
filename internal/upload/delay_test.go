@@ -376,3 +376,149 @@ func TestDelayUploadFallbackFailAndSkipAndSmallFileAndForceNow(t *testing.T) {
 		t.Fatalf("expected replaced STRM %q after ProcessFileNow, got %q", wantURL, string(b))
 	}
 }
+
+func TestRapidWorkerNotBlockedByUploadWorkersAndHandsOffFinalMiss(t *testing.T) {
+	ctx, db, lc, watchDir, strmDir, cfg := setupDelayTestEnv(t)
+	cfg.UploadWorkers = 1
+
+	hitFile := filepath.Join(watchDir, "Movies", "RapidHit.mkv")
+	missFile := filepath.Join(watchDir, "Movies", "FinalMiss.mkv")
+	if err := os.WriteFile(hitFile, []byte("rapid-hit-payload-larger"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(missFile, []byte("final-miss-payload-larger"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var hitRapid atomic.Bool
+	var ossCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/files":
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": true, "count": 0, "data": []any{}})
+		case "/files/add":
+			_ = r.ParseForm()
+			_ = json.NewEncoder(w).Encode(map[string]any{"state": true, "cid": "cid_" + r.FormValue("cname")})
+		case "/4.0/initupload.php":
+			_ = r.ParseForm()
+			if hitRapid.Load() && r.FormValue("filename") == "RapidHit.mkv" {
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": 2, "fileid": "f_hit", "pickcode": "pc_hit"})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"status": 1, "bucket": "b", "object": "o"})
+		case "/3.0/getuploadinfo.php", "/3.0/gettoken.php":
+			ossCalls.Add(1)
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	svc := NewService(cfg, db, lc, func(cookie string) *pan115.Client {
+		return pan115.NewClient(cookie, pan115.WithEndpoints(pan115.Endpoints{WebAPI: srv.URL, UplbAPI: srv.URL}))
+	}, nil)
+	svc.delayMinBytes = 4
+
+	rule := config.WatchRule{
+		ID:                   1,
+		Name:                 "延迟独立检测",
+		LocalDir:             watchDir,
+		TargetType:           "115",
+		RemotePath:           "/CloudMedia",
+		STRMDir:              strmDir,
+		GenerateSTRM:         true,
+		DeleteLocal:          true,
+		IncludeExts:          config.DefaultVideoExts,
+		DelayUploadEnabled:   true,
+		DelayIntervalMinutes: 15,
+		DelayMaxChecks:       4,
+		DelayFallbackPolicy:  "upload",
+		Enabled:              true,
+	}
+	svc.rules = []config.WatchRule{rule}
+
+	// Put both jobs into pending state at check 3/4.
+	if _, err := svc.ProcessFile(ctx, rule, hitFile); err != nil {
+		t.Fatalf("seed hitFile: %v", err)
+	}
+	if _, err := svc.ProcessFile(ctx, rule, missFile); err != nil {
+		t.Fatalf("seed missFile: %v", err)
+	}
+	past := time.Now().UTC().Add(-time.Minute).Format(time.RFC3339)
+	if _, err := db.Exec(ctx, `UPDATE upload_jobs SET rapid_checks=3, next_check_at=?`, past); err != nil {
+		t.Fatal(err)
+	}
+
+	// shouldSkipAutoEnqueue must return true even when next_check_at is overdue so flushStable
+	// never routes delayed jobs onto the normal OSS upload queue.
+	info, _ := os.Stat(hitFile)
+	if !svc.shouldSkipAutoEnqueue(ctx, pendingCandidate{rule: rule, localPath: hitFile, size: info.Size(), mtime: info.ModTime().Unix()}) {
+		t.Fatal("expected shouldSkipAutoEnqueue to skip overdue pending delayed job")
+	}
+
+	// Run ONLY rapidWorker (no normal upload worker started — simulates all UploadWorkers busy with OSS uploads).
+	wctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		svc.rapidWorker(wctx)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	hitRapid.Store(true)
+	svc.enqueueDueDelayed(wctx)
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		var hitState, missState string
+		var missChecks int
+		_ = db.QueryRow(ctx, `SELECT state FROM upload_jobs WHERE local_path=?`, hitFile).Scan(&hitState)
+		_ = db.QueryRow(ctx, `SELECT state, rapid_checks FROM upload_jobs WHERE local_path=?`, missFile).Scan(&missState, &missChecks)
+		if hitState == "completed" && missState == "pending" && missChecks == 4 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	var hitState, hitMode string
+	_ = db.QueryRow(ctx, `SELECT state, upload_mode FROM upload_jobs WHERE local_path=?`, hitFile).Scan(&hitState, &hitMode)
+	if hitState != "completed" || hitMode != "rapid" {
+		t.Fatalf("expected hitFile completed/rapid while upload workers busy, got state=%q mode=%q", hitState, hitMode)
+	}
+	var missState string
+	var missChecks int
+	_ = db.QueryRow(ctx, `SELECT state, rapid_checks FROM upload_jobs WHERE local_path=?`, missFile).Scan(&missState, &missChecks)
+	if missState != "pending" || missChecks != 4 {
+		t.Fatalf("expected missFile pending at 4/4 handed to upload queue, got state=%q checks=%d", missState, missChecks)
+	}
+	if ossCalls.Load() != 0 {
+		t.Fatalf("expected rapidWorker to make 0 OSS calls, got %d", ossCalls.Load())
+	}
+	// Verify missFile was actually handed off into s.queue.
+	select {
+	case got := <-svc.queue:
+		if got.localPath != missFile {
+			t.Fatalf("expected %s handed off to upload queue, got %s", missFile, got.localPath)
+		}
+	default:
+		t.Fatal("expected missFile to be queued onto s.queue for fallback upload")
+	}
+
+	// Subsequent enqueueDueDelayed on an exhausted job (4/4) must route straight to s.queue, not s.rapidQueue.
+	svc.mu.Lock()
+	delete(svc.queued, missFile)
+	svc.mu.Unlock()
+	svc.enqueueDueDelayed(wctx)
+	select {
+	case got := <-svc.queue:
+		if got.localPath != missFile {
+			t.Fatalf("expected exhausted job routed to s.queue, got %s", got.localPath)
+		}
+	default:
+		t.Fatal("expected exhausted job (4/4) routed straight to s.queue")
+	}
+}
