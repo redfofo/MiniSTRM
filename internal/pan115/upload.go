@@ -61,6 +61,22 @@ var ErrUploadCallbackFailed = errors.New("OSS complete multipart callback failed
 
 const defaultRapidRecheckInterval = 10 * time.Minute
 
+// Aliyun OSS STS credentials issued by 115 expire after ~1h; refresh proactively at 45m
+// so multi-hour uploads rarely hit a wasted 403 on a part upload.
+const ossCredsRefreshInterval = 45 * time.Minute
+
+func isOSSTokenExpiredError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var httpErr *HTTPError
+	if errors.As(err, &httpErr) && httpErr.Code != http.StatusForbidden {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "SecurityTokenExpired") || strings.Contains(msg, "ExpiredToken")
+}
+
 type uploadCallbackError struct {
 	size    int64
 	parts   int
@@ -716,6 +732,7 @@ func (c *Client) uploadOSSMultipart(
 	midRapidCheck func() (UploadResult, bool, error),
 ) (map[string]any, *UploadResult, ossUploadMeta, error) {
 	startedAt := time.Now()
+	credsFetchedAt := startedAt
 	lastRapidCheck := startedAt
 	var meta ossUploadMeta
 	bucket := initRes.Bucket
@@ -733,6 +750,16 @@ func (c *Client) uploadOSSMultipart(
 	}
 	objectBase := ossObjectURL(creds.Endpoint, bucket, object)
 	canonObj := fmt.Sprintf("/%s/%s", bucket, strings.TrimLeft(object, "/"))
+	refreshCreds := func() error {
+		fresh, rerr := c.fetchOSSCredentials(ctx)
+		if rerr != nil {
+			return rerr
+		}
+		creds = fresh
+		credsFetchedAt = time.Now()
+		objectBase = ossObjectURL(creds.Endpoint, bucket, object)
+		return nil
+	}
 
 	// 1. Initiate multipart upload unless resuming an existing UploadId.
 	if uploadID == "" {
@@ -804,10 +831,14 @@ func (c *Client) uploadOSSMultipart(
 			}
 			continue
 		}
+		if partNum > 1 && time.Since(credsFetchedAt) >= ossCredsRefreshInterval {
+			_ = refreshCreds()
+		}
 		subRes := fmt.Sprintf("?partNumber=%d&uploadId=%s", partNum, url.QueryEscape(uploadID))
 		var etag string
 		var partErr error
-		for attempt := range 3 {
+		refreshedForPart := false
+		for attempt := 0; attempt < 3; attempt++ {
 			bodyReader := &progressReader{
 				r:     bytes.NewReader(buf[:n]),
 				total: totalSize,
@@ -841,6 +872,14 @@ func (c *Client) uploadOSSMultipart(
 					break
 				}
 				partErr = &HTTPError{Code: partResp.StatusCode, Message: formatOSSError(fmt.Sprintf("OSS upload part %d failed", partNum), errBody)}
+				if !refreshedForPart && isOSSTokenExpiredError(partErr) {
+					refreshedForPart = true
+					if rerr := refreshCreds(); rerr != nil {
+						return nil, nil, meta, fmt.Errorf("%w (refresh STS credentials failed: %v)", partErr, rerr)
+					}
+					attempt--
+					continue
+				}
 				if partResp.StatusCode < 500 && partResp.StatusCode != http.StatusTooManyRequests {
 					return nil, nil, meta, partErr
 				}
@@ -880,26 +919,40 @@ func (c *Client) uploadOSSMultipart(
 		return nil, nil, meta, err
 	}
 	subRes := fmt.Sprintf("?uploadId=%s", url.QueryEscape(uploadID))
-	doneReq, err := http.NewRequestWithContext(ctx, http.MethodPost, objectBase+subRes, bytes.NewReader(payload))
-	if err != nil {
-		return nil, nil, meta, err
-	}
-	doneReq.Header.Set("Content-Type", "application/xml")
-	if initRes.Callback != "" {
-		doneReq.Header.Set("x-oss-callback", base64.StdEncoding.EncodeToString([]byte(initRes.Callback)))
-	}
-	if initRes.CallbackVar != "" {
-		doneReq.Header.Set("x-oss-callback-var", base64.StdEncoding.EncodeToString([]byte(initRes.CallbackVar)))
-	}
-	signOSSRequest(doneReq, creds, canonObj+fmt.Sprintf("?uploadId=%s", uploadID), "application/xml")
-	doneResp, err := c.uploadClient().Do(doneReq)
-	if err != nil {
-		return nil, nil, meta, err
-	}
-	doneBody, err := io.ReadAll(doneResp.Body)
-	_ = doneResp.Body.Close()
-	if err != nil {
-		return nil, nil, meta, err
+	var doneResp *http.Response
+	var doneBody []byte
+	for doneAttempt := 0; doneAttempt < 2; doneAttempt++ {
+		doneReq, err := http.NewRequestWithContext(ctx, http.MethodPost, objectBase+subRes, bytes.NewReader(payload))
+		if err != nil {
+			return nil, nil, meta, err
+		}
+		doneReq.Header.Set("Content-Type", "application/xml")
+		if initRes.Callback != "" {
+			doneReq.Header.Set("x-oss-callback", base64.StdEncoding.EncodeToString([]byte(initRes.Callback)))
+		}
+		if initRes.CallbackVar != "" {
+			doneReq.Header.Set("x-oss-callback-var", base64.StdEncoding.EncodeToString([]byte(initRes.CallbackVar)))
+		}
+		signOSSRequest(doneReq, creds, canonObj+fmt.Sprintf("?uploadId=%s", uploadID), "application/xml")
+		doneResp, err = c.uploadClient().Do(doneReq)
+		if err != nil {
+			return nil, nil, meta, err
+		}
+		doneBody, err = io.ReadAll(doneResp.Body)
+		_ = doneResp.Body.Close()
+		if err != nil {
+			return nil, nil, meta, err
+		}
+		if doneAttempt == 0 && doneResp.StatusCode == http.StatusForbidden {
+			doneErr := &HTTPError{Code: doneResp.StatusCode, Message: formatOSSError("OSS complete multipart failed", doneBody)}
+			if isOSSTokenExpiredError(doneErr) {
+				if rerr := refreshCreds(); rerr != nil {
+					return nil, nil, meta, fmt.Errorf("%w (refresh STS credentials failed: %v)", doneErr, rerr)
+				}
+				continue
+			}
+		}
+		break
 	}
 	meta.elapsed = time.Since(startedAt)
 	// Aliyun OSS returns HTTP 203 (CallbackFailed) when parts merge on OSS but the

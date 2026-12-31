@@ -5,6 +5,7 @@ import (
 	"crypto/sha1"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -520,5 +521,98 @@ func TestUploadMidMultipartRapidRecheckAbortsRemainingParts(t *testing.T) {
 	}
 	if completeCalls.Load() != 0 {
 		t.Fatalf("expected no CompleteMultipartUpload after mid-upload rapid hit, got %d", completeCalls.Load())
+	}
+}
+
+func TestUploadRefreshesExpiredOSSCredentialsOnPartAndComplete(t *testing.T) {
+	payload := []byte("0123456789abcdef0123456789abcdef") // 2 parts of 16 bytes
+	localFile := filepath.Join(t.TempDir(), "LongUpload.mkv")
+	if err := os.WriteFile(localFile, payload, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var tokenCalls, part2Expired, completeExpired atomic.Int32
+	var srvURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/open/upload/init":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state": true,
+				"data": map[string]any{
+					"status": 1,
+					"bucket": "bkt",
+					"object": "obj/long.mkv",
+					"callback": map[string]any{
+						"callback":     `{"callbackUrl":"https://cb.115.com"}`,
+						"callback_var": `{"x:uid":"1"}`,
+					},
+				},
+			})
+		case "/open/upload/get_token":
+			n := tokenCalls.Add(1)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state": true,
+				"data": map[string]any{
+					"endpoint":        srvURL + "/oss",
+					"AccessKeyId":     fmt.Sprintf("ak-%d", n),
+					"AccessKeySecret": fmt.Sprintf("sk-%d", n),
+					"SecurityToken":   fmt.Sprintf("tok-%d", n),
+				},
+			})
+		case "/oss/bkt/obj/long.mkv":
+			tok := r.Header.Get("x-oss-security-token")
+			switch {
+			case r.Method == http.MethodPost && r.URL.Query().Has("uploads"):
+				_, _ = io.WriteString(w, `<InitiateMultipartUploadResult><UploadId>up-sts-refresh</UploadId></InitiateMultipartUploadResult>`)
+			case r.Method == http.MethodPut:
+				_, _ = io.Copy(io.Discard, r.Body)
+				if r.URL.Query().Get("partNumber") == "2" && tok == "tok-1" {
+					part2Expired.Add(1)
+					w.Header().Set("Content-Type", "application/xml")
+					w.WriteHeader(http.StatusForbidden)
+					_, _ = io.WriteString(w, `<Error><Code>SecurityTokenExpired</Code><Message>The security token you provided has expired.</Message></Error>`)
+					return
+				}
+				w.Header().Set("ETag", `"etag-`+r.URL.Query().Get("partNumber")+`"`)
+				w.WriteHeader(http.StatusOK)
+			case r.Method == http.MethodPost:
+				_, _ = io.Copy(io.Discard, r.Body)
+				if tok == "tok-2" {
+					completeExpired.Add(1)
+					w.Header().Set("Content-Type", "application/xml")
+					w.WriteHeader(http.StatusForbidden)
+					_, _ = io.WriteString(w, `<Error><Code>SecurityTokenExpired</Code><Message>The security token you provided has expired.</Message></Error>`)
+					return
+				}
+				if tok != "tok-3" {
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"state": true,
+					"data":  map[string]any{"file_id": "fid-sts-ok", "pick_code": "pc-sts-ok"},
+				})
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	srvURL = srv.URL
+
+	cli := NewOpenClient("100195135", "tok", "", time.Now().Add(time.Hour).Unix(), WithEndpoints(Endpoints{ProAPI: srv.URL}))
+	res, err := cli.UploadFile(context.Background(), localFile, "100", "LongUpload.mkv", UploadOptions{
+		ChunkSize:            16,
+		RapidRecheckInterval: -1,
+	})
+	if err != nil {
+		t.Fatalf("expected upload to succeed after STS refreshes, got %v", err)
+	}
+	if res.FileID != "fid-sts-ok" || res.PickCode != "pc-sts-ok" {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if tokenCalls.Load() != 3 || part2Expired.Load() != 1 || completeExpired.Load() != 1 {
+		t.Fatalf("unexpected refresh counts: tokens=%d part2Expired=%d completeExpired=%d",
+			tokenCalls.Load(), part2Expired.Load(), completeExpired.Load())
 	}
 }
