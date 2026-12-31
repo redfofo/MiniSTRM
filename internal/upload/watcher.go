@@ -1061,6 +1061,18 @@ WHERE id=?`,
 				s.notifyUploadFailure(ctx, accountID, rule, localPath, remotePath, ferr)
 				return pan115.UploadResult{}, ferr
 			}
+			if checksDone < maxChecks {
+				checksDone++
+				s.logger.Info("已达延迟秒传检测上限，本次将先校验秒传并在未命中时直接常规上传",
+					"file", filepath.Base(localPath),
+					"checks", fmt.Sprintf("%d/%d", checksDone, maxChecks),
+				)
+			} else {
+				s.logger.Info("延迟秒传检测达上限仍未命中，执行常规上传兜底",
+					"file", filepath.Base(localPath),
+					"checks", checksDone,
+				)
+			}
 		}
 	}
 
@@ -1114,13 +1126,13 @@ WHERE id=?`,
 	strmErrMsg := ""
 	nextLocalSTRM := ""
 	if rule.GenerateSTRM && isVideoFile(localPath) {
-		if s.lifecycle == nil || res.PickCode == "" {
-			// Never delete the local file or clear placeholder STRM if we cannot replace it with a real pick_code URL.
+		if s.lifecycle == nil || res.FileID == "" || res.PickCode == "" {
+			// Never delete the local file or clear placeholder STRM if we cannot persist a unique file_id and real pick_code URL.
 			skipDeleteLocal = true
 			nextLocalSTRM = localSTRMPath
-			if res.PickCode == "" {
-				strmErrMsg = "上传完成但未返回 pick_code，已保留本地文件与原 STRM"
-				s.logger.Warn(strmErrMsg, "path", remotePath)
+			if res.FileID == "" || res.PickCode == "" {
+				strmErrMsg = "上传完成但未返回有效的 file_id 或 pick_code，已保留本地文件与原 STRM"
+				s.logger.Warn(strmErrMsg, "path", remotePath, "file_id", res.FileID, "pick_code_present", res.PickCode != "")
 			}
 		} else {
 			s.updateActiveUpload(activeKey, "strm", info.Size(), info.Size(), res.InstantHit, "")
@@ -1188,7 +1200,7 @@ WHERE id=?`,
 			}
 		}
 		}
-	} else if rule.GenerateSTRM && s.lifecycle != nil && res.PickCode != "" && lifecycle.IsSubtitleFile(localPath) {
+	} else if rule.GenerateSTRM && s.lifecycle != nil && res.FileID != "" && res.PickCode != "" && lifecycle.IsSubtitleFile(localPath) {
 		const maxLocalSubtitleBytes = 50 * 1024 * 1024
 		panItem := pan115.PanFile{
 			FileID:     res.FileID,

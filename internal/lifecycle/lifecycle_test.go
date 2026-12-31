@@ -136,3 +136,43 @@ func TestUpsertMediaIgnoresModifiedAtOnlyDiffAndBackfillsAncestors(t *testing.T)
 		t.Fatalf("expected rename to report updated=true, got created=%v updated=%v err=%v", created, updated, err)
 	}
 }
+
+func TestUpsertMediaRejectsEmptyFileID(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	db, err := database.Open(filepath.Join(tmp, "ministrm.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	strmDir := filepath.Join(tmp, "strm")
+	svc := NewService(config.Config{
+		STRMDir:     strmDir,
+		STRMBaseURL: "http://127.0.0.1:8090",
+	}, db)
+
+	_, _, err = svc.UpsertMediaAndSTRMTo(ctx, 1, pan115.PanFile{
+		FileID:   "",
+		PickCode: "pc1",
+		Name:     "Ep1.mkv",
+		Path:     "/media/tv/Show/Ep1.mkv",
+	}, "upload", strmDir, "overwrite", "/media")
+	if err == nil {
+		t.Fatalf("expected error for empty file_id")
+	}
+	if _, serr := os.Stat(filepath.Join(strmDir, "tv", "Show", "Ep1.strm")); !os.IsNotExist(serr) {
+		t.Fatalf("expected no STRM written for empty file_id, stat err=%v", serr)
+	}
+
+	_, _, err = svc.UpsertSubtitleFile(ctx, 1, pan115.PanFile{
+		FileID:   "",
+		PickCode: "pc1",
+		Name:     "Ep1.ass",
+		Path:     "/media/tv/Show/Ep1.ass",
+	}, "upload", strmDir, "overwrite", func(context.Context) ([]byte, error) {
+		return []byte("sub"), nil
+	}, "/media")
+	if err == nil {
+		t.Fatalf("expected error for empty subtitle file_id")
+	}
+}

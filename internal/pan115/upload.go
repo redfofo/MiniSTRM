@@ -258,6 +258,9 @@ func (c *Client) uploadInitWithPreID(ctx context.Context, filename string, size 
 	if cbm := asMap(payload["callback"]); cbm != nil {
 		cb = asString(cbm["callback"])
 		cbVar = asString(cbm["callback_var"])
+	} else if s := asString(payload["callback"]); s != "" {
+		cb = s
+		cbVar = asString(payload["callback_var"])
 	}
 	res := UploadInitResult{
 		Status:       int(asInt64(payload["status"])),
@@ -447,6 +450,9 @@ func (c *Client) uploadFileOnce(ctx context.Context, localPath, parentID, remote
 			RemoteParent: parentID,
 		}, ErrRapidMiss
 	}
+	if c.isLive115UploadEndpoint() && strings.TrimSpace(initRes.Callback) == "" {
+		return UploadResult{}, fmt.Errorf("115 upload init returned empty callback; aborting multipart upload")
+	}
 	creds, err := c.fetchOSSCredentials(ctx)
 	if err != nil {
 		return UploadResult{}, err
@@ -462,16 +468,128 @@ func (c *Client) uploadFileOnce(ctx context.Context, localPath, parentID, remote
 	if err != nil {
 		return UploadResult{}, err
 	}
-	data := asMap(cbResp["data"])
+	if cbResp != nil {
+		if _, hasState := cbResp["state"]; hasState {
+			if err := CheckResponse(cbResp); err != nil {
+				return UploadResult{}, err
+			}
+		}
+	}
+	fileID, pickCode := extractUploadCallbackMeta(cbResp, initRes)
+	if fileID == "" || pickCode == "" {
+		fileID, pickCode = c.resolveUploadedMeta(ctx, parentID, remoteName, fileSHA1, size, initRes.PickCode, fileID, pickCode)
+	}
 	return UploadResult{
-		FileID:       asString(firstNonNil(data["file_id"], cbResp["file_id"], initRes.FileID)),
-		PickCode:     asString(firstNonNil(data["pick_code"], data["pickcode"], cbResp["pick_code"], initRes.PickCode)),
+		FileID:       fileID,
+		PickCode:     pickCode,
 		Name:         remoteName,
 		Size:         size,
 		SHA1:         fileSHA1,
 		InstantHit:   false,
 		RemoteParent: parentID,
 	}, nil
+}
+
+func extractUploadCallbackMeta(cbResp map[string]any, initRes UploadInitResult) (fileID, pickCode string) {
+	data := asMap(cbResp["data"])
+	fileID = asString(firstNonNil(
+		data["file_id"], data["fileid"], data["fid"],
+		cbResp["file_id"], cbResp["fileid"], cbResp["fid"],
+		initRes.FileID,
+	))
+	// Never fall back to initRes.PickCode after OSS multipart upload: 115's initupload.php
+	// returns a 24-hex upload-session ObjectId in pickcode when status=1, not a file pick_code.
+	pickCode = asString(firstNonNil(
+		data["pick_code"], data["pickcode"], data["pc"],
+		cbResp["pick_code"], cbResp["pickcode"], cbResp["pc"],
+	))
+	if pickCode != "" && initRes.PickCode != "" && strings.EqualFold(pickCode, initRes.PickCode) {
+		pickCode = ""
+	}
+	return fileID, pickCode
+}
+
+func (c *Client) isLive115UploadEndpoint() bool {
+	if c.authMode == "open" {
+		return strings.Contains(c.endpoints.ProAPI, ".115.com")
+	}
+	return strings.Contains(c.endpoints.UplbAPI, ".115.com")
+}
+
+func (c *Client) resolveUploadedMeta(ctx context.Context, parentID, remoteName, fileSHA1 string, size int64, initPickCode, fileID, pickCode string) (string, string) {
+	delays := []time.Duration{0}
+	if c.isLive115UploadEndpoint() {
+		delays = []time.Duration{0, 1500 * time.Millisecond, 3 * time.Second}
+	}
+	for _, d := range delays {
+		if d > 0 {
+			if err := sleepCtx(ctx, d); err != nil {
+				break
+			}
+		}
+		if fileID != "" && pickCode == "" {
+			if item, err := c.GetFile(ctx, fileID); err == nil && item != nil {
+				if item.PickCode != "" && (initPickCode == "" || !strings.EqualFold(item.PickCode, initPickCode)) {
+					pickCode = item.PickCode
+				}
+			}
+			if fileID != "" && pickCode != "" {
+				return fileID, pickCode
+			}
+		}
+		if fid, pc := c.findUploadedFileInFolder(ctx, parentID, remoteName, fileSHA1, size, initPickCode); fid != "" || pc != "" {
+			if fileID == "" {
+				fileID = fid
+			}
+			if pickCode == "" {
+				pickCode = pc
+			}
+			if fileID != "" && pickCode != "" {
+				return fileID, pickCode
+			}
+		}
+	}
+	return fileID, pickCode
+}
+
+func (c *Client) findUploadedFileInFolder(ctx context.Context, parentID, remoteName, fileSHA1 string, size int64, initPickCode string) (string, string) {
+	const pageSize = 200
+	const maxPages = 5
+	var fallback *PanFile
+	offset := 0
+	for range maxPages {
+		items, total, err := c.ListFolder(ctx, parentID, offset, pageSize)
+		if err != nil {
+			break
+		}
+		for i := range items {
+			it := items[i]
+			if it.IsDir || it.PickCode == "" {
+				continue
+			}
+			if initPickCode != "" && strings.EqualFold(it.PickCode, initPickCode) {
+				continue
+			}
+			if it.Name != remoteName {
+				continue
+			}
+			if fileSHA1 != "" && strings.EqualFold(it.SHA1, fileSHA1) {
+				return it.FileID, it.PickCode
+			}
+			if fallback == nil && (size <= 0 || it.Size == size) {
+				cand := it
+				fallback = &cand
+			}
+		}
+		if fallback != nil {
+			return fallback.FileID, fallback.PickCode
+		}
+		if len(items) < pageSize || offset+len(items) >= total {
+			break
+		}
+		offset += len(items)
+	}
+	return "", ""
 }
 
 type ossInitResult struct {
@@ -669,13 +787,20 @@ func (c *Client) uploadOSSMultipart(
 	if err != nil {
 		return nil, err
 	}
-	if doneResp.StatusCode >= 400 {
+	// Aliyun OSS returns HTTP 203 (CallbackFailed) when parts merge on OSS but the
+	// callback to 115 fails; treating anything outside 200/201 as an error prevents
+	// silent data loss when local files are deleted after upload.
+	if doneResp.StatusCode != http.StatusOK && doneResp.StatusCode != http.StatusCreated {
 		return nil, &HTTPError{Code: doneResp.StatusCode, Message: formatOSSError("OSS complete multipart failed", doneBody)}
 	}
 	var cb map[string]any
 	trimmedDone := bytes.TrimSpace(doneBody)
 	if len(trimmedDone) > 0 && trimmedDone[0] == '{' {
-		_ = json.Unmarshal(trimmedDone, &cb)
+		if err := json.Unmarshal(trimmedDone, &cb); err != nil {
+			return nil, &HTTPError{Code: doneResp.StatusCode, Message: fmt.Sprintf("OSS complete multipart failed (invalid callback JSON): %v", err)}
+		}
+	} else if initRes.Callback != "" {
+		return nil, &HTTPError{Code: doneResp.StatusCode, Message: formatOSSError("OSS complete multipart failed (callback returned non-JSON)", doneBody)}
 	}
 	return cb, nil
 }

@@ -94,6 +94,9 @@ func (s *Service) UpsertMediaAndSTRMTo(
 	overwritePolicy string,
 	stripCloudPrefix ...string,
 ) (bool, bool, error) {
+	if strings.TrimSpace(item.FileID) == "" {
+		return false, false, errors.New("cannot upsert media with empty file_id")
+	}
 	baseURL, defaultSTRMDir, encodeContent := s.RuntimeConfig()
 	if strings.TrimSpace(targetSTRMDir) == "" {
 		targetSTRMDir = defaultSTRMDir
@@ -255,6 +258,9 @@ func (s *Service) UpsertSubtitleFile(
 	downloadFn func(context.Context) ([]byte, error),
 	stripCloudPrefix ...string,
 ) (bool, bool, error) {
+	if strings.TrimSpace(item.FileID) == "" {
+		return false, false, errors.New("cannot upsert subtitle with empty file_id")
+	}
 	_, defaultSTRMDir, _ := s.RuntimeConfig()
 	if strings.TrimSpace(targetSTRMDir) == "" {
 		targetSTRMDir = defaultSTRMDir
