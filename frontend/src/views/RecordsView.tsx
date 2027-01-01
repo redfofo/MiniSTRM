@@ -48,9 +48,12 @@ type ConfirmAction =
   | { kind: 'clear-playback'; title: string; description: string };
 
 export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabKey }) {
+  const UPLOAD_PAGE_SIZE = 50;
   const [tab, setTab] = useState<TabKey>(defaultTab);
   const [uploadFilter, setUploadFilter] = useState<UploadFilter>('all');
+  const [uploadPage, setUploadPage] = useState(0);
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [retryingId, setRetryingId] = useState<number | null>(null);
   const [retryingAll, setRetryingAll] = useState(false);
   const [deletingKey, setDeletingKey] = useState<string | null>(null);
@@ -61,10 +64,24 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
     setTab(defaultTab);
   }, [defaultTab]);
 
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      setDebouncedSearch(search.trim());
+      setUploadPage(0);
+    }, 250);
+    return () => window.clearTimeout(t);
+  }, [search]);
+
   const bootstrap = useQuery({ queryKey: ['bootstrap'], queryFn: api.bootstrap });
+  const uploadStateParam = uploadFilter === 'all' ? undefined : uploadFilter;
   const uploads = useQuery({
-    queryKey: ['upload-jobs'],
-    queryFn: () => api.uploadJobs(200),
+    queryKey: ['upload-jobs', uploadStateParam ?? 'all', debouncedSearch, uploadPage],
+    queryFn: () =>
+      api.uploadJobs(UPLOAD_PAGE_SIZE, {
+        state: uploadStateParam,
+        q: debouncedSearch || undefined,
+        offset: uploadPage * UPLOAD_PAGE_SIZE,
+      }),
     enabled: tab === 'uploads',
   });
   const activity = useActivity(tab === 'uploads');
@@ -95,20 +112,9 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
     [bootstrap.data?.runs],
   );
 
-  const filteredUploads = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return (uploads.data?.items ?? []).filter((job) => {
-      if (uploadFilter === 'waiting' && job.state !== 'pending') return false;
-      if (uploadFilter === 'skipped' && job.state !== 'skipped') return false;
-      if (uploadFilter === 'rapid' && (job.state !== 'completed' || job.upload_mode !== 'rapid')) return false;
-      if (uploadFilter === 'upload' && (job.state !== 'completed' || job.upload_mode !== 'upload')) return false;
-      if (uploadFilter === 'failed' && job.state !== 'failed') return false;
-      if (uploadFilter === 'completed' && job.state !== 'completed') return false;
-      if (uploadFilter === 'uploading' && (job.state === 'failed' || job.state === 'completed' || job.state === 'skipped')) return false;
-      if (!q) return true;
-      return `${job.remote_path} ${job.local_path} ${job.last_error || ''}`.toLowerCase().includes(q);
-    });
-  }, [uploads.data?.items, uploadFilter, search]);
+  const uploadTotal = uploads.data?.total ?? (uploads.data?.items?.length ?? 0);
+  const totalUploadPages = Math.max(1, Math.ceil(uploadTotal / UPLOAD_PAGE_SIZE));
+  const filteredUploads = uploads.data?.items ?? [];
 
   const uploadStats = uploads.data?.stats;
 
@@ -143,27 +149,25 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
   }
 
   async function retryAllFailed() {
-    if (failedUploads.length === 0 || retryingAll) return;
+    const totalFailed = uploadStats?.total_failed ?? failedUploads.length;
+    if (totalFailed === 0 || retryingAll) return;
     setRetryingAll(true);
-    let ok = 0;
-    let fail = 0;
-    for (const job of failedUploads) {
-      try {
-        await api.retryUploadJob(job.id);
-        ok++;
-      } catch {
-        fail++;
+    try {
+      const res = await api.retryAllFailedUploads();
+      if (res.accepted === 0 && res.failed > 0) {
+        toast.error(`批量重试提交失败：共 ${res.failed} 条无法入队`);
+      } else if (res.skipped > 0 || res.failed > 0) {
+        toast.warning(`已入队 ${res.accepted} 条失败任务（跳过 ${res.skipped}，未入队 ${res.failed}）`);
+      } else {
+        toast.success(`已后台入队全部 ${res.accepted} 条失败任务`);
       }
+      void queryClient.invalidateQueries({ queryKey: ['upload-jobs'] });
+      void queryClient.invalidateQueries({ queryKey: ['activity'] });
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '批量重试失败');
+    } finally {
+      setRetryingAll(false);
     }
-    setRetryingAll(false);
-    if (ok === 0 && fail > 0) {
-      toast.error(`批量重试失败：全部 ${fail} 条均失败`);
-    } else if (fail > 0) {
-      toast.warning(`批量重试完成：成功 ${ok}，失败 ${fail}`);
-    } else {
-      toast.success(`批量重试完成：成功 ${ok}`);
-    }
-    void queryClient.invalidateQueries({ queryKey: ['upload-jobs'] });
   }
 
   async function deleteUploadJob(id: number) {
@@ -382,21 +386,26 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
                   variant="outline"
                   size="sm"
                   value={uploadFilter}
-                  onValueChange={(v) => v && setUploadFilter(v as UploadFilter)}
+                  onValueChange={(v) => {
+                    if (v) {
+                      setUploadFilter(v as UploadFilter);
+                      setUploadPage(0);
+                    }
+                  }}
                 >
                   <ToggleGroupItem value="all">全部</ToggleGroupItem>
                   <ToggleGroupItem value="waiting">等待秒传 ({waitingUploads.length})</ToggleGroupItem>
                   <ToggleGroupItem value="rapid">秒传</ToggleGroupItem>
                   <ToggleGroupItem value="upload">上传</ToggleGroupItem>
-                  <ToggleGroupItem value="failed">失败 ({failedUploads.length})</ToggleGroupItem>
+                  <ToggleGroupItem value="failed">失败 ({uploadStats?.total_failed ?? failedUploads.length})</ToggleGroupItem>
                   <ToggleGroupItem value="uploading">进行中</ToggleGroupItem>
                   <ToggleGroupItem value="completed">已完成</ToggleGroupItem>
                   {skippedUploads.length > 0 && <ToggleGroupItem value="skipped">已跳过 ({skippedUploads.length})</ToggleGroupItem>}
                 </ToggleGroup>
-                {failedUploads.length > 0 && (
+                {(uploadStats?.total_failed ?? failedUploads.length) > 0 && (
                   <Button variant="outline" size="sm" disabled={retryingAll || clearing} onClick={() => void retryAllFailed()}>
                     {retryingAll ? <Spinner /> : <RotateCcw />}
-                    重试全部失败
+                    重试全部失败 ({uploadStats?.total_failed ?? failedUploads.length})
                   </Button>
                 )}
                 {(failedUploads.length > 0 || completedUploads.length > 0 || skippedUploads.length > 0) && (
@@ -429,7 +438,7 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
                             kind: 'clear-uploads',
                             scope: 'completed',
                             title: '清理所有已完成记录？',
-                            description: '将删除所有已完成的上传任务历史记录（统计数据会同步减少），不会影响云盘或 STRM 文件。',
+                            description: '仅隐藏已完成的历史记录（统计数据会同步减少），不会影响云盘/STRM 文件，也不会让未变化的本地文件重新上传。',
                           })
                         }
                       >
@@ -496,7 +505,7 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
           {uploads.isLoading ? (
             <LinesSkeleton />
           ) : !filteredUploads.length ? (
-            <EmptyState description={uploads.data?.items.length ? '没有符合筛选条件的上传任务。' : '暂无本地监控上传任务。'} />
+            <EmptyState description={(uploads.data?.items?.length ?? 0) > 0 ? '没有符合筛选条件的上传任务。' : '暂无本地监控上传任务。'} />
           ) : (
             <div className="flex flex-col gap-2">
               {filteredUploads.map((job) => {
@@ -612,6 +621,31 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
                   />
                 );
               })}
+              {uploadTotal > UPLOAD_PAGE_SIZE && (
+                <div className="mt-2 flex items-center justify-between border-t pt-2 text-xs text-muted-foreground">
+                  <span>
+                    共 {uploadTotal} 条 · 第 {uploadPage + 1} / {totalUploadPages} 页
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={uploadPage === 0 || uploads.isFetching}
+                      onClick={() => setUploadPage((p) => Math.max(0, p - 1))}
+                    >
+                      上一页
+                    </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={uploadPage + 1 >= totalUploadPages || uploads.isFetching}
+                      onClick={() => setUploadPage((p) => p + 1)}
+                    >
+                      下一页
+                    </Button>
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </Section>
@@ -623,7 +657,7 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
           id="records-playback"
           title="播放直链记录"
           action={
-            (playback.data?.items.length ?? 0) > 0 ? (
+            (playback.data?.items?.length ?? 0) > 0 ? (
               <Button
                 variant="outline"
                 size="sm"
@@ -644,7 +678,7 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
           {playback.isLoading ? (
             <LinesSkeleton />
           ) : !filteredPlayback.length ? (
-            <EmptyState description={playback.data?.items.length ? '没有匹配的播放记录。' : '暂无播放解析记录。'} />
+            <EmptyState description={(playback.data?.items?.length ?? 0) > 0 ? '没有匹配的播放记录。' : '暂无播放解析记录。'} />
           ) : (
             <div className="flex flex-col gap-2">
               {filteredPlayback.map((rec) => {

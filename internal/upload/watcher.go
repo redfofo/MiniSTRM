@@ -129,6 +129,7 @@ type Service struct {
 	rapidQueued          map[string]struct{}
 	inFlight             map[string]struct{}
 	inFlightLocal        map[string]int
+	dirtyLocal           map[string]config.WatchRule
 	active               map[string]*activeUploadState
 	folderCache          map[string]string
 	cd2FolderCache       map[string]struct{}
@@ -169,6 +170,7 @@ func NewService(
 		rapidQueued:          make(map[string]struct{}),
 		inFlight:             make(map[string]struct{}),
 		inFlightLocal:        make(map[string]int),
+		dirtyLocal:           make(map[string]config.WatchRule),
 		active:               make(map[string]*activeUploadState),
 		folderCache:          make(map[string]string),
 		cd2FolderCache:       make(map[string]struct{}),
@@ -389,7 +391,7 @@ func (s *Service) SetNotifier(n *notify.Notifier) {
 func (s *Service) LoadRulesFromDB(ctx context.Context) ([]config.WatchRule, error) {
 	rows, err := s.db.Query(ctx, `
 SELECT id, name, local_dir, target_type, remote_path, strm_dir, delete_local, generate_strm, include_exts, ignore_patterns,
-       delay_upload_enabled, delay_interval_minutes, delay_max_checks, delay_fallback_policy, enabled
+       delay_upload_enabled, delay_interval_minutes, delay_max_checks, delay_fallback_policy, config_version, enabled
 FROM upload_watch_rules ORDER BY id`)
 	if err != nil {
 		return nil, err
@@ -402,7 +404,7 @@ FROM upload_watch_rules ORDER BY id`)
 		var extsStr, ignoreStr string
 		if err := rows.Scan(
 			&r.ID, &r.Name, &r.LocalDir, &r.TargetType, &r.RemotePath, &r.STRMDir, &del, &gen, &extsStr, &ignoreStr,
-			&delayEnabled, &r.DelayIntervalMinutes, &r.DelayMaxChecks, &r.DelayFallbackPolicy, &enabled,
+			&delayEnabled, &r.DelayIntervalMinutes, &r.DelayMaxChecks, &r.DelayFallbackPolicy, &r.ConfigVersion, &enabled,
 		); err != nil {
 			return nil, err
 		}
@@ -503,7 +505,7 @@ WHERE state='uploading' AND target_type='115' AND (attempt - rapid_checks) < ?`,
 	// Remaining interrupted uploads (e.g. CD2 or crash-looping 115 jobs) become 'failed' for manual retry.
 	res3, err := s.db.Exec(ctx, `
 UPDATE upload_jobs
-SET state='failed', next_check_at='', last_error='服务重启，任务中断，可手动重试', updated_at=?
+SET state='failed', next_check_at='', staged_path='', last_error='服务重启，任务中断，可手动重试', updated_at=?
 WHERE state='uploading'`,
 		now,
 	)
@@ -523,6 +525,12 @@ func (s *Service) persistCtx(parent context.Context) (context.Context, context.C
 func (s *Service) Run(ctx context.Context) error {
 	_, _ = s.LoadRulesFromDB(ctx)
 	s.recoverStuckUploading(ctx)
+	// Clear any orphaned hardlink snapshots left behind by an abrupt crash.
+	for _, rule := range s.activeRules() {
+		if n := cleanupStaleStaging(rule.LocalDir); n > 0 {
+			s.logger.Info("已清理启动残留的上传暂存快照", "dir", rule.LocalDir, "removed", n)
+		}
+	}
 
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
@@ -629,21 +637,54 @@ func (s *Service) Run(ctx context.Context) error {
 	}
 }
 
-// ListJobs returns recent upload jobs for observability/API endpoints.
+// ListJobs returns recent visible upload jobs for observability/API endpoints.
 func (s *Service) ListJobs(ctx context.Context, limit int) ([]Job, error) {
+	jobs, _, err := s.ListJobsFiltered(ctx, "", "", limit, 0)
+	return jobs, err
+}
+
+// ListJobsFiltered returns visible upload jobs matching optional state and search query with pagination.
+func (s *Service) ListJobsFiltered(ctx context.Context, state, query string, limit, offset int) ([]Job, int, error) {
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
+	if offset < 0 {
+		offset = 0
+	}
+	conds := []string{"hidden_at=''"}
+	var args []any
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "pending", "uploading", "completed", "failed", "skipped":
+		conds = append(conds, "state=?")
+		args = append(args, strings.ToLower(strings.TrimSpace(state)))
+	case "waiting":
+		conds = append(conds, "state='pending'")
+	case "rapid":
+		conds = append(conds, "state='completed' AND upload_mode='rapid'")
+	case "upload":
+		conds = append(conds, "state='completed' AND upload_mode='upload'")
+	}
+	if q := strings.TrimSpace(query); q != "" {
+		like := "%" + q + "%"
+		conds = append(conds, "(remote_path LIKE ? OR local_path LIKE ? OR last_error LIKE ?)")
+		args = append(args, like, like, like)
+	}
+	where := "WHERE " + strings.Join(conds, " AND ")
+	var total int
+	if err := s.db.QueryRow(ctx, `SELECT COUNT(*) FROM upload_jobs `+where, args...).Scan(&total); err != nil {
+		return make([]Job, 0), 0, err
+	}
+	qArgs := append(append([]any{}, args...), limit, offset)
 	rows, err := s.db.Query(ctx, `
 SELECT id, account_id, target_type, local_path, remote_root, remote_path, size, sha1, mtime,
        state, upload_mode, attempt, rapid_checks, delay_max_checks, next_check_at, local_strm_path,
        file_id, pick_code, last_error, completed_at, created_at, updated_at
-FROM upload_jobs ORDER BY updated_at DESC LIMIT ?`, limit)
+FROM upload_jobs `+where+` ORDER BY updated_at DESC LIMIT ? OFFSET ?`, qArgs...)
 	if err != nil {
-		return nil, err
+		return make([]Job, 0), 0, err
 	}
 	defer rows.Close()
-	var jobs []Job
+	jobs := make([]Job, 0)
 	for rows.Next() {
 		var j Job
 		if err := rows.Scan(
@@ -651,11 +692,11 @@ FROM upload_jobs ORDER BY updated_at DESC LIMIT ?`, limit)
 			&j.State, &j.UploadMode, &j.Attempt, &j.RapidChecks, &j.DelayMaxChecks, &j.NextCheckAt, &j.LocalSTRMPath,
 			&j.FileID, &j.PickCode, &j.LastError, &j.CompletedAt, &j.CreatedAt, &j.UpdatedAt,
 		); err != nil {
-			return nil, err
+			return make([]Job, 0), 0, err
 		}
 		jobs = append(jobs, j)
 	}
-	return jobs, rows.Err()
+	return jobs, total, rows.Err()
 }
 
 // Stats computes today's (server local timezone) and cumulative upload / rapid-hit counts.
@@ -680,7 +721,7 @@ SELECT
     COALESCE(SUM(CASE WHEN state='completed' AND upload_mode='rapid' THEN 1 ELSE 0 END), 0),
     COALESCE(SUM(CASE WHEN state='completed' AND upload_mode='upload' THEN 1 ELSE 0 END), 0),
     COALESCE(SUM(CASE WHEN state='failed' THEN 1 ELSE 0 END), 0)
-FROM upload_jobs`).Scan(&stats.TotalCompleted, &stats.TotalRapid, &stats.TotalUpload, &stats.TotalFailed); err != nil {
+FROM upload_jobs WHERE hidden_at=''`).Scan(&stats.TotalCompleted, &stats.TotalRapid, &stats.TotalUpload, &stats.TotalFailed); err != nil {
 		return stats, err
 	}
 
@@ -689,7 +730,7 @@ FROM upload_jobs`).Scan(&stats.TotalCompleted, &stats.TotalRapid, &stats.TotalUp
 	rows, err := s.db.Query(ctx, `
 SELECT upload_mode, COALESCE(NULLIF(completed_at,''), updated_at)
 FROM upload_jobs
-WHERE state='completed' AND COALESCE(NULLIF(completed_at,''), updated_at) >= ?`, lowerBound)
+WHERE hidden_at='' AND state='completed' AND COALESCE(NULLIF(completed_at,''), updated_at) >= ?`, lowerBound)
 	if err != nil {
 		return stats, err
 	}
@@ -832,9 +873,29 @@ func (s *Service) IsInFlight(localPath string) bool {
 }
 
 func (s *Service) processFile(ctx context.Context, rule config.WatchRule, localPath string, forceUploadNow, rapidOnly bool) (pan115.UploadResult, error) {
-	info, err := os.Stat(localPath)
-	if err != nil {
-		return pan115.UploadResult{}, err
+	// If the caller supplied a persisted rule (ID>0), re-validate it against current active rules.
+	if rule.ID > 0 {
+		current, ok := s.revalidateRule(rule, localPath)
+		if !ok {
+			s.logger.Info("规则已禁用、删除或路径不再匹配，跳过任务执行", "rule_id", rule.ID, "local", localPath)
+			return pan115.UploadResult{}, nil
+		}
+		rule = current
+	}
+	stagedPath, origID, info, cleanupStage := stageLocalSnapshot(rule.LocalDir, localPath)
+	if info == nil {
+		var serr error
+		info, serr = os.Stat(localPath)
+		if serr != nil {
+			cleanupStage()
+			return pan115.UploadResult{}, serr
+		}
+		origID = captureFileIdentity(info)
+	}
+	defer cleanupStage()
+	uploadReadPath := localPath
+	if stagedPath != "" {
+		uploadReadPath = stagedPath
 	}
 	rel, err := filepath.Rel(rule.LocalDir, localPath)
 	if err != nil {
@@ -856,7 +917,7 @@ func (s *Service) processFile(ctx context.Context, rule config.WatchRule, localP
 	defer s.releaseInFlight(flightKey, localPath)
 
 	if config.NormalizeUploadTargetType(rule.TargetType) == "cd2" {
-		return s.processFileCD2(ctx, rule, localPath, remoteRoot, remotePath, info)
+		return s.processFileCD2(ctx, rule, localPath, uploadReadPath, origID, remoteRoot, remotePath, info)
 	}
 
 	// Inspect prior job state (completed, skipped, delayed pending, cached SHA1, resume state).
@@ -908,8 +969,8 @@ func (s *Service) processFile(ctx context.Context, rule config.WatchRule, localP
 	}
 	now := database.UTCNow()
 	_, err = s.db.Exec(ctx, `
-INSERT INTO upload_jobs(account_id, target_type, local_path, remote_root, remote_path, size, mtime, state, attempt, rapid_checks, delay_max_checks, next_check_at, local_strm_path, created_at, updated_at)
-VALUES(?,?,?,?,?,?,?,'uploading',1,?,?,?, ?,?,?)
+INSERT INTO upload_jobs(account_id, target_type, local_path, remote_root, remote_path, size, mtime, state, attempt, rule_id, rule_version, source_dev, source_ino, staged_path, rapid_checks, delay_max_checks, next_check_at, local_strm_path, created_at, updated_at)
+VALUES(?,?,?,?,?,?,?,'uploading',1,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(local_path, remote_path) DO UPDATE SET
     account_id=excluded.account_id,
     target_type='115',
@@ -919,7 +980,13 @@ ON CONFLICT(local_path, remote_path) DO UPDATE SET
     state='uploading',
     upload_mode='',
     completed_at='',
+    hidden_at='',
     attempt=upload_jobs.attempt+1,
+    rule_id=excluded.rule_id,
+    rule_version=excluded.rule_version,
+    source_dev=excluded.source_dev,
+    source_ino=excluded.source_ino,
+    staged_path=excluded.staged_path,
     rapid_checks=excluded.rapid_checks,
     delay_max_checks=excluded.delay_max_checks,
     next_check_at='',
@@ -927,6 +994,7 @@ ON CONFLICT(local_path, remote_path) DO UPDATE SET
     last_error='',
     updated_at=excluded.updated_at`,
 		accountID, "115", localPath, remoteRoot, remotePath, info.Size(), info.ModTime().Unix(),
+		rule.ID, rule.ConfigVersion, int64(origID.dev), int64(origID.ino), stagedPath,
 		prevRapidChecks, maxChecks, "", prevLocalSTRM, now, now,
 	)
 	if err != nil {
@@ -947,31 +1015,76 @@ ON CONFLICT(local_path, remote_path) DO UPDATE SET
 
 	var jobID int64
 	var prevUploadID, prevBucket, prevObject string
+	var prevChunkSize int64
 	err = s.db.QueryRow(ctx,
-		`SELECT id, oss_upload_id, oss_bucket, oss_object FROM upload_jobs WHERE local_path=? AND remote_path=?`,
+		`SELECT id, oss_upload_id, oss_bucket, oss_object, oss_chunk_size FROM upload_jobs WHERE local_path=? AND remote_path=?`,
 		localPath, remotePath,
-	).Scan(&jobID, &prevUploadID, &prevBucket, &prevObject)
+	).Scan(&jobID, &prevUploadID, &prevBucket, &prevObject, &prevChunkSize)
 	if err != nil {
 		return pan115.UploadResult{}, err
 	}
 	var resume *pan115.UploadResumeState
+	currentChunkSize := s.cfg.UploadChunkSize
+	if currentChunkSize <= 0 {
+		currentChunkSize = pan115.DefaultUploadChunkSize
+	}
 	if prevUploadID != "" && prevBucket != "" && prevObject != "" && sameFile {
-		parts := make(map[int]string)
-		if rows, rerr := s.db.Query(ctx, `SELECT part_number, etag FROM upload_parts WHERE job_id=?`, jobID); rerr == nil {
-			for rows.Next() {
-				var pn int
-				var etag string
-				if rows.Scan(&pn, &etag) == nil {
-					parts[pn] = etag
+		if prevChunkSize > 0 && prevChunkSize != currentChunkSize {
+			s.logger.Warn("检测到上传分片大小变更，放弃旧续传会话并重新开始",
+				"job_id", jobID, "old_chunk_size", prevChunkSize, "new_chunk_size", currentChunkSize)
+			_, _ = s.db.Exec(ctx, `DELETE FROM upload_parts WHERE job_id=?`, jobID)
+			_, _ = s.db.Exec(ctx,
+				`UPDATE upload_jobs SET oss_upload_id='', oss_bucket='', oss_object='', oss_chunk_size=0, updated_at=? WHERE id=?`,
+				database.UTCNow(), jobID,
+			)
+		} else {
+			parts := make(map[int]string)
+			partMeta := make(map[int]pan115.UploadResumePart)
+			layoutOK := true
+			if rows, rerr := s.db.Query(ctx, `SELECT part_number, etag, size, offset, chunk_size FROM upload_parts WHERE job_id=?`, jobID); rerr == nil {
+				for rows.Next() {
+					var pn int
+					var etag string
+					var psize, poff, pcs int64
+					if rows.Scan(&pn, &etag, &psize, &poff, &pcs) == nil {
+						if pcs > 0 && pcs != currentChunkSize {
+							layoutOK = false
+							break
+						}
+						if psize > 0 && pcs == 0 && prevChunkSize == 0 && int64(pn-1)*currentChunkSize+psize > info.Size() {
+							layoutOK = false
+							break
+						}
+						parts[pn] = etag
+						partMeta[pn] = pan115.UploadResumePart{ETag: etag, Offset: poff, Size: psize, ChunkSize: pcs}
+					}
+				}
+				_ = rows.Close()
+			}
+			if layoutOK && prevChunkSize == 0 && len(partMeta) > 0 {
+				// Legacy resume rows saved before oss_chunk_size existed: infer chunk size from part 1 if present.
+				if pm1, ok := partMeta[1]; ok && pm1.Size > 0 && pm1.Size < info.Size() && pm1.Size != currentChunkSize {
+					layoutOK = false
 				}
 			}
-			_ = rows.Close()
-		}
-		resume = &pan115.UploadResumeState{
-			UploadID:       prevUploadID,
-			Bucket:         prevBucket,
-			Object:         prevObject,
-			CompletedParts: parts,
+			if layoutOK {
+				resume = &pan115.UploadResumeState{
+					UploadID:       prevUploadID,
+					Bucket:         prevBucket,
+					Object:         prevObject,
+					ChunkSize:      currentChunkSize,
+					CompletedParts: parts,
+					PartMeta:       partMeta,
+				}
+			} else {
+				s.logger.Warn("检测到旧续传分片布局与当前分片大小不兼容，已重置续传状态",
+					"job_id", jobID, "new_chunk_size", currentChunkSize)
+				_, _ = s.db.Exec(ctx, `DELETE FROM upload_parts WHERE job_id=?`, jobID)
+				_, _ = s.db.Exec(ctx,
+					`UPDATE upload_jobs SET oss_upload_id='', oss_bucket='', oss_object='', oss_chunk_size=0, updated_at=? WHERE id=?`,
+					database.UTCNow(), jobID,
+				)
+			}
 		}
 	}
 
@@ -992,7 +1105,7 @@ ON CONFLICT(local_path, remote_path) DO UPDATE SET
 		// calling initupload.php twice; rapidWorker still runs RapidCheckOnly so it never blocks on OSS uploads.
 		doRapidCheck := checksDone < maxChecks && (rapidOnly || !(checksDone+1 >= maxChecks && fallbackPolicy == "upload"))
 		if doRapidCheck {
-			res, err = client.UploadFile(ctx, localPath, parentID, filepath.Base(localPath), pan115.UploadOptions{
+			res, err = client.UploadFile(ctx, uploadReadPath, parentID, filepath.Base(localPath), pan115.UploadOptions{
 				ChunkSize:      s.cfg.UploadChunkSize,
 				KnownSHA1:      knownSHA1,
 				RapidCheckOnly: true,
@@ -1137,8 +1250,8 @@ WHERE id=?`,
 	}
 
 	if !res.InstantHit {
-		res, err = client.UploadFile(ctx, localPath, parentID, filepath.Base(localPath), pan115.UploadOptions{
-			ChunkSize: s.cfg.UploadChunkSize,
+		res, err = client.UploadFile(ctx, uploadReadPath, parentID, filepath.Base(localPath), pan115.UploadOptions{
+			ChunkSize: currentChunkSize,
 			KnownSHA1: knownSHA1,
 			Resume:    resume,
 			OnPhase: func(phase string, done, total int64) {
@@ -1146,15 +1259,16 @@ WHERE id=?`,
 			},
 			OnMultipartInit: func(uploadID, bucket, object string) {
 				_, _ = s.db.Exec(ctx,
-					`UPDATE upload_jobs SET oss_upload_id=?, oss_bucket=?, oss_object=?, updated_at=? WHERE id=?`,
-					uploadID, bucket, object, database.UTCNow(), jobID,
+					`UPDATE upload_jobs SET oss_upload_id=?, oss_bucket=?, oss_object=?, oss_chunk_size=?, updated_at=? WHERE id=?`,
+					uploadID, bucket, object, currentChunkSize, database.UTCNow(), jobID,
 				)
 			},
 			OnPartDone: func(partNumber int, etag string, size int64) {
+				offset := int64(partNumber-1) * currentChunkSize
 				_, _ = s.db.Exec(ctx,
-					`INSERT INTO upload_parts(job_id, part_number, etag, size) VALUES(?,?,?,?)
-                 ON CONFLICT(job_id, part_number) DO UPDATE SET etag=excluded.etag, size=excluded.size`,
-					jobID, partNumber, etag, size,
+					`INSERT INTO upload_parts(job_id, part_number, etag, size, offset, chunk_size) VALUES(?,?,?,?,?,?)
+                 ON CONFLICT(job_id, part_number) DO UPDATE SET etag=excluded.etag, size=excluded.size, offset=excluded.offset, chunk_size=excluded.chunk_size`,
+					jobID, partNumber, etag, size, offset, currentChunkSize,
 				)
 			},
 		})
@@ -1327,23 +1441,38 @@ WHERE id=?`,
 	}
 	pctx, cancelPersist := s.persistCtx(ctx)
 	defer cancelPersist()
-	if werr := s.db.WithWrite(pctx, func(tx *sql.Tx) error {
+	persistErr := s.db.WithWrite(pctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(pctx, `DELETE FROM upload_parts WHERE job_id=?`, jobID); err != nil {
 			return err
 		}
 		_, err := tx.ExecContext(pctx, `
-UPDATE upload_jobs SET state='completed', upload_mode=?, completed_at=?, sha1=?, rapid_checks=?, next_check_at='', local_strm_path=?, file_id=?, pick_code=?, oss_upload_id='', oss_bucket='', oss_object='', last_error=?, updated_at=?
+UPDATE upload_jobs SET state='completed', upload_mode=?, completed_at=?, sha1=?, rapid_checks=?, next_check_at='', local_strm_path=?, file_id=?, pick_code=?, oss_upload_id='', oss_bucket='', oss_object='', oss_chunk_size=0, staged_path='', last_error=?, updated_at=?
 WHERE id=?`,
 			uploadMode, doneAt, res.SHA1, checksDone, nextLocalSTRM, res.FileID, res.PickCode, strmErrMsg, doneAt, jobID,
 		)
 		return err
-	}); werr != nil {
-		s.logger.Warn("写入上传完成状态失败", "job_id", jobID, "path", remotePath, "error", werr)
+	})
+	if persistErr != nil {
+		s.logger.Warn("写入上传完成状态失败，已保留本地文件", "job_id", jobID, "path", remotePath, "error", persistErr)
+		skipDeleteLocal = true
 	}
-	if rule.DeleteLocal && !skipDeleteLocal {
-		if rerr := os.Remove(localPath); rerr != nil {
+	allowDelete := rule.DeleteLocal && !skipDeleteLocal
+	if allowDelete && rule.ID > 0 {
+		if latest, ok := s.revalidateRule(rule, localPath); !ok || !latest.DeleteLocal {
+			s.logger.Info("规则已变更或撤销删除本地权限，已保留本地文件", "rule_id", rule.ID, "path", localPath)
+			allowDelete = false
+		}
+	}
+	if allowDelete {
+		removed, changed, rerr := removeOriginalIfUnchanged(localPath, origID)
+		if changed {
+			s.logger.Warn("上传期间本地文件已被替换或修改，已保留新文件并重新排队", "path", localPath)
+			if curInfo, serr := os.Stat(localPath); serr == nil && !curInfo.IsDir() {
+				s.trackCandidate(rule, localPath, curInfo)
+			}
+		} else if rerr != nil {
 			s.logger.Warn("上传成功但删除本地文件失败", "path", localPath, "error", rerr)
-			if s.notifier != nil && !os.IsNotExist(rerr) {
+			if s.notifier != nil {
 				s.notifier.EnqueueUploadLinkageFailure(notify.UploadLinkageFailureEvent{
 					FileName:   res.Name,
 					RemotePath: remotePath,
@@ -1353,7 +1482,7 @@ WHERE id=?`,
 					OccurredAt: time.Now(),
 				})
 			}
-		} else {
+		} else if removed {
 			s.cleanupEmptyParents(localPath, rule.LocalDir)
 		}
 	}
@@ -1367,7 +1496,7 @@ WHERE id=?`,
 	return res, nil
 }
 
-func (s *Service) processFileCD2(ctx context.Context, rule config.WatchRule, localPath, remoteRoot, remotePath string, info fs.FileInfo) (pan115.UploadResult, error) {
+func (s *Service) processFileCD2(ctx context.Context, rule config.WatchRule, localPath, uploadReadPath string, origID fileIdentity, remoteRoot, remotePath string, info fs.FileInfo) (pan115.UploadResult, error) {
 	var prevState, prevTarget string
 	var prevSize, prevMTime int64
 	err := s.db.QueryRow(ctx,
@@ -1384,8 +1513,8 @@ func (s *Service) processFileCD2(ctx context.Context, rule config.WatchRule, loc
 
 	now := database.UTCNow()
 	_, err = s.db.Exec(ctx, `
-INSERT INTO upload_jobs(account_id, target_type, local_path, remote_root, remote_path, size, mtime, state, attempt, created_at, updated_at)
-VALUES(0,'cd2',?,?,?,?,?,'uploading',1,?,?)
+INSERT INTO upload_jobs(account_id, target_type, local_path, remote_root, remote_path, size, mtime, state, attempt, rule_id, rule_version, source_dev, source_ino, created_at, updated_at)
+VALUES(0,'cd2',?,?,?,?,?,'uploading',1,?,?,?,?,?,?)
 ON CONFLICT(local_path, remote_path) DO UPDATE SET
     account_id=0,
     target_type='cd2',
@@ -1394,13 +1523,20 @@ ON CONFLICT(local_path, remote_path) DO UPDATE SET
     state='uploading',
     upload_mode='',
     completed_at='',
+    hidden_at='',
     attempt=upload_jobs.attempt+1,
+    rule_id=excluded.rule_id,
+    rule_version=excluded.rule_version,
+    source_dev=excluded.source_dev,
+    source_ino=excluded.source_ino,
     oss_upload_id='',
     oss_bucket='',
     oss_object='',
+    oss_chunk_size=0,
     last_error='',
     updated_at=excluded.updated_at`,
-		localPath, remoteRoot, remotePath, info.Size(), info.ModTime().Unix(), now, now,
+		localPath, remoteRoot, remotePath, info.Size(), info.ModTime().Unix(),
+		rule.ID, rule.ConfigVersion, int64(origID.dev), int64(origID.ino), now, now,
 	)
 	if err != nil {
 		return pan115.UploadResult{}, err
@@ -1441,12 +1577,15 @@ ON CONFLICT(local_path, remote_path) DO UPDATE SET
 		return pan115.UploadResult{}, err
 	}
 
-	cd2Res, err := client.UploadFile(ctx, localPath, remoteDir, filepath.Base(localPath), cd2.UploadOptions{
+	cd2Res, err := client.UploadFile(ctx, uploadReadPath, remoteDir, filepath.Base(localPath), cd2.UploadOptions{
 		UploadImmediately: uploadImmediately,
 		OnPhase: func(phase string, done, total int64) {
 			s.updateActiveUpload(activeKey, phase, done, total, false, "")
 		},
 	})
+	if err == nil && info.Size() > 0 && cd2Res.ConfirmedBytes != uint64(info.Size()) {
+		err = fmt.Errorf("%w: confirmed=%d expected=%d", cd2.ErrIncompleteUpload, cd2Res.ConfirmedBytes, info.Size())
+	}
 	if err != nil {
 		s.updateActiveUpload(activeKey, "failed", -1, info.Size(), false, err.Error())
 		if s.notifier != nil {
@@ -1464,19 +1603,37 @@ ON CONFLICT(local_path, remote_path) DO UPDATE SET
 	}
 
 	doneAt := database.UTCNow()
-	_, _ = s.db.Exec(ctx, `
-UPDATE upload_jobs SET state='completed', target_type='cd2', upload_mode='upload', completed_at=?, file_id=?, pick_code='', last_error='', updated_at=?
+	pctx, cancelPersist := s.persistCtx(ctx)
+	defer cancelPersist()
+	_, persistErr := s.db.Exec(pctx, `
+UPDATE upload_jobs SET state='completed', target_type='cd2', upload_mode='upload', completed_at=?, file_id=?, pick_code='', staged_path='', last_error='', updated_at=?
 WHERE id=?`,
 		doneAt, fmt.Sprintf("cd2:%d", cd2Res.FileHandle), doneAt, jobID,
 	)
+	if persistErr != nil {
+		s.logger.Warn("写入 CD2 上传完成状态失败，已保留本地文件", "job_id", jobID, "path", remotePath, "error", persistErr)
+	}
 
 	if rule.GenerateSTRM && isVideoFile(localPath) {
 		s.logger.Info("CD2 API 上传不包含 115 pick_code，已跳过自动生成 STRM", "remote", remotePath)
 	}
-	if rule.DeleteLocal {
-		if rerr := os.Remove(localPath); rerr != nil {
+	allowDelete := rule.DeleteLocal && persistErr == nil
+	if allowDelete && rule.ID > 0 {
+		if latest, ok := s.revalidateRule(rule, localPath); !ok || !latest.DeleteLocal {
+			s.logger.Info("规则已变更或撤销删除本地权限，已保留本地文件", "rule_id", rule.ID, "path", localPath)
+			allowDelete = false
+		}
+	}
+	if allowDelete {
+		removed, changed, rerr := removeOriginalIfUnchanged(localPath, origID)
+		if changed {
+			s.logger.Warn("CD2 上传期间本地文件已被替换或修改，已保留新文件并重新排队", "path", localPath)
+			if curInfo, serr := os.Stat(localPath); serr == nil && !curInfo.IsDir() {
+				s.trackCandidate(rule, localPath, curInfo)
+			}
+		} else if rerr != nil {
 			s.logger.Warn("CD2 上传成功但删除本地文件失败", "path", localPath, "error", rerr)
-		} else {
+		} else if removed {
 			s.cleanupEmptyParents(localPath, rule.LocalDir)
 		}
 	}
@@ -1594,13 +1751,25 @@ func (s *Service) claimInFlight(flightKey, localPath string) bool {
 }
 
 func (s *Service) releaseInFlight(flightKey, localPath string) {
+	var dirtyRule config.WatchRule
+	var wasDirty bool
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	delete(s.inFlight, flightKey)
 	if n := s.inFlightLocal[localPath]; n <= 1 {
 		delete(s.inFlightLocal, localPath)
+		if r, ok := s.dirtyLocal[localPath]; ok {
+			dirtyRule = r
+			wasDirty = true
+			delete(s.dirtyLocal, localPath)
+		}
 	} else {
 		s.inFlightLocal[localPath] = n - 1
+	}
+	s.mu.Unlock()
+	if wasDirty {
+		if info, err := os.Stat(localPath); err == nil && !info.IsDir() {
+			s.trackCandidate(dirtyRule, localPath, info)
+		}
 	}
 }
 
@@ -1690,6 +1859,9 @@ func (s *Service) addRecursiveWatch(watcher *fsnotify.Watcher, rule config.Watch
 			return nil
 		}
 		if d.IsDir() {
+			if d.Name() == stagingDirName {
+				return filepath.SkipDir
+			}
 			_ = watcher.Add(path)
 		}
 		return nil
@@ -1702,7 +1874,13 @@ func (s *Service) scanRule(rule config.WatchRule) {
 
 func (s *Service) scanDir(rule config.WatchRule, root string) {
 	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			if d.Name() == stagingDirName {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		// Use os.Stat so symlinked media files report target size/mtime matching flushStable.
@@ -1714,12 +1892,14 @@ func (s *Service) scanDir(rule config.WatchRule, root string) {
 }
 
 func (s *Service) trackCandidate(rule config.WatchRule, path string, info fs.FileInfo) {
-	if !shouldInclude(rule, path) {
+	if isStagingPath(path) || !shouldInclude(rule, path) {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.inFlightLocal[path] > 0 {
+		// Record dirty so releaseInFlight re-evaluates this path after the active upload finishes.
+		s.dirtyLocal[path] = rule
 		delete(s.candidates, path)
 		return
 	}
@@ -1886,6 +2066,13 @@ func (s *Service) flushStable(ctx context.Context, now time.Time) {
 	}
 	s.mu.Unlock()
 	for _, cand := range ready {
+		if cand.rule.ID > 0 {
+			current, ok := s.revalidateRule(cand.rule, cand.localPath)
+			if !ok {
+				continue
+			}
+			cand.rule = current
+		}
 		if s.shouldSkipAutoEnqueue(ctx, cand) {
 			continue
 		}
@@ -1945,7 +2132,70 @@ func isVideoFile(path string) bool {
 	return false
 }
 
+func (s *Service) revalidateRule(orig config.WatchRule, localPath string) (config.WatchRule, bool) {
+	if orig.ID <= 0 {
+		return orig, true
+	}
+	for _, r := range s.activeRules() {
+		if r.ID != orig.ID {
+			continue
+		}
+		if orig.ConfigVersion > 0 && r.ConfigVersion != orig.ConfigVersion {
+			// Rule changed since candidate was queued; ensure path still matches before proceeding.
+			if !shouldInclude(r, localPath) {
+				return config.WatchRule{}, false
+			}
+			absLocal, err := filepath.Abs(localPath)
+			if err != nil {
+				return config.WatchRule{}, false
+			}
+			absRoot, err := filepath.Abs(r.LocalDir)
+			if err != nil {
+				return config.WatchRule{}, false
+			}
+			rel, err := filepath.Rel(absRoot, absLocal)
+			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return config.WatchRule{}, false
+			}
+			return r, true
+		}
+		return r, true
+	}
+	return config.WatchRule{}, false
+}
+
+// EnqueueJob queues a persisted job for background execution (used by retry-all-failed).
+func (s *Service) EnqueueJob(rule config.WatchRule, localPath string) bool {
+	if rule.ID > 0 {
+		current, ok := s.revalidateRule(rule, localPath)
+		if !ok {
+			return false
+		}
+		rule = current
+	}
+	info, err := os.Stat(localPath)
+	if err != nil || info.IsDir() {
+		return false
+	}
+	cand := pendingCandidate{rule: rule, localPath: localPath, size: info.Size(), mtime: info.ModTime().Unix()}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.isQueuedLocked(localPath) || s.inFlightLocal[localPath] > 0 {
+		return false
+	}
+	select {
+	case s.queue <- cand:
+		s.queued[localPath] = struct{}{}
+		return true
+	default:
+		return false
+	}
+}
+
 func shouldInclude(rule config.WatchRule, path string) bool {
+	if isStagingPath(path) {
+		return false
+	}
 	base := strings.ToLower(filepath.Base(path))
 	if strings.HasPrefix(base, ".") ||
 		strings.HasSuffix(base, ".tmp") ||

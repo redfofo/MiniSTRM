@@ -467,6 +467,69 @@ type STRMRule struct {
 	Enabled         bool   `json:"enabled"`
 }
 
+// StartSTRMRuleAsync validates state, inserts the running sync_runs row synchronously,
+// and executes the full rule scan in a background goroutine decoupled from the caller's HTTP context.
+func (s *Service) StartSTRMRuleAsync(rule STRMRule) (RunResult, error) {
+	s.mu.Lock()
+	if s.running {
+		s.mu.Unlock()
+		return RunResult{}, fmt.Errorf("sync already running")
+	}
+	s.running = true
+	s.mu.Unlock()
+
+	bgCtx := context.Background()
+	account, err := s.MainAccount(bgCtx)
+	if err != nil {
+		s.mu.Lock()
+		s.running = false
+		s.mu.Unlock()
+		return RunResult{}, err
+	}
+	if account == nil {
+		s.mu.Lock()
+		s.running = false
+		s.mu.Unlock()
+		return RunResult{}, fmt.Errorf("no enabled main 115 account configured")
+	}
+
+	remoteBase := config.NormalizeCloudPath(rule.RemotePath)
+	runID := newRunID()
+	startedAt := database.UTCNow()
+	s.setStarted()
+	modeLabel := "strm:" + remoteBase
+	res := RunResult{
+		RunID:      runID,
+		Mode:       modeLabel,
+		Status:     "running",
+		Phase:      "scanning",
+		RuleID:     rule.ID,
+		RuleName:   rule.Name,
+		RemotePath: remoteBase,
+		LocalDir:   rule.LocalDir,
+		StartedAt:  startedAt,
+	}
+	s.setStatus(res)
+	if _, derr := s.db.Exec(bgCtx,
+		`INSERT INTO sync_runs(id, mode, status, started_at) VALUES(?,?,'running',?)`,
+		runID, modeLabel, startedAt,
+	); derr != nil {
+		s.mu.Lock()
+		s.running = false
+		s.mu.Unlock()
+		return RunResult{}, derr
+	}
+	go func() {
+		defer func() {
+			s.mu.Lock()
+			s.running = false
+			s.mu.Unlock()
+		}()
+		_, _ = s.runSTRMRuleLocked(bgCtx, rule, *account, res, true)
+	}()
+	return res, nil
+}
+
 // RunSTRMRule scans rule.RemotePath / rule.RemoteFolderID and writes .strm files under rule.LocalDir.
 func (s *Service) RunSTRMRule(ctx context.Context, rule STRMRule) (RunResult, error) {
 	s.mu.Lock()
@@ -489,9 +552,59 @@ func (s *Service) RunSTRMRule(ctx context.Context, rule STRMRule) (RunResult, er
 	if account == nil {
 		return RunResult{}, fmt.Errorf("no enabled main 115 account configured")
 	}
+	return s.runSTRMRuleLocked(ctx, rule, *account, RunResult{}, false)
+}
+
+func (s *Service) runSTRMRuleLocked(ctx context.Context, rule STRMRule, account Account, preset RunResult, hasPreset bool) (RunResult, error) {
 	if account.AuthMode != pan115.StrategyCookie || account.HasOpen || s.cfg.EffectivePan115Strategy(pan115.OpFile) != pan115.StrategyAuto {
 		account.CookiePath = pan115.FormatAccountRef(account.ID, pan115.OpFile)
 	}
+	remoteBase := config.NormalizeCloudPath(rule.RemotePath)
+	runID := preset.RunID
+	startedAt := preset.StartedAt
+	modeLabel := "strm:" + remoteBase
+	res := preset
+	if !hasPreset {
+		runID = newRunID()
+		startedAt = database.UTCNow()
+		s.setStarted()
+		res = RunResult{
+			RunID:      runID,
+			Mode:       modeLabel,
+			Status:     "running",
+			Phase:      "scanning",
+			RuleID:     rule.ID,
+			RuleName:   rule.Name,
+			RemotePath: remoteBase,
+			LocalDir:   rule.LocalDir,
+			StartedAt:  startedAt,
+		}
+		s.setStatus(res)
+		_, _ = s.db.Exec(ctx,
+			`INSERT INTO sync_runs(id, mode, status, started_at) VALUES(?,?,'running',?)`,
+			runID, modeLabel, startedAt,
+		)
+	}
+	failRun := func(err error) (RunResult, error) {
+		res.Status = "failed"
+		res.Phase = "failed"
+		res.Message = err.Error()
+		res.ElapsedSeconds = s.elapsedSinceStart()
+		res.LastUpdatedAt = database.UTCNow()
+		finishedAt := database.UTCNow()
+		pctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if _, uerr := s.db.Exec(pctx, `
+UPDATE sync_runs SET status=?, scanned=?, created=?, updated=?, skipped=?, deleted=?, subtitles=?, failed=?, finished_at=?, message=?
+WHERE id=?`,
+			res.Status, res.Scanned, res.Created, res.Updated, res.Skipped, res.Deleted, res.Subtitles, res.Failed, finishedAt, res.Message, runID,
+		); uerr != nil {
+			s.logger.Warn("更新扫描终态失败", "run", shortID(runID), "error", uerr)
+		}
+		s.setStatus(res)
+		return res, err
+	}
+
 	client := s.clientFactory(account.CookiePath)
 	uid := client.UserID()
 	if uid == "" {
@@ -501,7 +614,6 @@ func (s *Service) RunSTRMRule(ctx context.Context, rule STRMRule) (RunResult, er
 	}
 	baselineTime := time.Now().Unix()
 
-	remoteBase := config.NormalizeCloudPath(rule.RemotePath)
 	rootID := strings.TrimSpace(rule.RemoteFolderID)
 	if rootID == "" {
 		if remoteBase == "/" {
@@ -509,7 +621,7 @@ func (s *Service) RunSTRMRule(ctx context.Context, rule STRMRule) (RunResult, er
 		} else {
 			resolved, rerr := client.ResolvePath(ctx, remoteBase)
 			if rerr != nil {
-				return RunResult{}, fmt.Errorf("解析云盘目录 %s 失败: %w", remoteBase, rerr)
+				return failRun(fmt.Errorf("解析云盘目录 %s 失败: %w", remoteBase, rerr))
 			}
 			rootID = resolved
 		}
@@ -521,27 +633,6 @@ func (s *Service) RunSTRMRule(ctx context.Context, rule STRMRule) (RunResult, er
 	if policy != "skip" {
 		policy = "overwrite"
 	}
-
-	runID := newRunID()
-	startedAt := database.UTCNow()
-	s.setStarted()
-	modeLabel := "strm:" + remoteBase
-	res := RunResult{
-		RunID:      runID,
-		Mode:       modeLabel,
-		Status:     "running",
-		Phase:      "scanning",
-		RuleID:     rule.ID,
-		RuleName:   rule.Name,
-		RemotePath: remoteBase,
-		LocalDir:   rule.LocalDir,
-		StartedAt:  startedAt,
-	}
-	s.setStatus(res)
-	_, _ = s.db.Exec(ctx,
-		`INSERT INTO sync_runs(id, mode, status, started_at) VALUES(?,?,'running',?)`,
-		runID, modeLabel, startedAt,
-	)
 
 	seen := make(map[string]struct{})
 	lastLogAt := time.Now()
@@ -568,10 +659,13 @@ func (s *Service) RunSTRMRule(ctx context.Context, rule STRMRule) (RunResult, er
 				} else {
 					item.Path = "/" + relPath
 				}
-				changed, rl := s.syncSubtitle(ctx, account.ID, item, runID, rule.LocalDir, policy, remoteBase)
+				changed, rl, serr := s.syncSubtitle(ctx, account.ID, item, runID, rule.LocalDir, policy, remoteBase)
 				if changed {
 					res.Subtitles++
 					s.setStatus(res)
+				}
+				if serr != nil && !rl {
+					s.recordSyncRetry(ctx, account.ID, item, "subtitle", rule.LocalDir, remoteBase, serr)
 				}
 				if rl {
 					subRateLimited = true
@@ -658,10 +752,12 @@ func (s *Service) RunSTRMRule(ctx context.Context, rule STRMRule) (RunResult, er
 		}()
 	}
 	finishedAt := database.UTCNow()
+	pctx, cancelPersist := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancelPersist()
 	if runErr == nil && res.Failed == 0 {
-		if existing, cerr := s.LoadCursor(ctx, account.ID); cerr == nil {
+		if existing, cerr := s.LoadCursor(pctx, account.ID); cerr == nil {
 			if existing == nil || (existing.LastEventTime == 0 && existing.LastEventID == 0 && existing.LastFullAt == "") || (uid != "" && existing.Pan115UID != "" && existing.Pan115UID != uid) {
-				if serr := s.SaveCursor(ctx, Cursor{
+				if serr := s.SaveCursor(pctx, Cursor{
 					AccountID:     account.ID,
 					Pan115UID:     uid,
 					LastEventID:   0,
@@ -673,12 +769,14 @@ func (s *Service) RunSTRMRule(ctx context.Context, rule STRMRule) (RunResult, er
 			}
 		}
 	}
-	_, _ = s.db.Exec(ctx, `
+	if _, uerr := s.db.Exec(pctx, `
 UPDATE sync_runs SET status=?, scanned=?, created=?, updated=?, skipped=?, deleted=?, subtitles=?, failed=?, finished_at=?, message=?
 WHERE id=?`,
 		res.Status, res.Scanned, res.Created, res.Updated, res.Skipped, res.Deleted, res.Subtitles, res.Failed, finishedAt, res.Message, runID,
-	)
-	s.pruneSyncRuns(ctx)
+	); uerr != nil {
+		s.logger.Warn("更新扫描终态失败", "run", shortID(runID), "error", uerr)
+	}
+	s.pruneSyncRuns(pctx)
 	s.setStatus(res)
 	return res, runErr
 }
@@ -743,9 +841,18 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 		}
 		res.Scanned++
 		if ev.IsDelete() {
-			if len(activeRules) > 0 && !s.isIndexedUnderRules(ctx, account.ID, ev.FileID, activeRules) {
-				res.Skipped++
-				continue
+			if len(activeRules) > 0 {
+				inScope, serr := s.isIndexedUnderRulesErr(ctx, account.ID, ev.FileID, activeRules)
+				if serr != nil {
+					res.Failed++
+					recordItem("失败", ev.FileName, "检查删除归属范围失败", serr.Error())
+					s.logger.Warn("检查删除事件范围失败", "file_id", ev.FileID, "error", serr)
+					continue
+				}
+				if !inScope {
+					res.Skipped++
+					continue
+				}
 			}
 			indexedPath := lookupIndexedPath(ev.FileID)
 			if indexedPath == "" {
@@ -817,11 +924,22 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 		updateAction := lifeSyncUpdateAction(ev.EventName)
 
 		// When watch directories (or STRM rules) are configured, route rename/move/add events using matching rules;
-		// items moved outside all watched directories are deleted from local STRM storage and SQLite.
+		// only items previously indexed under activeRules and now moved outside are deleted.
 		rule, matched := matchSTRMRule(*item, activeRules)
 		if !matched {
 			if strings.TrimSpace(item.Path) == "" && len(item.AncestorIDs) == 0 {
 				s.logger.Warn("生活事件缺少路径与祖先信息，已跳过越界清理以防误删", "file_id", item.FileID, "event", ev.EventName)
+				continue
+			}
+			wasInScope, serr := s.isIndexedUnderRulesErr(ctx, account.ID, item.FileID, activeRules)
+			if serr != nil {
+				res.Failed++
+				recordItem("失败", item.Path, "检查原有归属范围失败", serr.Error())
+				s.logger.Warn("检查移出事件原有归属失败", "file_id", item.FileID, "error", serr)
+				continue
+			}
+			if !wasInScope {
+				res.Skipped++
 				continue
 			}
 			delDirs := s.lookupMediaTreeDirs(ctx, account.ID, item.FileID)
@@ -864,10 +982,18 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 				child.AncestorIDs = append(append([]string{}, item.AncestorIDs...), child.AncestorIDs...)
 				if s.isEligibleSubtitle(child.Name, child.Size) {
 					handled[child.FileID] = struct{}{}
-					if changed, _ := s.syncSubtitle(ctx, account.ID, child, res.RunID, rule.LocalDir, "overwrite", rule.RemotePath); changed {
+					changed, rl, serr := s.syncSubtitle(ctx, account.ID, child, res.RunID, rule.LocalDir, "overwrite", rule.RemotePath)
+					if changed {
 						res.Subtitles++
 						if d := localSTRMDirForPath(rule.LocalDir, rule.RemotePath, child.Path); d != "" {
 							changedDirs[d] = struct{}{}
+						}
+					}
+					if serr != nil {
+						res.Failed++
+						recordItem("失败", child.Path, "字幕同步失败", serr.Error())
+						if !rl {
+							s.recordSyncRetry(ctx, account.ID, child, "subtitle", rule.LocalDir, rule.RemotePath, serr)
 						}
 					}
 					return nil
@@ -903,10 +1029,18 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 		}
 		if s.isEligibleSubtitle(item.Name, item.Size) {
 			handled[item.FileID] = struct{}{}
-			if changed, _ := s.syncSubtitle(ctx, account.ID, *item, res.RunID, rule.LocalDir, "overwrite", rule.RemotePath); changed {
+			changed, rl, serr := s.syncSubtitle(ctx, account.ID, *item, res.RunID, rule.LocalDir, "overwrite", rule.RemotePath)
+			if changed {
 				res.Subtitles++
 				if d := localSTRMDirForPath(rule.LocalDir, rule.RemotePath, item.Path); d != "" {
 					changedDirs[d] = struct{}{}
+				}
+			}
+			if serr != nil {
+				res.Failed++
+				recordItem("失败", item.Path, "字幕同步失败", serr.Error())
+				if !rl {
+					s.recordSyncRetry(ctx, account.ID, *item, "subtitle", rule.LocalDir, rule.RemotePath, serr)
 				}
 			}
 			continue
@@ -931,7 +1065,7 @@ func (s *Service) runIncremental(ctx context.Context, client *pan115.Client, acc
 		}
 	}
 
-	hasChanges := res.Created > 0 || res.Updated > 0 || res.Deleted > 0
+	hasChanges := res.Created > 0 || res.Updated > 0 || res.Deleted > 0 || res.Subtitles > 0
 	var dirs []string
 	if len(changedDirs) > 0 && hasChanges {
 		dirs = make([]string, 0, len(changedDirs))
@@ -1136,9 +1270,9 @@ func localSTRMDirForPath(targetDir, stripPrefix, remotePath string) string {
 
 const maxSubtitleBytes = 50 * 1024 * 1024
 
-func (s *Service) syncSubtitle(ctx context.Context, accountID int64, item pan115.PanFile, runID, targetDir, policy, stripPrefix string) (bool, bool) {
+func (s *Service) syncSubtitle(ctx context.Context, accountID int64, item pan115.PanFile, runID, targetDir, policy, stripPrefix string) (bool, bool, error) {
 	if item.PickCode == "" {
-		return false, false
+		return false, false, nil
 	}
 	dlFn := func(dctx context.Context) ([]byte, error) {
 		dlClient := s.clientFactory(pan115.FormatAccountRef(accountID, pan115.OpDownload))
@@ -1183,13 +1317,111 @@ func (s *Service) syncSubtitle(ctx context.Context, accountID int64, item pan115
 	created, updated, err := s.lifecycle.UpsertSubtitleFile(ctx, accountID, item, runID, targetDir, policy, dlFn, stripPrefix)
 	if err != nil {
 		s.logger.Warn("字幕同步失败", "file_id", item.FileID, "name", item.Name, "error", err)
-		return false, pan115.IsRateLimitError(err)
+		return false, pan115.IsRateLimitError(err), err
 	}
 	if created || updated {
 		s.logger.Info("字幕已同步到本地 STRM 目录", "name", item.Name, "created", created, "updated", updated)
-		return true, false
+		return true, false, nil
 	}
-	return false, false
+	return false, false, nil
+}
+
+func (s *Service) recordSyncRetry(ctx context.Context, accountID int64, item pan115.PanFile, kind, localDir, stripPrefix string, syncErr error) {
+	now := database.UTCNow()
+	nextAt := time.Now().UTC().Add(2 * time.Minute).Format(time.RFC3339)
+	_, _ = s.db.Exec(ctx, `
+INSERT INTO sync_retry_items(account_id, file_id, item_kind, remote_path, local_dir, strip_prefix, attempts, last_error, next_retry_at, created_at, updated_at)
+VALUES(?,?,?,?,?,?,1,?,?,?,?)
+ON CONFLICT(account_id, file_id, item_kind) DO UPDATE SET
+    remote_path=excluded.remote_path,
+    local_dir=excluded.local_dir,
+    strip_prefix=excluded.strip_prefix,
+    attempts=sync_retry_items.attempts+1,
+    last_error=excluded.last_error,
+    next_retry_at=excluded.next_retry_at,
+    updated_at=excluded.updated_at`,
+		accountID, item.FileID, kind, item.Path, localDir, stripPrefix, syncErr.Error(), nextAt, now, now,
+	)
+}
+
+// ProcessPendingSubtitleRetries retries due subtitle download failures recorded in sync_retry_items.
+func (s *Service) ProcessPendingSubtitleRetries(ctx context.Context) (int, error) {
+	const maxAttempts = 10
+	nowRFC := time.Now().UTC().Format(time.RFC3339)
+	rows, err := s.db.Query(ctx, `
+SELECT id, account_id, file_id, remote_path, local_dir, strip_prefix, attempts
+FROM sync_retry_items
+WHERE item_kind='subtitle' AND (next_retry_at='' OR next_retry_at<=?)
+ORDER BY id LIMIT 20`, nowRFC)
+	if err != nil {
+		return 0, err
+	}
+	type retryRow struct {
+		id          int64
+		accountID   int64
+		fileID      string
+		remotePath  string
+		localDir    string
+		stripPrefix string
+		attempts    int
+	}
+	var items []retryRow
+	for rows.Next() {
+		var r retryRow
+		if rows.Scan(&r.id, &r.accountID, &r.fileID, &r.remotePath, &r.localDir, &r.stripPrefix, &r.attempts) == nil {
+			items = append(items, r)
+		}
+	}
+	_ = rows.Close()
+	if len(items) == 0 {
+		return 0, nil
+	}
+	succeeded := 0
+	for _, it := range items {
+		if ctx.Err() != nil {
+			return succeeded, ctx.Err()
+		}
+		if it.attempts >= maxAttempts {
+			_, _ = s.db.Exec(ctx, `DELETE FROM sync_retry_items WHERE id=?`, it.id)
+			continue
+		}
+		cli := s.clientFactory(pan115.FormatAccountRef(it.accountID, pan115.OpFile))
+		file, gerr := cli.GetFile(ctx, it.fileID)
+		if errors.Is(gerr, pan115.ErrNotFound) {
+			_, _ = s.db.Exec(ctx, `DELETE FROM sync_retry_items WHERE id=?`, it.id)
+			continue
+		}
+		if gerr != nil {
+			backoff := time.Duration(min(it.attempts+1, 12)) * 5 * time.Minute
+			nextAt := time.Now().UTC().Add(backoff).Format(time.RFC3339)
+			_, _ = s.db.Exec(ctx, `UPDATE sync_retry_items SET attempts=attempts+1, last_error=?, next_retry_at=?, updated_at=? WHERE id=?`,
+				gerr.Error(), nextAt, database.UTCNow(), it.id)
+			continue
+		}
+		if strings.TrimSpace(it.remotePath) != "" {
+			file.Path = it.remotePath
+		}
+		changed, rl, serr := s.syncSubtitle(ctx, it.accountID, *file, "retry", it.localDir, "overwrite", it.stripPrefix)
+		if serr == nil {
+			_, _ = s.db.Exec(ctx, `DELETE FROM sync_retry_items WHERE id=?`, it.id)
+			succeeded++
+			if changed && s.embyClient != nil && it.localDir != "" {
+				targetDir := it.localDir
+				go func() {
+					s.embyClient.RefreshDirectories(context.Background(), []string{targetDir})
+				}()
+			}
+			continue
+		}
+		backoff := time.Duration(min(it.attempts+1, 12)) * 5 * time.Minute
+		nextAt := time.Now().UTC().Add(backoff).Format(time.RFC3339)
+		_, _ = s.db.Exec(ctx, `UPDATE sync_retry_items SET attempts=attempts+1, last_error=?, next_retry_at=?, updated_at=? WHERE id=?`,
+			serr.Error(), nextAt, database.UTCNow(), it.id)
+		if rl {
+			break
+		}
+	}
+	return succeeded, nil
 }
 
 func (s *Service) loadEnabledSTRMRules(ctx context.Context) ([]STRMRule, error) {
@@ -1234,15 +1466,25 @@ func (s *Service) loadEnabledLifeEventRules(ctx context.Context) ([]STRMRule, er
 }
 
 func (s *Service) isIndexedUnderRules(ctx context.Context, accountID int64, fileID string, rules []STRMRule) bool {
+	matched, err := s.isIndexedUnderRulesErr(ctx, accountID, fileID, rules)
+	return err == nil && matched
+}
+
+func (s *Service) isIndexedUnderRulesErr(ctx context.Context, accountID int64, fileID string, rules []STRMRule) (bool, error) {
 	if len(rules) == 0 {
-		return true
+		return true, nil
 	}
 	var remotePath string
+	isCompanion := false
 	err := s.db.QueryRow(ctx,
 		`SELECT remote_path FROM media_files WHERE account_id=? AND file_id=?`,
 		accountID, fileID,
 	).Scan(&remotePath)
 	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			return false, err
+		}
+		// Check media_files whose ancestor matches fileID (folder delete/move).
 		rows, qerr := s.db.Query(ctx,
 			`SELECT m.remote_path FROM media_files m
 			 JOIN file_ancestors a ON a.account_id=m.account_id AND a.file_id=m.file_id
@@ -1250,36 +1492,89 @@ func (s *Service) isIndexedUnderRules(ctx context.Context, accountID int64, file
 			accountID, fileID,
 		)
 		if qerr != nil {
-			return false
+			return false, qerr
 		}
-		defer rows.Close()
 		for rows.Next() {
 			var rp string
-			if rows.Scan(&rp) == nil {
-				if _, ok := matchSTRMRule(pan115.PanFile{Path: rp}, rules); ok {
-					return true
-				}
+			if serr := rows.Scan(&rp); serr != nil {
+				_ = rows.Close()
+				return false, serr
+			}
+			if _, ok := matchSTRMRule(pan115.PanFile{Path: rp}, rules); ok {
+				_ = rows.Close()
+				return true, nil
 			}
 		}
-		if cerr := s.db.QueryRow(ctx,
-			`SELECT remote_path FROM companion_files WHERE account_id=? AND file_id=?`,
-			accountID, fileID,
-		).Scan(&remotePath); cerr != nil {
-			return false
-		}
-	}
-	var ancs []string
-	if rows, qerr := s.db.Query(ctx, `SELECT ancestor_id FROM file_ancestors WHERE account_id=? AND file_id=?`, accountID, fileID); qerr == nil {
-		for rows.Next() {
-			var aid string
-			if rows.Scan(&aid) == nil {
-				ancs = append(ancs, aid)
-			}
+		if rerr := rows.Err(); rerr != nil {
+			_ = rows.Close()
+			return false, rerr
 		}
 		_ = rows.Close()
+
+		// Check companion_files whose ancestor matches fileID (subtitle-only folder delete/move).
+		crows, cqerr := s.db.Query(ctx,
+			`SELECT c.source_path FROM companion_files c
+			 JOIN companion_ancestors a ON a.account_id=c.account_id AND a.file_id=c.file_id
+			 WHERE a.account_id=? AND a.ancestor_id=? LIMIT 20`,
+			accountID, fileID,
+		)
+		if cqerr != nil {
+			return false, cqerr
+		}
+		for crows.Next() {
+			var rp string
+			if serr := crows.Scan(&rp); serr != nil {
+				_ = crows.Close()
+				return false, serr
+			}
+			if _, ok := matchSTRMRule(pan115.PanFile{Path: rp}, rules); ok {
+				_ = crows.Close()
+				return true, nil
+			}
+		}
+		if rerr := crows.Err(); rerr != nil {
+			_ = crows.Close()
+			return false, rerr
+		}
+		_ = crows.Close()
+
+		// Check standalone companion file (subtitle delete/move). Note column is source_path.
+		cerr := s.db.QueryRow(ctx,
+			`SELECT source_path FROM companion_files WHERE account_id=? AND file_id=?`,
+			accountID, fileID,
+		).Scan(&remotePath)
+		if cerr != nil {
+			if errors.Is(cerr, sql.ErrNoRows) {
+				return false, nil
+			}
+			return false, cerr
+		}
+		isCompanion = true
 	}
+	ancTable := "file_ancestors"
+	if isCompanion {
+		ancTable = "companion_ancestors"
+	}
+	var ancs []string
+	rows, qerr := s.db.Query(ctx, `SELECT ancestor_id FROM `+ancTable+` WHERE account_id=? AND file_id=?`, accountID, fileID)
+	if qerr != nil {
+		return false, qerr
+	}
+	for rows.Next() {
+		var aid string
+		if serr := rows.Scan(&aid); serr != nil {
+			_ = rows.Close()
+			return false, serr
+		}
+		ancs = append(ancs, aid)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		_ = rows.Close()
+		return false, rerr
+	}
+	_ = rows.Close()
 	_, matched := matchSTRMRule(pan115.PanFile{FileID: fileID, Path: remotePath, AncestorIDs: ancs}, rules)
-	return matched
+	return matched, nil
 }
 
 func matchSTRMRule(item pan115.PanFile, rules []STRMRule) (STRMRule, bool) {

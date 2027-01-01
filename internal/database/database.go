@@ -15,7 +15,7 @@ import (
 )
 
 // SchemaVersion is the SQLite PRAGMA user_version written for new databases.
-const SchemaVersion = 16
+const SchemaVersion = 17
 
 // UTCNow returns an ISO-8601 UTC timestamp matching Python's datetime.now(UTC).isoformat().
 func UTCNow() string {
@@ -145,6 +145,48 @@ func (db *DB) Initialize(ctx context.Context) error {
 	if err := ensureColumn(ctx, db.sqlDB, "upload_jobs", "local_strm_path", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		return fmt.Errorf("migrate upload_jobs.local_strm_path: %w", err)
 	}
+	if err := ensureColumn(ctx, db.sqlDB, "accounts", "pan115_uid", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return fmt.Errorf("migrate accounts.pan115_uid: %w", err)
+	}
+	if err := ensureColumn(ctx, db.sqlDB, "upload_watch_rules", "config_version", "INTEGER NOT NULL DEFAULT 1"); err != nil {
+		return fmt.Errorf("migrate upload_watch_rules.config_version: %w", err)
+	}
+	if err := ensureColumn(ctx, db.sqlDB, "upload_jobs", "rule_id", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("migrate upload_jobs.rule_id: %w", err)
+	}
+	if err := ensureColumn(ctx, db.sqlDB, "upload_jobs", "rule_version", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("migrate upload_jobs.rule_version: %w", err)
+	}
+	if err := ensureColumn(ctx, db.sqlDB, "upload_jobs", "oss_chunk_size", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("migrate upload_jobs.oss_chunk_size: %w", err)
+	}
+	if err := ensureColumn(ctx, db.sqlDB, "upload_jobs", "source_dev", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("migrate upload_jobs.source_dev: %w", err)
+	}
+	if err := ensureColumn(ctx, db.sqlDB, "upload_jobs", "source_ino", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("migrate upload_jobs.source_ino: %w", err)
+	}
+	if err := ensureColumn(ctx, db.sqlDB, "upload_jobs", "staged_path", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return fmt.Errorf("migrate upload_jobs.staged_path: %w", err)
+	}
+	if err := ensureColumn(ctx, db.sqlDB, "upload_jobs", "hidden_at", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return fmt.Errorf("migrate upload_jobs.hidden_at: %w", err)
+	}
+	if err := ensureColumn(ctx, db.sqlDB, "upload_jobs", "delete_pending", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("migrate upload_jobs.delete_pending: %w", err)
+	}
+	if err := ensureColumn(ctx, db.sqlDB, "upload_parts", "offset", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("migrate upload_parts.offset: %w", err)
+	}
+	if err := ensureColumn(ctx, db.sqlDB, "upload_parts", "chunk_size", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("migrate upload_parts.chunk_size: %w", err)
+	}
+	if err := ensureColumn(ctx, db.sqlDB, "admin_auth", "bootstrap_pending", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("migrate admin_auth.bootstrap_pending: %w", err)
+	}
+	if err := ensureColumn(ctx, db.sqlDB, "main_playback_copies", "cleanup_pending", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("migrate main_playback_copies.cleanup_pending: %w", err)
+	}
 	if currentVersion < SchemaVersion {
 		if _, err := db.sqlDB.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d;", SchemaVersion)); err != nil {
 			return err
@@ -192,6 +234,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     access_token TEXT NOT NULL DEFAULT '',
     refresh_token TEXT NOT NULL DEFAULT '',
     token_expires_at INTEGER NOT NULL DEFAULT 0,
+    pan115_uid TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -244,6 +287,7 @@ CREATE TABLE IF NOT EXISTS playback_transfers (
     target_folder_path TEXT NOT NULL DEFAULT '/ministrm/临时',
     target_file_id TEXT NOT NULL,
     target_pick_code TEXT NOT NULL,
+    cleanup_pending INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (source_account_id, source_file_id, target_account_id),
     FOREIGN KEY (source_account_id) REFERENCES accounts(id) ON DELETE CASCADE,
@@ -263,6 +307,7 @@ CREATE TABLE IF NOT EXISTS main_playback_copies (
     target_folder_path TEXT NOT NULL DEFAULT '/ministrm/临时/复制播放',
     target_file_id TEXT NOT NULL,
     target_pick_code TEXT NOT NULL,
+    cleanup_pending INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (source_account_id, source_file_id, playback_identity),
     FOREIGN KEY (source_account_id) REFERENCES accounts(id) ON DELETE CASCADE
@@ -360,7 +405,37 @@ CREATE TABLE IF NOT EXISTS admin_auth (
     username TEXT NOT NULL UNIQUE,
     password_hash TEXT NOT NULL,
     must_change INTEGER NOT NULL DEFAULT 1,
+    bootstrap_pending INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pending_local_deletes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    target_path TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'strm',
+    expected_size INTEGER NOT NULL DEFAULT -1,
+    expected_mtime INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(target_path, kind)
+);
+
+CREATE TABLE IF NOT EXISTS sync_retry_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id INTEGER NOT NULL,
+    file_id TEXT NOT NULL,
+    item_kind TEXT NOT NULL DEFAULT 'subtitle',
+    remote_path TEXT NOT NULL DEFAULT '',
+    local_dir TEXT NOT NULL DEFAULT '',
+    strip_prefix TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    next_retry_at TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(account_id, file_id, item_kind)
 );
 
 CREATE TABLE IF NOT EXISTS auth_sessions (
@@ -399,11 +474,19 @@ CREATE TABLE IF NOT EXISTS upload_jobs (
         CHECK (state IN ('pending', 'uploading', 'completed', 'failed', 'skipped')),
     upload_mode TEXT NOT NULL DEFAULT '',
     attempt INTEGER NOT NULL DEFAULT 0,
+    rule_id INTEGER NOT NULL DEFAULT 0,
+    rule_version INTEGER NOT NULL DEFAULT 0,
     file_id TEXT NOT NULL DEFAULT '',
     pick_code TEXT NOT NULL DEFAULT '',
     oss_upload_id TEXT NOT NULL DEFAULT '',
     oss_bucket TEXT NOT NULL DEFAULT '',
     oss_object TEXT NOT NULL DEFAULT '',
+    oss_chunk_size INTEGER NOT NULL DEFAULT 0,
+    source_dev INTEGER NOT NULL DEFAULT 0,
+    source_ino INTEGER NOT NULL DEFAULT 0,
+    staged_path TEXT NOT NULL DEFAULT '',
+    hidden_at TEXT NOT NULL DEFAULT '',
+    delete_pending INTEGER NOT NULL DEFAULT 0,
     rapid_checks INTEGER NOT NULL DEFAULT 0,
     delay_max_checks INTEGER NOT NULL DEFAULT 0,
     next_check_at TEXT NOT NULL DEFAULT '',
@@ -421,6 +504,8 @@ CREATE TABLE IF NOT EXISTS upload_parts (
     part_number INTEGER NOT NULL,
     etag TEXT NOT NULL,
     size INTEGER NOT NULL DEFAULT 0,
+    offset INTEGER NOT NULL DEFAULT 0,
+    chunk_size INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (job_id, part_number),
     FOREIGN KEY (job_id) REFERENCES upload_jobs(id) ON DELETE CASCADE
 );
@@ -440,6 +525,7 @@ CREATE TABLE IF NOT EXISTS upload_watch_rules (
     delay_interval_minutes INTEGER NOT NULL DEFAULT 15,
     delay_max_checks INTEGER NOT NULL DEFAULT 4,
     delay_fallback_policy TEXT NOT NULL DEFAULT 'upload',
+    config_version INTEGER NOT NULL DEFAULT 1,
     enabled INTEGER NOT NULL DEFAULT 1,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL

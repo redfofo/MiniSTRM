@@ -557,7 +557,8 @@ export const api = {
     role: 'main' | 'sub';
     auth_mode?: AuthStrategy;
     temp_folder_path?: string;
-  }) => request<{ id: number; name: string; role: string }>('/api/accounts', { method: 'POST', body: JSON.stringify(body) }),
+    switch_account?: boolean;
+  }) => request<{ id: number; name: string; role: string; switched?: boolean }>('/api/accounts', { method: 'POST', body: JSON.stringify(body) }),
   updateAccountStrategy: (id: number, auth_mode: AuthStrategy) =>
     request<{ id: number; auth_mode: AuthStrategy; has_cookie: boolean; has_open: boolean }>(
       `/api/accounts/${id}/strategy`,
@@ -600,8 +601,17 @@ export const api = {
     return `/api/emby/users/${encodeURIComponent(userId)}/avatar${qs}`;
   },
 
-  uploadJobs: (limit = 100) =>
-    request<{ items: UploadJob[]; stats?: UploadStats }>(`/api/upload/jobs?limit=${limit}`),
+  uploadJobs: (limit = 100, opts?: { state?: string; q?: string; offset?: number }) => {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (opts?.state) params.set('state', opts.state);
+    if (opts?.q) params.set('q', opts.q);
+    if (opts?.offset) params.set('offset', String(opts.offset));
+    return request<{ items: UploadJob[]; total?: number; stats?: UploadStats }>(`/api/upload/jobs?${params.toString()}`);
+  },
+  retryAllFailedUploads: () =>
+    request<{ ok: boolean; total: number; accepted: number; skipped: number; failed: number }>('/api/upload/jobs/retry-failed', {
+      method: 'POST',
+    }),
   retryUploadJob: (id: number, force = false) =>
     request<Record<string, unknown>>(`/api/upload/jobs/${id}/retry`, {
       method: 'POST',

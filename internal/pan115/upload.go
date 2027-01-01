@@ -22,6 +22,9 @@ import (
 	"time"
 )
 
+// DefaultUploadChunkSize is the default OSS multipart chunk size (10 MiB).
+const DefaultUploadChunkSize int64 = 10 * 1024 * 1024
+
 // UploadInitResult mirrors the response of 115 initupload.php.
 type UploadInitResult struct {
 	Status       int    `json:"status"` // 1=upload required, 2=instant hit, 7=secondary sha1 check
@@ -45,11 +48,21 @@ type OSSCredentials struct {
 }
 
 // UploadResumeState carries persisted OSS multipart state so interrupted uploads resume safely.
+// UploadResumePart records one persisted OSS multipart upload part and its byte range.
+type UploadResumePart struct {
+	ETag      string
+	Offset    int64
+	Size      int64
+	ChunkSize int64
+}
+
 type UploadResumeState struct {
 	UploadID       string
 	Bucket         string
 	Object         string
-	CompletedParts map[int]string // partNumber -> ETag
+	ChunkSize      int64
+	CompletedParts map[int]string           // partNumber -> ETag
+	PartMeta       map[int]UploadResumePart // optional detailed byte-range metadata
 }
 
 // ErrRapidMiss is returned when UploadOptions.RapidCheckOnly is true and 115 does not instant-hit.
@@ -536,7 +549,7 @@ func (c *Client) uploadFileOnce(ctx context.Context, localPath, parentID, remote
 	}
 	chunkSize := opts.ChunkSize
 	if chunkSize <= 0 {
-		chunkSize = 10 * 1024 * 1024
+		chunkSize = DefaultUploadChunkSize
 	}
 	if opts.OnPhase != nil {
 		opts.OnPhase("uploading", 0, size)
@@ -642,7 +655,7 @@ func (c *Client) resolveUploadedMeta(ctx context.Context, parentID, remoteName, 
 			}
 		}
 		if fileID != "" && pickCode == "" {
-			if item, err := c.GetFile(ctx, fileID); err == nil && item != nil {
+			if item, err := c.GetFile(ctx, fileID); err == nil && item != nil && item.FileID == fileID {
 				if item.PickCode != "" && (initPickCode == "" || !strings.EqualFold(item.PickCode, initPickCode)) {
 					pickCode = item.PickCode
 				}
@@ -651,11 +664,12 @@ func (c *Client) resolveUploadedMeta(ctx context.Context, parentID, remoteName, 
 				return fileID, pickCode
 			}
 		}
-		if fid, pc := c.findUploadedFileInFolder(ctx, parentID, remoteName, fileSHA1, size, initPickCode); fid != "" || pc != "" {
+		// Never combine a known fileID with a different remote object's pickCode.
+		if fid, pc := c.findUploadedFileInFolder(ctx, parentID, remoteName, fileSHA1, size, initPickCode, fileID); fid != "" && pc != "" {
 			if fileID == "" {
 				fileID = fid
-			}
-			if pickCode == "" {
+				pickCode = pc
+			} else if fid == fileID {
 				pickCode = pc
 			}
 			if fileID != "" && pickCode != "" {
@@ -666,10 +680,11 @@ func (c *Client) resolveUploadedMeta(ctx context.Context, parentID, remoteName, 
 	return fileID, pickCode
 }
 
-func (c *Client) findUploadedFileInFolder(ctx context.Context, parentID, remoteName, fileSHA1 string, size int64, initPickCode string) (string, string) {
+func (c *Client) findUploadedFileInFolder(ctx context.Context, parentID, remoteName, fileSHA1 string, size int64, initPickCode, expectedFileID string) (string, string) {
 	const pageSize = 200
 	const maxPages = 5
 	var fallback *PanFile
+	ambiguousFallback := false
 	offset := 0
 	for range maxPages {
 		items, total, err := c.ListFolder(ctx, parentID, offset, pageSize)
@@ -681,27 +696,44 @@ func (c *Client) findUploadedFileInFolder(ctx context.Context, parentID, remoteN
 			if it.IsDir || it.PickCode == "" {
 				continue
 			}
+			if expectedFileID != "" && it.FileID != expectedFileID {
+				continue
+			}
 			if initPickCode != "" && strings.EqualFold(it.PickCode, initPickCode) {
 				continue
+			}
+			if expectedFileID != "" && it.FileID == expectedFileID {
+				if fileSHA1 != "" && it.SHA1 != "" && !strings.EqualFold(it.SHA1, fileSHA1) {
+					continue
+				}
+				return it.FileID, it.PickCode
 			}
 			if it.Name != remoteName {
 				continue
 			}
-			if fileSHA1 != "" && strings.EqualFold(it.SHA1, fileSHA1) {
-				return it.FileID, it.PickCode
+			if fileSHA1 != "" && it.SHA1 != "" {
+				if strings.EqualFold(it.SHA1, fileSHA1) {
+					return it.FileID, it.PickCode
+				}
+				// Known SHA1 mismatch — never fall back to size-only matching.
+				continue
 			}
-			if fallback == nil && (size <= 0 || it.Size == size) {
-				cand := it
-				fallback = &cand
+			if size <= 0 || it.Size == size {
+				if fallback == nil {
+					cand := it
+					fallback = &cand
+				} else {
+					ambiguousFallback = true
+				}
 			}
-		}
-		if fallback != nil {
-			return fallback.FileID, fallback.PickCode
 		}
 		if len(items) < pageSize || offset+len(items) >= total {
 			break
 		}
 		offset += len(items)
+	}
+	if fallback != nil && !ambiguousFallback {
+		return fallback.FileID, fallback.PickCode
 	}
 	return "", ""
 }
@@ -739,13 +771,35 @@ func (c *Client) uploadOSSMultipart(
 	object := initRes.Object
 	uploadID := ""
 	completed := map[int]string{}
+	partMeta := map[int]UploadResumePart{}
 	if opts.Resume != nil && opts.Resume.UploadID != "" && opts.Resume.Bucket != "" && opts.Resume.Object != "" &&
 		opts.Resume.Bucket == initRes.Bucket && opts.Resume.Object == initRes.Object {
-		uploadID = opts.Resume.UploadID
-		bucket = opts.Resume.Bucket
-		object = opts.Resume.Object
-		for pn, etag := range opts.Resume.CompletedParts {
-			completed[pn] = etag
+		// Reject stale resume state when chunk layout changed so we never skip or overlap bytes.
+		resumeCompatible := true
+		if opts.Resume.ChunkSize > 0 && opts.Resume.ChunkSize != chunkSize {
+			resumeCompatible = false
+		}
+		for pn, pm := range opts.Resume.PartMeta {
+			if pm.ChunkSize > 0 && pm.ChunkSize != chunkSize {
+				resumeCompatible = false
+				break
+			}
+			expectedOffset := int64(pn-1) * chunkSize
+			if pm.Size > 0 && pm.Offset != expectedOffset {
+				resumeCompatible = false
+				break
+			}
+		}
+		if resumeCompatible {
+			uploadID = opts.Resume.UploadID
+			bucket = opts.Resume.Bucket
+			object = opts.Resume.Object
+			for pn, etag := range opts.Resume.CompletedParts {
+				completed[pn] = etag
+			}
+			for pn, pm := range opts.Resume.PartMeta {
+				partMeta[pn] = pm
+			}
 		}
 	}
 	objectBase := ossObjectURL(creds.Endpoint, bucket, object)
@@ -820,16 +874,20 @@ func (c *Client) uploadOSSMultipart(
 			break
 		}
 		if prevETag, done := completed[partNum]; done && prevETag != "" {
-			parts = append(parts, ossCompletePart{PartNumber: partNum, ETag: prevETag})
-			meta.resumed++
-			uploaded += int64(n)
-			if opts.OnProgress != nil {
-				opts.OnProgress(uploaded, totalSize)
+			if pm, hasPM := partMeta[partNum]; hasPM && pm.Size > 0 && (pm.Size != int64(n) || pm.Offset != uploaded) {
+				// Stored part range does not match current file layout; re-upload this part.
+			} else {
+				parts = append(parts, ossCompletePart{PartNumber: partNum, ETag: prevETag})
+				meta.resumed++
+				uploaded += int64(n)
+				if opts.OnProgress != nil {
+					opts.OnProgress(uploaded, totalSize)
+				}
+				if totalSize == 0 || readErr == io.EOF || readErr == io.ErrUnexpectedEOF {
+					break
+				}
+				continue
 			}
-			if totalSize == 0 || readErr == io.EOF || readErr == io.ErrUnexpectedEOF {
-				break
-			}
-			continue
 		}
 		if partNum > 1 && time.Since(credsFetchedAt) >= ossCredsRefreshInterval {
 			_ = refreshCreds()
@@ -909,6 +967,14 @@ func (c *Client) uploadOSSMultipart(
 	}
 	meta.parts = len(parts)
 	meta.elapsed = time.Since(startedAt)
+	if totalSize > 0 && uploaded != totalSize {
+		return nil, nil, meta, fmt.Errorf("OSS multipart upload coverage mismatch: uploaded %d != total %d", uploaded, totalSize)
+	}
+	for i, p := range parts {
+		if p.PartNumber != i+1 || p.ETag == "" {
+			return nil, nil, meta, fmt.Errorf("OSS multipart upload has invalid part sequence at index %d (part %d)", i, p.PartNumber)
+		}
+	}
 
 	// 3. Complete multipart upload with 115 callback headers.
 	if opts.OnPhase != nil {

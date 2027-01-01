@@ -217,7 +217,8 @@ func (m *OpenAuthManager) Poll(ctx context.Context, token string) (*OpenQRSessio
 	return &clone, nil
 }
 
-// Claim atomically transitions an authorized Open API session to "claimed" so callers persist it only once.
+// Claim atomically transitions an authorized Open API session to "claiming" so callers persist it only once.
+// Call CompleteClaim after DB commit succeeds, or ReleaseClaim if DB persistence fails.
 func (m *OpenAuthManager) Claim(token string) (*OpenQRSession, bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -229,10 +230,30 @@ func (m *OpenAuthManager) Claim(token string) (*OpenQRSession, bool, error) {
 		clone := *cur
 		return &clone, false, nil
 	}
-	cur.Status = "claimed"
+	cur.Status = "claiming"
 	cur.claimedAt = time.Now().UTC()
 	clone := *cur
 	return &clone, true, nil
+}
+
+// CompleteClaim finalizes a claiming Open API session as "claimed" after DB persistence succeeded.
+func (m *OpenAuthManager) CompleteClaim(token string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if cur, ok := m.sessions[token]; ok && cur.Status == "claiming" {
+		cur.Status = "claimed"
+		cur.claimedAt = time.Now().UTC()
+	}
+}
+
+// ReleaseClaim rolls a claiming Open API session back to "authorized" so a failed DB write can be retried.
+func (m *OpenAuthManager) ReleaseClaim(token string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if cur, ok := m.sessions[token]; ok && cur.Status == "claiming" {
+		cur.Status = "authorized"
+		cur.claimedAt = time.Time{}
+	}
 }
 
 func (m *OpenAuthManager) exchangeToken(ctx context.Context, uid, verifier string) (OpenTokenSet, error) {

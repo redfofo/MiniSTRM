@@ -32,6 +32,7 @@ type WatchRule struct {
 	DelayIntervalMinutes int      `json:"delay_interval_minutes" yaml:"delay_interval_minutes"`
 	DelayMaxChecks       int      `json:"delay_max_checks" yaml:"delay_max_checks"`
 	DelayFallbackPolicy  string   `json:"delay_fallback_policy" yaml:"delay_fallback_policy"` // "upload" | "fail" | "skip"
+	ConfigVersion        int      `json:"config_version" yaml:"config_version"`
 	Enabled              bool     `json:"enabled" yaml:"enabled"`
 }
 

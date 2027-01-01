@@ -190,8 +190,8 @@ func (m *QRLoginManager) Poll(ctx context.Context, token string) (*QRSession, er
 	return &clone, nil
 }
 
-// Claim atomically transitions an authorized QR session to "claimed" so callers persist it only once.
-// It returns claimedNow=true for the single caller that won the claim.
+// Claim atomically transitions an authorized QR session to "claiming" so callers persist it only once.
+// Call CompleteClaim after DB commit succeeds, or ReleaseClaim if DB persistence fails.
 func (m *QRLoginManager) Claim(token string) (*QRSession, bool, error) {
 	m.pruneExpired()
 	m.mu.Lock()
@@ -204,10 +204,30 @@ func (m *QRLoginManager) Claim(token string) (*QRSession, bool, error) {
 		clone := *cur
 		return &clone, false, nil
 	}
-	cur.Status = "claimed"
+	cur.Status = "claiming"
 	cur.claimedAt = time.Now().UTC()
 	clone := *cur
 	return &clone, true, nil
+}
+
+// CompleteClaim finalizes a claiming QR session as "claimed" after DB persistence succeeded.
+func (m *QRLoginManager) CompleteClaim(token string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if cur, ok := m.sessions[token]; ok && cur.Status == "claiming" {
+		cur.Status = "claimed"
+		cur.claimedAt = time.Now().UTC()
+	}
+}
+
+// ReleaseClaim rolls a claiming QR session back to "authorized" so a failed DB write can be retried.
+func (m *QRLoginManager) ReleaseClaim(token string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if cur, ok := m.sessions[token]; ok && cur.Status == "claiming" {
+		cur.Status = "authorized"
+		cur.claimedAt = time.Time{}
+	}
 }
 
 func (m *QRLoginManager) exchangeCookieLocked(ctx context.Context, sess *QRSession) (string, error) {

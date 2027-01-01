@@ -141,8 +141,22 @@ func TestUploadSTRMRulesAndFolderPickers(t *testing.T) {
 
 	recRun := httptest.NewRecorder()
 	srv.ServeHTTP(recRun, httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/strm/rules/%d/run", ruleID), nil))
-	if recRun.Code != http.StatusOK {
+	if recRun.Code != http.StatusAccepted {
 		t.Fatalf("run strm rule failed: %d %s", recRun.Code, recRun.Body.String())
+	}
+	var runResp struct {
+		RunID string `json:"run_id"`
+	}
+	if err := json.Unmarshal(recRun.Body.Bytes(), &runResp); err != nil || runResp.RunID == "" {
+		t.Fatalf("expected run_id in 202 response: %s", recRun.Body.String())
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		var status string
+		if err := db.QueryRow(ctx, `SELECT status FROM sync_runs WHERE id=?`, runResp.RunID).Scan(&status); err == nil && status != "running" {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
 	outFile := filepath.Join(customOut, "Dune.strm")
 	data, err := os.ReadFile(outFile)

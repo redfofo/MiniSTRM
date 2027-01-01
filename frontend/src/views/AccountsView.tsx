@@ -129,16 +129,25 @@ export default function AccountsView() {
         try {
           const poll = kind === 'cookie' ? await api.pollCookieQR(sess.token) : await api.pollOpenQR(sess.token);
           setQrStatus(poll.status);
-          if (poll.authorized || poll.status === 'claimed') {
+          if (poll.status === 'claimed' && (poll as { account_id?: number }).account_id) {
             stopPolling();
             toast.success(kind === 'cookie' ? 'Cookie 扫码登录成功并已入库' : 'OpenAPI 授权成功并已入库');
+            refreshAll();
+          } else if (poll.status === 'claimed') {
+            stopPolling();
+            toast.warning('授权已被认领，请刷新账号列表确认入库状态');
             refreshAll();
           } else if (poll.status === 'expired') {
             stopPolling();
             toast.error('二维码已过期，请重新生成');
           }
-        } catch {
-          // keep polling briefly on transient network error
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : '轮询扫码状态失败';
+          // Stop polling on explicit conflicts or server persistence errors so user sees the real cause.
+          if (msg.includes('UID') || msg.includes('不一致') || msg.includes('失败') || msg.includes('409') || msg.includes('500')) {
+            stopPolling();
+            toast.error(msg);
+          }
         }
       }, 2000);
     } catch (err) {
@@ -154,19 +163,34 @@ export default function AccountsView() {
       toast.error('请填写 Cookie');
       return;
     }
+    const payload = {
+      name: manualName.trim() || (manualRole === 'main' ? '115 主账号' : '115 子账号'),
+      client_type: manualClient,
+      role: manualRole,
+      cookie: manualCookie.trim(),
+    };
     setManualBusy(true);
     try {
-      await api.createAccount({
-        name: manualName.trim() || (manualRole === 'main' ? '115 主账号' : '115 子账号'),
-        client_type: manualClient,
-        role: manualRole,
-        cookie: manualCookie.trim(),
-      });
+      await api.createAccount(payload);
       toast.success('账号 Cookie 已保存');
       setManualCookie('');
       refreshAll();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : '保存失败');
+      const msg = err instanceof Error ? err.message : '保存失败';
+      if (manualRole === 'main' && (msg.includes('UID') || msg.includes('不一致'))) {
+        if (window.confirm(`${msg}\n\n是否确认切换主账号？（将清空旧 OpenAPI 凭据、目录缓存、增量游标，并将旧播放副本标记清理）`)) {
+          try {
+            await api.createAccount({ ...payload, switch_account: true });
+            toast.success('已切换主账号并清理旧账号缓存');
+            setManualCookie('');
+            refreshAll();
+          } catch (switchErr) {
+            toast.error(switchErr instanceof Error ? switchErr.message : '切换主账号失败');
+          }
+          return;
+        }
+      }
+      toast.error(msg);
     } finally {
       setManualBusy(false);
     }

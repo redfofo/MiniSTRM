@@ -66,10 +66,15 @@ type UploadOptions struct {
 
 // UploadResult reports the completed CloudDrive2 upload.
 type UploadResult struct {
-	FileHandle   uint64 `json:"file_handle"`
-	BytesWritten uint64 `json:"bytes_written"`
-	RemotePath   string `json:"remote_path"`
+	FileHandle     uint64 `json:"file_handle"`
+	BytesWritten   uint64 `json:"bytes_written"`
+	ConfirmedBytes uint64 `json:"confirmed_bytes"`
+	SentBytes      uint64 `json:"sent_bytes"`
+	RemotePath     string `json:"remote_path"`
 }
+
+// ErrIncompleteUpload indicates CloudDrive2 did not confirm all bytes of the uploaded file.
+var ErrIncompleteUpload = errors.New("CloudDrive2 未确认全部写入字节")
 
 // StatusError represents a non-zero gRPC status returned by CloudDrive2.
 type StatusError struct {
@@ -349,10 +354,11 @@ func (c *Client) UploadFile(ctx context.Context, localPath, remoteDir, fileName 
 		return UploadResult{}, fmt.Errorf("CloudDrive2 CreateFile(%s) 失败: %w", fullRemote, err)
 	}
 
-	var bytesWritten uint64
+	var confirmedBytes uint64
+	var sentBytes uint64
 	if totalSize > 0 {
 		report("uploading", 0)
-		written, err := c.streamFileChunks(ctx, handle, f, totalSize, chunkSize, func(done int64) {
+		written, sent, err := c.streamFileChunks(ctx, handle, f, totalSize, chunkSize, func(done int64) {
 			report("uploading", done)
 		})
 		if err != nil {
@@ -362,7 +368,21 @@ func (c *Client) UploadFile(ctx context.Context, localPath, remoteDir, fileName 
 			cancel()
 			return UploadResult{}, fmt.Errorf("CloudDrive2 WriteToFileStream(%s) 失败: %w", fullRemote, err)
 		}
-		bytesWritten = written
+		confirmedBytes = written
+		sentBytes = sent
+		if sentBytes != uint64(totalSize) || confirmedBytes != uint64(totalSize) {
+			// Attempt to close handle cleanly without committing an incomplete immediate upload.
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			_ = c.CloseFile(cleanupCtx, handle, false)
+			cancel()
+			return UploadResult{
+				FileHandle:     handle,
+				BytesWritten:   confirmedBytes,
+				ConfirmedBytes: confirmedBytes,
+				SentBytes:      sentBytes,
+				RemotePath:     fullRemote,
+			}, fmt.Errorf("%w: sent=%d confirmed=%d expected=%d (%s)", ErrIncompleteUpload, sentBytes, confirmedBytes, totalSize, fullRemote)
+		}
 	}
 
 	report("completing", totalSize)
@@ -370,9 +390,11 @@ func (c *Client) UploadFile(ctx context.Context, localPath, remoteDir, fileName 
 		return UploadResult{}, fmt.Errorf("CloudDrive2 CloseFile(%s) 失败: %w", fullRemote, err)
 	}
 	return UploadResult{
-		FileHandle:   handle,
-		BytesWritten: bytesWritten,
-		RemotePath:   fullRemote,
+		FileHandle:     handle,
+		BytesWritten:   confirmedBytes,
+		ConfirmedBytes: confirmedBytes,
+		SentBytes:      sentBytes,
+		RemotePath:     fullRemote,
 	}, nil
 }
 
@@ -383,9 +405,10 @@ func (c *Client) streamFileChunks(
 	totalSize int64,
 	chunkSize int,
 	onProgress func(done int64),
-) (uint64, error) {
+) (uint64, uint64, error) {
 	pr, pw := io.Pipe()
 	errCh := make(chan error, 1)
+	var sent uint64
 
 	go func() {
 		buf := make([]byte, chunkSize)
@@ -404,6 +427,7 @@ func (c *Client) streamFileChunks(
 					return
 				}
 				offset += uint64(n)
+				sent = offset
 				if onProgress != nil {
 					onProgress(int64(offset))
 				}
@@ -425,14 +449,14 @@ func (c *Client) streamFileChunks(
 	if err != nil {
 		_ = pr.CloseWithError(err)
 		<-errCh
-		return 0, err
+		return 0, sent, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		_ = pr.CloseWithError(errors.New("http error"))
 		<-errCh
-		return 0, readHTTPError(resp)
+		return 0, sent, readHTTPError(resp)
 	}
 	msg, rerr := readSingleMessage(resp.Body)
 	if rerr != nil {
@@ -443,27 +467,24 @@ func (c *Client) streamFileChunks(
 	writeErr := <-errCh
 	if rerr != nil {
 		if statusErr := checkGRPCStatus(resp); statusErr != nil {
-			return 0, statusErr
+			return 0, sent, statusErr
 		}
 		if writeErr != nil {
-			return 0, writeErr
+			return 0, sent, writeErr
 		}
-		return 0, rerr
+		return 0, sent, rerr
 	}
 	if err := checkGRPCStatus(resp); err != nil {
-		return 0, err
+		return 0, sent, err
 	}
 	if writeErr != nil {
-		return 0, writeErr
+		return 0, sent, writeErr
 	}
 	written, err := decodeWriteFileResult(msg)
 	if err != nil {
-		return 0, err
+		return 0, sent, err
 	}
-	if written == 0 && totalSize > 0 {
-		written = uint64(totalSize)
-	}
-	return written, nil
+	return written, sent, nil
 }
 
 func (c *Client) unaryCall(ctx context.Context, method string, payload []byte) ([]byte, error) {

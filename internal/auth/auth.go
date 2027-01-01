@@ -66,12 +66,31 @@ func NewManager(db *database.DB) *Manager {
 	}
 }
 
-// Initialize ensures an admin row exists, returning a one-time bootstrap password if newly created.
+// Initialize ensures an admin row exists, returning a one-time bootstrap password if newly created
+// or if a previous bootstrap did not finish persisting the initial password file.
 func (m *Manager) Initialize(ctx context.Context) (string, error) {
-	var exists int
-	err := m.db.QueryRow(ctx, `SELECT 1 FROM admin_auth WHERE id=1`).Scan(&exists)
+	var bootstrapPending int
+	err := m.db.QueryRow(ctx, `SELECT bootstrap_pending FROM admin_auth WHERE id=1`).Scan(&bootstrapPending)
 	if err == nil {
-		return "", nil
+		if bootstrapPending == 0 {
+			return "", nil
+		}
+		raw := make([]byte, 12)
+		if _, rerr := rand.Read(raw); rerr != nil {
+			return "", rerr
+		}
+		password := base64.RawURLEncoding.EncodeToString(raw)
+		hash, herr := HashPassword(password)
+		if herr != nil {
+			return "", herr
+		}
+		if _, uerr := m.db.Exec(ctx,
+			`UPDATE admin_auth SET password_hash=?, must_change=1, bootstrap_pending=1, updated_at=? WHERE id=1`,
+			hash, database.UTCNow(),
+		); uerr != nil {
+			return "", uerr
+		}
+		return password, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return "", err
@@ -86,13 +105,19 @@ func (m *Manager) Initialize(ctx context.Context) (string, error) {
 		return "", err
 	}
 	_, err = m.db.Exec(ctx,
-		`INSERT INTO admin_auth(id, username, password_hash, must_change, updated_at) VALUES(1,?,?,1,?)`,
+		`INSERT INTO admin_auth(id, username, password_hash, must_change, bootstrap_pending, updated_at) VALUES(1,?,?,1,1,?)`,
 		AdminUsername, hash, database.UTCNow(),
 	)
 	if err != nil {
 		return "", err
 	}
 	return password, nil
+}
+
+// MarkBootstrapDone marks initial bootstrap password persistence as completed so future restarts never reset credentials.
+func (m *Manager) MarkBootstrapDone(ctx context.Context) error {
+	_, err := m.db.Exec(ctx, `UPDATE admin_auth SET bootstrap_pending=0, updated_at=? WHERE id=1`, database.UTCNow())
+	return err
 }
 
 // InitialPasswordPath returns the path to the one-time bootstrap password file.

@@ -258,13 +258,15 @@ export default function RulesView({ defaultTab = 'upload' }: { defaultTab?: Rule
   async function runSTRMRule(rule: STRMRule) {
     setRunningRuleId(rule.id);
     try {
-      const runPromise = api.runSTRMRule(rule.id);
-      window.setTimeout(() => void queryClient.invalidateQueries({ queryKey: ['activity'] }), 150);
-      const res = await runPromise;
-      const subCount = res.subtitles ?? 0;
-      toast.success(
-        `生成完成：扫描 ${res.scanned}，新增 ${res.created}，更新 ${res.updated}，跳过 ${res.skipped}${subCount > 0 ? `，下载字幕 ${subCount}` : ''}`,
-      );
+      const res = await api.runSTRMRule(rule.id);
+      if (res.status === 'running') {
+        toast.success(`已在后台启动「${rule.name || rule.remote_path}」扫描，可在活动面板查看实时进度`);
+      } else {
+        const subCount = res.subtitles ?? 0;
+        toast.success(
+          `生成完成：扫描 ${res.scanned}，新增 ${res.created}，更新 ${res.updated}，跳过 ${res.skipped}${subCount > 0 ? `，下载字幕 ${subCount}` : ''}`,
+        );
+      }
       void queryClient.invalidateQueries({ queryKey: ['bootstrap'] });
       void queryClient.invalidateQueries({ queryKey: ['activity'] });
     } catch (err) {

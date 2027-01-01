@@ -121,14 +121,14 @@ func TestRecordsCleanupEndpoints(t *testing.T) {
 	if rec.Code != http.StatusOK || decodeDeleted(rec) != 1 {
 		t.Fatalf("expected clear failed=1, got %d %s", rec.Code, rec.Body.String())
 	}
-	if got := count(`SELECT COUNT(*) FROM upload_jobs`); got != 2 {
-		t.Fatalf("expected 2 upload_jobs left (uploading+completed), got %d", got)
+	if got := count(`SELECT COUNT(*) FROM upload_jobs WHERE hidden_at=''`); got != 2 {
+		t.Fatalf("expected 2 visible upload_jobs left (uploading+completed), got %d", got)
 	}
-	// Clear all finished removes completed (#4), leaves uploading (#1).
+	// Clear all finished removes completed (#4) from visible list, leaves uploading (#1) and preserves rows for dedup.
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/upload/jobs/clear", bytes.NewBufferString(`{"scope":"all"}`)))
-	if rec.Code != http.StatusOK || decodeDeleted(rec) != 1 || count(`SELECT COUNT(*) FROM upload_jobs`) != 1 {
-		t.Fatalf("expected clear all finished to keep uploading job, got %d %s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusOK || decodeDeleted(rec) != 1 || count(`SELECT COUNT(*) FROM upload_jobs WHERE hidden_at=''`) != 1 {
+		t.Fatalf("expected clear all finished to keep uploading job visible, got %d %s", rec.Code, rec.Body.String())
 	}
 
 	// Running sync run cannot be deleted; clear removes completed only.

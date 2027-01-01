@@ -3,10 +3,13 @@ package api
 import (
 	"context"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
+	"os"
 	"path"
 	"strings"
 	"time"
@@ -177,16 +180,38 @@ func (s *Server) handleEmbyWebhook(w http.ResponseWriter, r *http.Request) {
 
 		// Explicit .strm notification -> delete only that single cloud file.
 		if strings.HasSuffix(lowerRaw, ".strm") {
-			accountID, fileID, matchedCloudPath, found := s.findIndexedMediaForDeletion(r.Context(), normRaw, cloudCandidate, true)
-			if !found && cloudCandidate != "" && s.clientFactory != nil {
+			accountID, fileID, matchedCloudPath, status, merr := s.findIndexedMediaForDeletion(r.Context(), normRaw, cloudCandidate, true)
+			if status == mediaMatchAmbiguous {
+				skipped++
+				s.logger.Warn("Emby 删除联动匹配到多个候选文件，已中止以防误删", "event", eventName, "emby_path", normRaw, "mapped_cloud", cloudCandidate, "item_type", target.ItemType)
+				continue
+			}
+			if status == mediaMatchError {
+				cloudFailed++
+				failedItems = append(failedItems, notify.EmbyDeleteItem{Path: normRaw, ItemType: target.ItemType, Error: merr.Error()})
+				s.logger.Warn("Emby 删除联动查询索引失败，已中止删除", "event", eventName, "emby_path", normRaw, "error", merr)
+				continue
+			}
+			if status == mediaMatchNone && cloudCandidate != "" && s.clientFactory != nil {
 				if acc, err := s.sync.MainAccount(r.Context()); err == nil && acc != nil {
 					cli := s.clientFactory(pan115.FormatAccountRef(acc.ID, pan115.OpFile))
-					if fid, cp, ok := resolveUniqueCloudFileByStem(r.Context(), cli, cloudCandidate, true); ok {
-						accountID, fileID, matchedCloudPath, found = acc.ID, fid, cp, true
+					fid, cp, cStatus, cerr := resolveUniqueCloudFileByStem(r.Context(), cli, cloudCandidate, true)
+					if cStatus == mediaMatchAmbiguous {
+						skipped++
+						s.logger.Warn("Emby 删除联动云端回退匹配到多个候选文件，已中止以防误删", "event", eventName, "emby_path", normRaw, "mapped_cloud", cloudCandidate)
+						continue
+					}
+					if cStatus == mediaMatchError {
+						cloudFailed++
+						failedItems = append(failedItems, notify.EmbyDeleteItem{Path: cloudCandidate, ItemType: target.ItemType, Error: cerr.Error()})
+						continue
+					}
+					if cStatus == mediaMatchUnique {
+						accountID, fileID, matchedCloudPath, status = acc.ID, fid, cp, mediaMatchUnique
 					}
 				}
 			}
-			if !found || fileID == "" {
+			if status != mediaMatchUnique || fileID == "" {
 				skipped++
 				s.logger.Warn("Emby 删除联动未匹配到 115 文件", "event", eventName, "emby_path", normRaw, "mapped_cloud", cloudCandidate, "item_type", target.ItemType)
 				continue
@@ -263,16 +288,37 @@ func (s *Server) handleEmbyWebhook(w http.ResponseWriter, r *http.Request) {
 
 		// If the non-.strm path is not a folder on 115, check whether it uniquely matches a single file by stem
 		// (e.g. a single-episode folder whose basename matches the cloud video file stem).
-		fileAccID, fileID, matchedCloudPath, found := s.findIndexedMediaForDeletion(r.Context(), normRaw, normCloud, false)
-		if !found && s.clientFactory != nil {
+		fileAccID, fileID, matchedCloudPath, fStatus, ferr := s.findIndexedMediaForDeletion(r.Context(), normRaw, normCloud, false)
+		if fStatus == mediaMatchAmbiguous {
+			skipped++
+			s.logger.Warn("Emby 删除联动单文件匹配存在歧义，已中止以防误删", "event", eventName, "emby_path", normRaw, "mapped_cloud", normCloud)
+			continue
+		}
+		if fStatus == mediaMatchError {
+			cloudFailed++
+			failedItems = append(failedItems, notify.EmbyDeleteItem{Path: normCloud, ItemType: target.ItemType, Error: ferr.Error()})
+			continue
+		}
+		if fStatus == mediaMatchNone && s.clientFactory != nil {
 			if acc, err := s.sync.MainAccount(r.Context()); err == nil && acc != nil {
 				cli := s.clientFactory(pan115.FormatAccountRef(acc.ID, pan115.OpFile))
-				if fid, cp, ok := resolveUniqueCloudFileByStem(r.Context(), cli, normCloud, false); ok {
-					fileAccID, fileID, matchedCloudPath, found = acc.ID, fid, cp, true
+				fid, cp, cStatus, cerr := resolveUniqueCloudFileByStem(r.Context(), cli, normCloud, false)
+				if cStatus == mediaMatchAmbiguous {
+					skipped++
+					s.logger.Warn("Emby 删除联动云端回退匹配存在歧义，已中止以防误删", "event", eventName, "emby_path", normRaw, "mapped_cloud", normCloud)
+					continue
+				}
+				if cStatus == mediaMatchError {
+					cloudFailed++
+					failedItems = append(failedItems, notify.EmbyDeleteItem{Path: normCloud, ItemType: target.ItemType, Error: cerr.Error()})
+					continue
+				}
+				if cStatus == mediaMatchUnique {
+					fileAccID, fileID, matchedCloudPath, fStatus = acc.ID, fid, cp, mediaMatchUnique
 				}
 			}
 		}
-		if found && fileID != "" {
+		if fStatus == mediaMatchUnique && fileID != "" {
 			if s.clientFactory != nil {
 				cli := s.clientFactory(pan115.FormatAccountRef(fileAccID, pan115.OpFile))
 				if derr := cli.Delete(r.Context(), fileID); derr != nil && !errors.Is(derr, pan115.ErrNotFound) {
@@ -431,8 +477,59 @@ func (s *Server) deleteIndexedFolderTree(ctx context.Context, accountID int64, f
 	return deleted
 }
 
-func (s *Server) findIndexedMediaForDeletion(ctx context.Context, embyPath, mappedCloudPath string, stripExt bool) (accountID int64, fileID, remotePath string, ok bool) {
-	// 1. Prefer mapped 115 path stem match.
+type mediaMatchStatus int
+
+const (
+	mediaMatchNone mediaMatchStatus = iota
+	mediaMatchUnique
+	mediaMatchAmbiguous
+	mediaMatchError
+)
+
+func (s *Server) findIndexedMediaForDeletion(ctx context.Context, embyPath, mappedCloudPath string, stripExt bool) (accountID int64, fileID, remotePath string, status mediaMatchStatus, retErr error) {
+	type candidate struct {
+		accountID  int64
+		fileID     string
+		remotePath string
+	}
+	// 1. If the actual .strm file exists on disk, prefer matching its explicit pick_code/file_id.
+	if stripExt && embyPath != "" {
+		if rawBytes, rerr := os.ReadFile(embyPath); rerr == nil {
+			if pickCode, fid := extractSTRMIdentifiers(string(rawBytes)); pickCode != "" || fid != "" {
+				var rows *sql.Rows
+				var qerr error
+				if fid != "" {
+					rows, qerr = s.db.Query(ctx, `SELECT account_id, file_id, remote_path FROM media_files WHERE file_id=?`, fid)
+				} else {
+					rows, qerr = s.db.Query(ctx, `SELECT account_id, file_id, remote_path FROM media_files WHERE pick_code=?`, pickCode)
+				}
+				if qerr != nil {
+					return 0, "", "", mediaMatchError, qerr
+				}
+				var matches []candidate
+				for rows.Next() {
+					var c candidate
+					if serr := rows.Scan(&c.accountID, &c.fileID, &c.remotePath); serr != nil {
+						_ = rows.Close()
+						return 0, "", "", mediaMatchError, serr
+					}
+					matches = append(matches, c)
+				}
+				if rerr := rows.Err(); rerr != nil {
+					_ = rows.Close()
+					return 0, "", "", mediaMatchError, rerr
+				}
+				_ = rows.Close()
+				if len(matches) == 1 {
+					return matches[0].accountID, matches[0].fileID, matches[0].remotePath, mediaMatchUnique, nil
+				}
+				if len(matches) > 1 {
+					return 0, "", "", mediaMatchAmbiguous, nil
+				}
+			}
+		}
+	}
+	// 2. Mapped 115 path stem match — abort if more than one candidate matches.
 	if mappedCloudPath != "" {
 		stem := mappedCloudPath
 		if stripExt {
@@ -442,43 +539,97 @@ func (s *Server) findIndexedMediaForDeletion(ctx context.Context, embyPath, mapp
 			`SELECT account_id, file_id, remote_path FROM media_files WHERE remote_path LIKE ? ESCAPE '\'`,
 			escapeSQLiteLike(stem)+".%",
 		)
-		if err == nil {
-			var matches []struct {
-				accountID  int64
-				fileID     string
-				remotePath string
+		if err != nil {
+			return 0, "", "", mediaMatchError, err
+		}
+		var matches []candidate
+		for rows.Next() {
+			var c candidate
+			if serr := rows.Scan(&c.accountID, &c.fileID, &c.remotePath); serr != nil {
+				_ = rows.Close()
+				return 0, "", "", mediaMatchError, serr
 			}
-			for rows.Next() {
-				var a int64
-				var f, rp string
-				if rows.Scan(&a, &f, &rp) == nil && strings.EqualFold(strings.TrimSuffix(rp, path.Ext(rp)), stem) {
-					matches = append(matches, struct {
-						accountID  int64
-						fileID     string
-						remotePath string
-					}{a, f, rp})
-				}
+			if strings.EqualFold(strings.TrimSuffix(c.remotePath, path.Ext(c.remotePath)), stem) {
+				matches = append(matches, c)
 			}
+		}
+		if rerr := rows.Err(); rerr != nil {
 			_ = rows.Close()
-			if len(matches) == 1 {
-				return matches[0].accountID, matches[0].fileID, matches[0].remotePath, true
-			}
+			return 0, "", "", mediaMatchError, rerr
+		}
+		_ = rows.Close()
+		if len(matches) == 1 {
+			return matches[0].accountID, matches[0].fileID, matches[0].remotePath, mediaMatchUnique, nil
+		}
+		if len(matches) > 1 {
+			return 0, "", "", mediaMatchAmbiguous, nil
 		}
 	}
-	// 2. Fallback: exact indexed strm_path match.
-	if stripExt {
-		err := s.db.QueryRow(ctx,
-			`SELECT account_id, file_id, remote_path FROM media_files WHERE strm_path=? LIMIT 1`,
+	// 3. Exact indexed strm_path match — never pick LIMIT 1 when ambiguous.
+	if stripExt && embyPath != "" {
+		rows, err := s.db.Query(ctx,
+			`SELECT account_id, file_id, remote_path FROM media_files WHERE strm_path=?`,
 			embyPath,
-		).Scan(&accountID, &fileID, &remotePath)
-		if err == nil && fileID != "" {
-			return accountID, fileID, remotePath, true
+		)
+		if err != nil {
+			return 0, "", "", mediaMatchError, err
+		}
+		var matches []candidate
+		for rows.Next() {
+			var c candidate
+			if serr := rows.Scan(&c.accountID, &c.fileID, &c.remotePath); serr != nil {
+				_ = rows.Close()
+				return 0, "", "", mediaMatchError, serr
+			}
+			matches = append(matches, c)
+		}
+		if rerr := rows.Err(); rerr != nil {
+			_ = rows.Close()
+			return 0, "", "", mediaMatchError, rerr
+		}
+		_ = rows.Close()
+		if len(matches) == 1 {
+			return matches[0].accountID, matches[0].fileID, matches[0].remotePath, mediaMatchUnique, nil
+		}
+		if len(matches) > 1 {
+			return 0, "", "", mediaMatchAmbiguous, nil
 		}
 	}
-	return 0, "", "", false
+	return 0, "", "", mediaMatchNone, nil
 }
 
-func resolveUniqueCloudFileByStem(ctx context.Context, cli *pan115.Client, mappedCloudPath string, stripExt bool) (string, string, bool) {
+func extractSTRMIdentifiers(raw string) (pickCode, fileID string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", ""
+	}
+	q := u.Query()
+	pickCode = strings.TrimSpace(q.Get("pickcode"))
+	if pickCode == "" {
+		pickCode = strings.TrimSpace(q.Get("pick_code"))
+	}
+	fileID = strings.TrimSpace(q.Get("file_id"))
+	if fileID == "" {
+		fileID = strings.TrimSpace(q.Get("fid"))
+	}
+	return pickCode, fileID
+}
+
+func isAllowedVideoExtension(name string) bool {
+	ext := strings.ToLower(path.Ext(name))
+	for _, allowed := range config.DefaultVideoExts {
+		if ext == allowed {
+			return true
+		}
+	}
+	return false
+}
+
+func resolveUniqueCloudFileByStem(ctx context.Context, cli *pan115.Client, mappedCloudPath string, stripExt bool) (string, string, mediaMatchStatus, error) {
 	norm := config.NormalizeCloudPath(mappedCloudPath)
 	dir := path.Dir(norm)
 	base := path.Base(norm)
@@ -487,30 +638,35 @@ func resolveUniqueCloudFileByStem(ctx context.Context, cli *pan115.Client, mappe
 		stem = strings.TrimSuffix(base, path.Ext(base))
 	}
 	if stem == "" || stem == "." || stem == "/" {
-		return "", "", false
+		return "", "", mediaMatchNone, nil
 	}
 	dirID, err := cli.ResolvePath(ctx, dir)
 	if err != nil {
-		return "", "", false
+		if errors.Is(err, pan115.ErrNotFound) {
+			return "", "", mediaMatchNone, nil
+		}
+		return "", "", mediaMatchError, err
 	}
 	items, err := cli.ListAllFolder(ctx, dirID)
 	if err != nil {
-		return "", "", false
+		return "", "", mediaMatchError, err
 	}
 	var matched []pan115.PanFile
 	for _, it := range items {
-		if it.IsDir {
+		if it.IsDir || !isAllowedVideoExtension(it.Name) {
 			continue
 		}
 		if strings.EqualFold(strings.TrimSuffix(it.Name, path.Ext(it.Name)), stem) {
 			matched = append(matched, it)
 		}
 	}
-	// Only delete when uniquely matched to avoid removing an unintended file.
 	if len(matched) == 1 {
-		return matched[0].FileID, path.Join(dir, matched[0].Name), true
+		return matched[0].FileID, path.Join(dir, matched[0].Name), mediaMatchUnique, nil
 	}
-	return "", "", false
+	if len(matched) > 1 {
+		return "", "", mediaMatchAmbiguous, nil
+	}
+	return "", "", mediaMatchNone, nil
 }
 
 func escapeSQLiteLike(s string) string {

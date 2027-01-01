@@ -1,6 +1,8 @@
 package api
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -470,7 +472,7 @@ func (s *Server) streamDelivery(w http.ResponseWriter, r *http.Request, delivery
 
 func (s *Server) handleEmbySessionEvent(stopped bool, stripPrefix string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		pctx := playback.BuildContext(r, s.cfg.TrustedProxyIPs, "")
+		pctx := playback.BuildContext(r, s.configSnapshot().TrustedProxyIPs, "")
 		playSessionID := pctx.PlaySessionID
 		if r.Body != nil {
 			body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
@@ -488,14 +490,15 @@ func (s *Server) handleEmbySessionEvent(stopped bool, stripPrefix string) http.H
 			}
 		}
 		s.playback.NoteEmbySessionEvent(playSessionID, stopped)
-		if s.embyProxy == nil {
+		rp := s.getEmbyProxy()
+		if rp == nil {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 		if stripPrefix != "" {
 			r.URL.Path = strings.TrimPrefix(r.URL.Path, stripPrefix)
 		}
-		s.embyProxy.ServeHTTP(w, r)
+		rp.ServeHTTP(w, r)
 	}
 }
 
@@ -765,6 +768,7 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 		Role           string `json:"role"`
 		AuthMode       string `json:"auth_mode"`
 		TempFolderPath string `json:"temp_folder_path"`
+		SwitchAccount  bool   `json:"switch_account"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
@@ -777,7 +781,7 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 		body.ClientType = "web"
 	}
 	if body.TempFolderPath == "" {
-		body.TempFolderPath = s.cfg.TempFolderPath
+		body.TempFolderPath = s.configSnapshot().TempFolderPath
 	}
 	authMode := pan115.StrategyCookie
 	if strings.TrimSpace(body.AuthMode) != "" {
@@ -791,25 +795,60 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	cookie := pan115.SanitizeCookie(body.Cookie)
+	newUID := pan115.ExtractUIDFromCookie(cookie)
 	tempPath := config.NormalizeCloudPath(body.TempFolderPath)
 	now := database.UTCNow()
 	res, err := s.db.Exec(r.Context(), `
-INSERT INTO accounts(name, client_type, cookie_path, role, temp_folder_path, enabled, auth_mode, created_at, updated_at)
-VALUES(?,?,?,?,?,1,?,?,?)`,
-		body.Name, body.ClientType, cookie, body.Role, tempPath, authMode, now, now,
+INSERT INTO accounts(name, client_type, cookie_path, role, temp_folder_path, enabled, auth_mode, pan115_uid, created_at, updated_at)
+VALUES(?,?,?,?,?,1,?,?,?,?)`,
+		body.Name, body.ClientType, cookie, body.Role, tempPath, authMode, newUID, now, now,
 	)
 	if err != nil {
-		// If main account already exists, update its cookie credentials while preserving Open API tokens.
+		// If main account already exists, verify UID before merging with any existing Open API credentials.
 		if body.Role == "main" {
 			var existingID int64
-			if qerr := s.db.QueryRow(r.Context(), `SELECT id FROM accounts WHERE role='main' LIMIT 1`).Scan(&existingID); qerr == nil {
+			var existingUID, existingAuthMode string
+			var hasOpen int
+			if qerr := s.db.QueryRow(r.Context(), `SELECT id, pan115_uid, auth_mode, (access_token<>'' OR refresh_token<>'') FROM accounts WHERE role='main' LIMIT 1`).Scan(&existingID, &existingUID, &existingAuthMode, &hasOpen); qerr == nil {
+				if existingUID == "" {
+					var existingCookie string
+					_ = s.db.QueryRow(r.Context(), `SELECT cookie_path FROM accounts WHERE id=?`, existingID).Scan(&existingCookie)
+					existingUID = pan115.ExtractUIDFromCookie(existingCookie)
+				}
+				uidMismatch := hasOpen != 0 && (existingUID == "" || newUID == "" || existingUID != newUID)
+				if existingUID != "" && newUID != "" && existingUID != newUID {
+					uidMismatch = true
+				}
+				if uidMismatch && !body.SwitchAccount {
+					writeJSON(w, http.StatusConflict, map[string]any{
+						"error": "新 Cookie 与现有主账号 115 UID 不一致或无法核验，已拒绝混合保存；如需切换主账号请确认切换并清理旧账号缓存",
+						"code":  "account_uid_mismatch",
+					})
+					return
+				}
+				if body.SwitchAccount && uidMismatch {
+					if terr := s.switchMainAccountToCookie(r.Context(), existingID, body.ClientType, cookie, tempPath, newUID, now); terr != nil {
+						writeJSON(w, http.StatusInternalServerError, map[string]any{"error": terr.Error()})
+						return
+					}
+					s.invalidateAccountHealth(existingID)
+					if s.playback != nil {
+						s.playback.ClearDirectLinkCache()
+					}
+					writeJSON(w, http.StatusOK, map[string]any{"id": existingID, "name": body.Name, "role": body.Role, "updated": true, "switched": true})
+					return
+				}
+				uidToSave := newUID
+				if uidToSave == "" {
+					uidToSave = existingUID
+				}
 				_, uerr := s.db.Exec(r.Context(), `
 UPDATE accounts
-SET client_type=?, cookie_path=?, temp_folder_path=?,
-    auth_mode=CASE WHEN ?<>'cookie' THEN ? WHEN auth_mode IN ('cookie_first','open_first') THEN auth_mode ELSE 'cookie' END,
+SET client_type=?, cookie_path=?, temp_folder_path=?, pan115_uid=?,
+    auth_mode=CASE WHEN ?<>'cookie' THEN ? WHEN auth_mode IN ('cookie_first','open_first') AND ?<>'' AND ?=pan115_uid THEN auth_mode ELSE 'cookie' END,
     updated_at=?
 WHERE id=?`,
-					body.ClientType, cookie, tempPath, authMode, authMode, now, existingID,
+					body.ClientType, cookie, tempPath, uidToSave, authMode, authMode, uidToSave, uidToSave, now, existingID,
 				)
 				if uerr != nil {
 					writeJSON(w, http.StatusInternalServerError, map[string]any{"error": uerr.Error()})
@@ -826,6 +865,40 @@ WHERE id=?`,
 	id, _ := res.LastInsertId()
 	s.invalidateAccountHealth(id)
 	writeJSON(w, http.StatusCreated, map[string]any{"id": id, "name": body.Name, "role": body.Role, "auth_mode": authMode})
+}
+
+// switchMainAccountToCookie atomically replaces the main account's Cookie, drops old OpenAPI
+// credentials, clears dir caches and event cursors, and parks old playback copies for cleanup.
+func (s *Server) switchMainAccountToCookie(ctx context.Context, mainID int64, clientType, cookie, tempPath, newUID, now string) error {
+	return s.db.WithWrite(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `
+UPDATE accounts
+SET client_type=?, cookie_path=?, temp_folder_path=?, pan115_uid=?, auth_mode='cookie',
+    app_id='', access_token='', refresh_token='', token_expires_at=0, updated_at=?
+WHERE id=?`, clientType, cookie, tempPath, newUID, now, mainID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM pan115_dir_cache WHERE account_id=?`, mainID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM event_cursors WHERE account_id=?`, mainID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM sync_retry_items WHERE account_id=?`, mainID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+UPDATE main_playback_copies SET cleanup_pending=1, updated_at=?
+WHERE source_account_id=? AND cleanup_pending=0`, now, mainID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `
+UPDATE upload_jobs SET state='failed', next_check_at='', last_error='主账号已切换，请确认后手动重试', updated_at=?
+WHERE account_id=? AND target_type='115' AND state IN ('pending','uploading')`, now, mainID); err != nil {
+			return err
+		}
+		return nil
+	})
 }
 
 func (s *Server) handleUpdateAccountStrategy(w http.ResponseWriter, r *http.Request) {
@@ -925,7 +998,7 @@ func (s *Server) handleQRPoll(w http.ResponseWriter, r *http.Request) {
 	}
 	resp := map[string]any{
 		"token": sess.Token, "status": sess.Status, "app": sess.App,
-		"role": sess.Role, "authorized": sess.Status == "authorized" || sess.Status == "claimed",
+		"role": sess.Role, "authorized": sess.Status == "claimed",
 	}
 	if sess.Status == "authorized" && sess.Cookie != "" {
 		claimedSess, claimedNow, cerr := s.qr.Claim(token)
@@ -936,21 +1009,31 @@ func (s *Server) handleQRPoll(w http.ResponseWriter, r *http.Request) {
 		if claimedNow {
 			accountID, authMode, hasOpen, perr := s.persistCookieQRAccount(r, claimedSess)
 			if perr != nil {
-				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": perr.Error()})
+				s.qr.ReleaseClaim(token)
+				status := http.StatusInternalServerError
+				if errors.Is(perr, errAccountUIDMismatch) {
+					status = http.StatusConflict
+				}
+				writeJSON(w, status, map[string]any{"error": perr.Error()})
 				return
 			}
+			s.qr.CompleteClaim(token)
 			s.invalidateAccountHealth(accountID)
-			resp["status"] = claimedSess.Status
+			resp["status"] = "claimed"
+			resp["authorized"] = true
 			resp["account_id"] = accountID
 			resp["auth_mode"] = authMode
 			resp["has_cookie"] = true
 			resp["has_open"] = hasOpen
 		} else {
 			resp["status"] = claimedSess.Status
+			resp["authorized"] = claimedSess.Status == "claimed"
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)
 }
+
+var errAccountUIDMismatch = errors.New("新凭据与现有主账号 115 UID 不一致或无法核验，已拒绝混合保存")
 
 func (s *Server) persistCookieQRAccount(r *http.Request, sess *pan115.QRSession) (int64, string, bool, error) {
 	ctx := r.Context()
@@ -965,15 +1048,16 @@ func (s *Server) persistCookieQRAccount(r *http.Request, sess *pan115.QRSession)
 	}
 	tempPath := sess.TempFolderPath
 	if strings.TrimSpace(tempPath) == "" {
-		tempPath = s.cfg.TempFolderPath
+		tempPath = s.configSnapshot().TempFolderPath
 	}
 	tempPath = config.NormalizeCloudPath(tempPath)
 	cookie := pan115.SanitizeCookie(sess.Cookie)
+	newUID := pan115.ExtractUIDFromCookie(cookie)
 
 	res, err := s.db.Exec(ctx, `
-INSERT INTO accounts(name, client_type, cookie_path, role, temp_folder_path, enabled, auth_mode, created_at, updated_at)
-VALUES(?,?,?,?,?,1,'cookie',?,?)`,
-		name, sess.App, cookie, sess.Role, tempPath, now, now,
+INSERT INTO accounts(name, client_type, cookie_path, role, temp_folder_path, enabled, auth_mode, pan115_uid, created_at, updated_at)
+VALUES(?,?,?,?,?,1,'cookie',?,?,?)`,
+		name, sess.App, cookie, sess.Role, tempPath, newUID, now, now,
 	)
 	if err == nil {
 		id, _ := res.LastInsertId()
@@ -982,25 +1066,34 @@ VALUES(?,?,?,?,?,1,'cookie',?,?)`,
 	if sess.Role != "main" {
 		return 0, "", false, err
 	}
-	// Existing main account: update cookie credentials while preserving any Open API tokens
-	// and preserving explicit fallback strategies (cookie_first / open_first).
+	// Existing main account: verify UID matches before preserving Open API tokens.
 	var existingID int64
-	var authMode string
+	var existingUID, existingCookie, authMode string
 	var hasOpen int
 	if qerr := s.db.QueryRow(ctx,
-		`SELECT id, auth_mode, (access_token<>'' OR refresh_token<>'') FROM accounts WHERE role='main' LIMIT 1`,
-	).Scan(&existingID, &authMode, &hasOpen); qerr != nil {
+		`SELECT id, pan115_uid, cookie_path, auth_mode, (access_token<>'' OR refresh_token<>'') FROM accounts WHERE role='main' LIMIT 1`,
+	).Scan(&existingID, &existingUID, &existingCookie, &authMode, &hasOpen); qerr != nil {
 		return 0, "", false, err
 	}
+	if existingUID == "" {
+		existingUID = pan115.ExtractUIDFromCookie(existingCookie)
+	}
+	if hasOpen != 0 && (existingUID == "" || newUID == "" || existingUID != newUID) {
+		return 0, "", false, errAccountUIDMismatch
+	}
 	nextMode := pan115.StrategyCookie
-	if authMode == pan115.StrategyCookieFirst || authMode == pan115.StrategyOpenFirst {
+	if hasOpen != 0 && existingUID != "" && existingUID == newUID && (authMode == pan115.StrategyCookieFirst || authMode == pan115.StrategyOpenFirst) {
 		nextMode = authMode
+	}
+	uidToSave := newUID
+	if uidToSave == "" {
+		uidToSave = existingUID
 	}
 	if _, uerr := s.db.Exec(ctx, `
 UPDATE accounts
-SET client_type=?, cookie_path=?, auth_mode=?, updated_at=?
+SET client_type=?, cookie_path=?, pan115_uid=?, auth_mode=?, updated_at=?
 WHERE id=?`,
-		sess.App, cookie, nextMode, now, existingID,
+		sess.App, cookie, uidToSave, nextMode, now, existingID,
 	); uerr != nil {
 		return 0, "", false, uerr
 	}
@@ -1065,13 +1158,16 @@ func (s *Server) handleSyncRun(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleUploadJobs(w http.ResponseWriter, r *http.Request) {
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	jobs, err := s.upload.ListJobs(r.Context(), limit)
+	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	state := r.URL.Query().Get("state")
+	q := r.URL.Query().Get("q")
+	jobs, total, err := s.upload.ListJobsFiltered(r.Context(), state, q, limit, offset)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
 	stats, _ := s.upload.Stats(r.Context())
-	writeJSON(w, http.StatusOK, map[string]any{"items": jobs, "stats": stats})
+	writeJSON(w, http.StatusOK, map[string]any{"items": jobs, "total": total, "stats": stats})
 }
 
 func (s *Server) handlePlaybackRecords(w http.ResponseWriter, r *http.Request) {

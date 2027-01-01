@@ -67,99 +67,24 @@ func main() {
 			logger.Error("写入初始密码文件失败", "error", werr)
 			os.Exit(1)
 		}
+		if merr := authMgr.MarkBootstrapDone(ctx); merr != nil {
+			logger.Error("标记初始管理员密码完成失败", "error", merr)
+			os.Exit(1)
+		}
 		logger.Warn("初始管理员密码已生成，请登录后立即修改", "path", pwPath)
 	}
 
-	httpClient, err := outbound.NewClient(cfg, false)
-	if err != nil {
-		logger.Error("HTTP 客户端初始化失败", "error", err)
-		os.Exit(1)
-	}
-	uploadHTTPClient, err := outbound.NewStreamingClient(cfg, false)
-	if err != nil {
-		logger.Error("上传流式 HTTP 客户端初始化失败", "error", err)
-		os.Exit(1)
-	}
-	buildAccountClient := func(id int64, op string) *pan115.Client {
-		qCtx, qCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer qCancel()
-		var cookiePath, authMode, appID, accessTok, refreshTok string
-		var expiresAt int64
-		if qerr := db.QueryRow(qCtx,
-			`SELECT cookie_path, auth_mode, app_id, access_token, refresh_token, token_expires_at FROM accounts WHERE id=?`, id,
-		).Scan(&cookiePath, &authMode, &appID, &accessTok, &refreshTok, &expiresAt); qerr != nil {
-			logger.Warn("加载 115 账号凭据失败", "account_id", id, "op", op, "error", qerr)
-			return pan115.NewClient("", pan115.WithHTTPClient(httpClient), pan115.WithUploadHTTPClient(uploadHTTPClient))
+	// Mark any sync runs left in 'running' state from an abrupt shutdown as failed.
+	if res, rerr := db.Exec(ctx,
+		`UPDATE sync_runs SET status='failed', finished_at=?, message='服务重启，扫描任务中断' WHERE status='running'`,
+		database.UTCNow(),
+	); rerr == nil {
+		if n, _ := res.RowsAffected(); n > 0 {
+			logger.Warn("已清理重启遗留的运行中扫描记录", "count", n)
 		}
-		var cookieClient, openClient *pan115.Client
-		if strings.TrimSpace(cookiePath) != "" {
-			cookieClient = pan115.NewClient(cookiePath, pan115.WithHTTPClient(httpClient), pan115.WithUploadHTTPClient(uploadHTTPClient))
-		}
-		if strings.TrimSpace(accessTok) != "" || strings.TrimSpace(refreshTok) != "" {
-			openClient = pan115.NewOpenClient(
-				appID, accessTok, refreshTok, expiresAt,
-				pan115.WithHTTPClient(httpClient),
-				pan115.WithUploadHTTPClient(uploadHTTPClient),
-				pan115.WithOpenToken(appID, accessTok, refreshTok, expiresAt, func(newAccess, newRefresh string, newExp int64) {
-					wCtx, wCancel := context.WithTimeout(context.Background(), 5*time.Second)
-					defer wCancel()
-					if _, werr := db.Exec(wCtx,
-						`UPDATE accounts SET access_token=?, refresh_token=?, token_expires_at=?, updated_at=? WHERE id=?`,
-						newAccess, newRefresh, newExp, database.UTCNow(), id,
-					); werr != nil {
-						logger.Error("持久化刷新后的 115 OpenAPI Token 失败", "account_id", id, "error", werr)
-					}
-				}),
-			)
-		}
-		opOverride := cfg.EffectivePan115Strategy(op)
-		opKey := "pan115_" + strings.ToLower(strings.TrimSpace(op)) + "_auth"
-		liveSettings := make(map[string]string, 2)
-		if rows, rerr := db.Query(qCtx, `SELECT key, value FROM app_settings WHERE key IN (?, ?)`, "pan115_auth_strategy", opKey); rerr == nil {
-			for rows.Next() {
-				var k, v string
-				if rows.Scan(&k, &v) == nil {
-					liveSettings[k] = v
-				}
-			}
-			_ = rows.Close()
-		}
-		// Resolve strictly from live app_settings when present so resetting to "auto" hot-reloads immediately.
-		if _, hasAny := liveSettings["pan115_auth_strategy"]; hasAny {
-			opOverride = pan115.StrategyAuto
-			if norm, err := pan115.NormalizeAuthStrategy(liveSettings["pan115_auth_strategy"]); err == nil {
-				opOverride = norm
-			}
-		}
-		if rawOp, hasOp := liveSettings[opKey]; hasOp {
-			if norm, err := pan115.NormalizeAuthStrategy(rawOp); err == nil && norm != pan115.StrategyAuto {
-				opOverride = norm
-			} else if err == nil && norm == pan115.StrategyAuto {
-				// Follow live global setting (or account default when global is also auto).
-				opOverride = pan115.StrategyAuto
-				if rawGlobal, ok := liveSettings["pan115_auth_strategy"]; ok {
-					if gNorm, gErr := pan115.NormalizeAuthStrategy(rawGlobal); gErr == nil {
-						opOverride = gNorm
-					}
-				}
-			}
-		}
-		strategy := pan115.ResolveEffectiveStrategy(opOverride, authMode)
-		cli := pan115.NewStrategyClient(strategy, cookieClient, openClient)
-		if cli == nil {
-			logger.Warn("账号缺少当前策略所需的 115 凭据", "account_id", id, "op", op, "strategy", strategy)
-			return pan115.NewClient("", pan115.WithHTTPClient(httpClient), pan115.WithUploadHTTPClient(uploadHTTPClient))
-		}
-		return cli
-	}
-	clientFactory := func(cookieOrRef string) *pan115.Client {
-		if id, op, ok := pan115.ParseAccountRef(cookieOrRef); ok {
-			return buildAccountClient(id, op)
-		}
-		return pan115.NewClient(cookieOrRef, pan115.WithHTTPClient(httpClient), pan115.WithUploadHTTPClient(uploadHTTPClient))
 	}
 
-	// Apply persisted app_settings overrides (if set via Web UI).
+	// Apply persisted app_settings overrides (if set via Web UI) BEFORE constructing HTTP clients.
 	savedSTRMTemplate := ""
 	savedEmbyMappings := ""
 	savedVideoExts := ""
@@ -290,6 +215,95 @@ func main() {
 		_ = rows.Close()
 	}
 
+	httpClient, err := outbound.NewClient(cfg, false)
+	if err != nil {
+		logger.Error("HTTP 客户端初始化失败", "error", err)
+		os.Exit(1)
+	}
+	uploadHTTPClient, err := outbound.NewStreamingClient(cfg, false)
+	if err != nil {
+		logger.Error("上传流式 HTTP 客户端初始化失败", "error", err)
+		os.Exit(1)
+	}
+	buildAccountClient := func(id int64, op string) *pan115.Client {
+		qCtx, qCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer qCancel()
+		var cookiePath, authMode, appID, accessTok, refreshTok string
+		var expiresAt int64
+		if qerr := db.QueryRow(qCtx,
+			`SELECT cookie_path, auth_mode, app_id, access_token, refresh_token, token_expires_at FROM accounts WHERE id=?`, id,
+		).Scan(&cookiePath, &authMode, &appID, &accessTok, &refreshTok, &expiresAt); qerr != nil {
+			logger.Warn("加载 115 账号凭据失败", "account_id", id, "op", op, "error", qerr)
+			return pan115.NewClient("", pan115.WithHTTPClient(httpClient), pan115.WithUploadHTTPClient(uploadHTTPClient))
+		}
+		var cookieClient, openClient *pan115.Client
+		if strings.TrimSpace(cookiePath) != "" {
+			cookieClient = pan115.NewClient(cookiePath, pan115.WithHTTPClient(httpClient), pan115.WithUploadHTTPClient(uploadHTTPClient))
+		}
+		if strings.TrimSpace(accessTok) != "" || strings.TrimSpace(refreshTok) != "" {
+			openClient = pan115.NewOpenClient(
+				appID, accessTok, refreshTok, expiresAt,
+				pan115.WithHTTPClient(httpClient),
+				pan115.WithUploadHTTPClient(uploadHTTPClient),
+				pan115.WithOpenToken(appID, accessTok, refreshTok, expiresAt, func(newAccess, newRefresh string, newExp int64) {
+					wCtx, wCancel := context.WithTimeout(context.Background(), 5*time.Second)
+					defer wCancel()
+					if _, werr := db.Exec(wCtx,
+						`UPDATE accounts SET access_token=?, refresh_token=?, token_expires_at=?, updated_at=? WHERE id=?`,
+						newAccess, newRefresh, newExp, database.UTCNow(), id,
+					); werr != nil {
+						logger.Error("持久化刷新后的 115 OpenAPI Token 失败", "account_id", id, "error", werr)
+					}
+				}),
+			)
+		}
+		opOverride := cfg.EffectivePan115Strategy(op)
+		opKey := "pan115_" + strings.ToLower(strings.TrimSpace(op)) + "_auth"
+		liveSettings := make(map[string]string, 2)
+		if rows, rerr := db.Query(qCtx, `SELECT key, value FROM app_settings WHERE key IN (?, ?)`, "pan115_auth_strategy", opKey); rerr == nil {
+			for rows.Next() {
+				var k, v string
+				if rows.Scan(&k, &v) == nil {
+					liveSettings[k] = v
+				}
+			}
+			_ = rows.Close()
+		}
+		// Resolve strictly from live app_settings when present so resetting to "auto" hot-reloads immediately.
+		if _, hasAny := liveSettings["pan115_auth_strategy"]; hasAny {
+			opOverride = pan115.StrategyAuto
+			if norm, err := pan115.NormalizeAuthStrategy(liveSettings["pan115_auth_strategy"]); err == nil {
+				opOverride = norm
+			}
+		}
+		if rawOp, hasOp := liveSettings[opKey]; hasOp {
+			if norm, err := pan115.NormalizeAuthStrategy(rawOp); err == nil && norm != pan115.StrategyAuto {
+				opOverride = norm
+			} else if err == nil && norm == pan115.StrategyAuto {
+				// Follow live global setting (or account default when global is also auto).
+				opOverride = pan115.StrategyAuto
+				if rawGlobal, ok := liveSettings["pan115_auth_strategy"]; ok {
+					if gNorm, gErr := pan115.NormalizeAuthStrategy(rawGlobal); gErr == nil {
+						opOverride = gNorm
+					}
+				}
+			}
+		}
+		strategy := pan115.ResolveEffectiveStrategy(opOverride, authMode)
+		cli := pan115.NewStrategyClient(strategy, cookieClient, openClient)
+		if cli == nil {
+			logger.Warn("账号缺少当前策略所需的 115 凭据", "account_id", id, "op", op, "strategy", strategy)
+			return pan115.NewClient("", pan115.WithHTTPClient(httpClient), pan115.WithUploadHTTPClient(uploadHTTPClient))
+		}
+		return cli
+	}
+	clientFactory := func(cookieOrRef string) *pan115.Client {
+		if id, op, ok := pan115.ParseAccountRef(cookieOrRef); ok {
+			return buildAccountClient(id, op)
+		}
+		return pan115.NewClient(cookieOrRef, pan115.WithHTTPClient(httpClient), pan115.WithUploadHTTPClient(uploadHTTPClient))
+	}
+
 	lc := lifecycle.NewService(cfg, db)
 	if savedSTRMTemplate != "" {
 		lc.SetSTRMTemplate(savedSTRMTemplate)
@@ -346,7 +360,7 @@ func main() {
 
 	// Start background workers tracked by WaitGroup so graceful shutdown drains them before closing DB.
 	var bgWG sync.WaitGroup
-	bgWG.Add(4)
+	bgWG.Add(5)
 	go func() {
 		defer bgWG.Done()
 		sy.RunLoop(ctx)
@@ -363,6 +377,37 @@ func main() {
 		defer bgWG.Done()
 		if err := up.Run(ctx); err != nil {
 			logger.Error("本地上传监控服务退出", "error", err)
+		}
+	}()
+	go func() {
+		defer bgWG.Done()
+		runMaintenance := func() {
+			if n, err := lc.RetryPendingLocalDeletes(ctx); err != nil {
+				logger.Warn("重试待删除本地文件失败", "error", err)
+			} else if n > 0 {
+				logger.Info("已重试清理待删除本地文件", "removed", n)
+			}
+			if n, err := sy.ProcessPendingSubtitleRetries(ctx); err != nil && !errors.Is(err, context.Canceled) {
+				logger.Warn("重试失败字幕下载异常", "error", err)
+			} else if n > 0 {
+				logger.Info("已补下此前失败的字幕", "count", n)
+			}
+		}
+		ticker := time.NewTicker(5 * time.Minute)
+		defer ticker.Stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(15 * time.Second):
+			runMaintenance()
+		}
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				runMaintenance()
+			}
 		}
 	}()
 

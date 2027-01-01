@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strings"
 
 	"ministrm/internal/config"
 	"ministrm/internal/database"
@@ -84,7 +85,7 @@ func (s *Server) handleOpenAuthPoll(w http.ResponseWriter, r *http.Request) {
 		"app_id":     sess.AppID,
 		"status":     sess.Status,
 		"role":       sess.Role,
-		"authorized": sess.Status == "authorized" || sess.Status == "claimed",
+		"authorized": sess.Status == "claimed",
 	}
 	if sess.Status == "authorized" && sess.Tokens.AccessToken != "" {
 		claimedSess, claimedNow, cerr := s.openAuth.Claim(token)
@@ -102,49 +103,69 @@ func (s *Server) handleOpenAuthPoll(w http.ResponseWriter, r *http.Request) {
 					name = "115 子账号 (Open)"
 				}
 			}
+			newUID := strings.TrimSpace(claimedSess.UID)
 			res, err := s.db.Exec(r.Context(), `
-INSERT INTO accounts(name, client_type, cookie_path, role, temp_folder_path, enabled, auth_mode, app_id, access_token, refresh_token, token_expires_at, created_at, updated_at)
-VALUES(?,?,?,?,?,1,'open',?,?,?,?,?,?)`,
+INSERT INTO accounts(name, client_type, cookie_path, role, temp_folder_path, enabled, auth_mode, app_id, access_token, refresh_token, token_expires_at, pan115_uid, created_at, updated_at)
+VALUES(?,?,?,?,?,1,'open',?,?,?,?,?,?,?)`,
 				name, "open", "", claimedSess.Role, claimedSess.TempFolderPath,
-				claimedSess.AppID, claimedSess.Tokens.AccessToken, claimedSess.Tokens.RefreshToken, claimedSess.Tokens.ExpiresAt,
+				claimedSess.AppID, claimedSess.Tokens.AccessToken, claimedSess.Tokens.RefreshToken, claimedSess.Tokens.ExpiresAt, newUID,
 				now, now,
 			)
-			resp["status"] = claimedSess.Status
 			if err != nil {
-				// If main account already exists, update its Open API credentials while preserving cookie_path
-				// and preserving explicit fallback strategies (cookie_first / open_first).
+				// If main account already exists, verify UID before merging Open API credentials with existing Cookie.
 				if claimedSess.Role != "main" {
+					s.openAuth.ReleaseClaim(token)
 					writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
 					return
 				}
 				var existingID int64
-				var authMode string
+				var existingUID, existingCookie, authMode string
 				var hasCookie int
 				if qerr := s.db.QueryRow(r.Context(),
-					`SELECT id, auth_mode, (cookie_path<>'') FROM accounts WHERE role='main' LIMIT 1`,
-				).Scan(&existingID, &authMode, &hasCookie); qerr != nil {
+					`SELECT id, pan115_uid, cookie_path, auth_mode, (cookie_path<>'') FROM accounts WHERE role='main' LIMIT 1`,
+				).Scan(&existingID, &existingUID, &existingCookie, &authMode, &hasCookie); qerr != nil {
+					s.openAuth.ReleaseClaim(token)
 					writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
 					return
 				}
+				if existingUID == "" {
+					existingUID = pan115.ExtractUIDFromCookie(existingCookie)
+				}
+				if hasCookie != 0 && (existingUID == "" || newUID == "" || existingUID != newUID) {
+					s.openAuth.ReleaseClaim(token)
+					writeJSON(w, http.StatusConflict, map[string]any{"detail": errAccountUIDMismatch.Error()})
+					return
+				}
 				nextMode := pan115.StrategyOpen
-				if authMode == pan115.StrategyCookieFirst || authMode == pan115.StrategyOpenFirst {
+				if hasCookie != 0 && existingUID != "" && existingUID == newUID && (authMode == pan115.StrategyCookieFirst || authMode == pan115.StrategyOpenFirst) {
 					nextMode = authMode
 				}
+				uidToSave := newUID
+				if uidToSave == "" {
+					uidToSave = existingUID
+				}
 				if _, uerr := s.db.Exec(r.Context(), `
-UPDATE accounts SET auth_mode=?, app_id=?, access_token=?, refresh_token=?, token_expires_at=?, updated_at=?
+UPDATE accounts SET auth_mode=?, app_id=?, access_token=?, refresh_token=?, token_expires_at=?, pan115_uid=?, updated_at=?
 WHERE id=?`,
-					nextMode, claimedSess.AppID, claimedSess.Tokens.AccessToken, claimedSess.Tokens.RefreshToken, claimedSess.Tokens.ExpiresAt, now, existingID,
+					nextMode, claimedSess.AppID, claimedSess.Tokens.AccessToken, claimedSess.Tokens.RefreshToken, claimedSess.Tokens.ExpiresAt, uidToSave, now, existingID,
 				); uerr != nil {
+					s.openAuth.ReleaseClaim(token)
 					writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": uerr.Error()})
 					return
 				}
+				s.openAuth.CompleteClaim(token)
 				s.invalidateAccountHealth(existingID)
+				resp["status"] = "claimed"
+				resp["authorized"] = true
 				resp["account_id"] = existingID
 				resp["auth_mode"] = nextMode
 				resp["has_cookie"] = hasCookie != 0
 				resp["has_open"] = true
 			} else if id, lerr := res.LastInsertId(); lerr == nil {
+				s.openAuth.CompleteClaim(token)
 				s.invalidateAccountHealth(id)
+				resp["status"] = "claimed"
+				resp["authorized"] = true
 				resp["account_id"] = id
 				resp["auth_mode"] = pan115.StrategyOpen
 				resp["has_cookie"] = false
@@ -152,6 +173,7 @@ WHERE id=?`,
 			}
 		} else {
 			resp["status"] = claimedSess.Status
+			resp["authorized"] = claimedSess.Status == "claimed"
 		}
 	}
 	writeJSON(w, http.StatusOK, resp)

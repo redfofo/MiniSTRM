@@ -1,6 +1,7 @@
 package api
 
 import (
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/url"
@@ -396,7 +397,7 @@ func (s *Server) handleUpdateUploadRule(w http.ResponseWriter, r *http.Request) 
 	res, err := s.db.Exec(r.Context(), `
 UPDATE upload_watch_rules
 SET name=?, local_dir=?, target_type=?, remote_path=?, strm_dir=?, delete_local=?, generate_strm=?, include_exts=?, ignore_patterns=?,
-    delay_upload_enabled=?, delay_interval_minutes=?, delay_max_checks=?, delay_fallback_policy=?, enabled=?, updated_at=?
+    delay_upload_enabled=?, delay_interval_minutes=?, delay_max_checks=?, delay_fallback_policy=?, config_version=config_version+1, enabled=?, updated_at=?
 WHERE id=?`,
 		strings.TrimSpace(body.Name), localDir, targetType, remotePath, strings.TrimSpace(body.STRMDir),
 		boolToInt(body.DeleteLocal), boolToInt(body.GenerateSTRM), exts, strings.TrimSpace(body.IgnorePatterns),
@@ -587,12 +588,12 @@ FROM strm_rules WHERE id=?`, id,
 		return
 	}
 	rule.Enabled = enabled != 0
-	res, err := s.sync.RunSTRMRule(r.Context(), rule)
+	res, err := s.sync.StartSTRMRuleAsync(rule)
 	if err != nil {
 		writeJSON(w, http.StatusConflict, map[string]any{"detail": err.Error(), "result": res})
 		return
 	}
-	writeJSON(w, http.StatusOK, res)
+	writeJSON(w, http.StatusAccepted, res)
 }
 
 type lifeEventRulePayload struct {
@@ -821,77 +822,80 @@ func (s *Server) handleSaveSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if clearTG, ok := body.Values["clear_telegram_bot_token"].(bool); ok && clearTG {
-		if _, err := s.db.Exec(r.Context(), `DELETE FROM app_settings WHERE key='telegram_bot_token'`); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
-			return
-		}
-		s.cfg.TelegramBotToken = ""
-	}
-	if clearCD2, ok := body.Values["clear_cd2_api_token"].(bool); ok && clearCD2 {
-		if _, err := s.db.Exec(r.Context(), `DELETE FROM app_settings WHERE key='cd2_api_token'`); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
-			return
-		}
-		s.cfg.CD2APIToken = ""
-	}
-	if clearKey, ok := body.Values["clear_emby_api_key"].(bool); ok && clearKey {
-		if _, err := s.db.Exec(r.Context(), `DELETE FROM app_settings WHERE key='emby_api_key'`); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
-			return
-		}
-		s.cfg.EmbyAPIKey = ""
-	}
-	if clearSecret, ok := body.Values["clear_emby_webhook_secret"].(bool); ok && clearSecret {
-		if _, err := s.db.Exec(r.Context(), `DELETE FROM app_settings WHERE key='emby_webhook_secret'`); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
-			return
-		}
-	}
-	for k, v := range body.Values {
-		if !allowed[k] {
-			continue
-		}
-		var strVal string
-		switch val := v.(type) {
-		case bool:
-			if val {
-				strVal = "true"
-			} else {
-				strVal = "false"
-			}
-		case float64:
-			strVal = strconv.FormatInt(int64(val), 10)
-		case string:
-			strVal = strings.TrimSpace(val)
-		default:
-			continue
-		}
-		if (k == "emby_api_key" || k == "emby_webhook_secret" || k == "cd2_api_token" || k == "telegram_bot_token") && strVal == "" {
-			// Blank secret leaves existing saved value untouched.
-			continue
-		}
-		if k == "strm_base_url" || k == "emby_url" || k == "cd2_api_url" || k == "telegram_api_base_url" {
-			strVal = strings.TrimRight(strVal, "/")
-		}
-		if k == "telegram_batch_seconds" {
-			if n, err := strconv.Atoi(strVal); err == nil {
-				strVal = strconv.Itoa(notify.ClampBatchSeconds(n))
-			} else {
-				strVal = strconv.Itoa(notify.DefaultBatchSeconds)
+	clearTG, _ := body.Values["clear_telegram_bot_token"].(bool)
+	clearCD2, _ := body.Values["clear_cd2_api_token"].(bool)
+	clearKey, _ := body.Values["clear_emby_api_key"].(bool)
+	clearSecret, _ := body.Values["clear_emby_webhook_secret"].(bool)
+	// Persist all setting changes atomically in one transaction before publishing the new runtime config snapshot.
+	if err := s.db.WithWrite(r.Context(), func(tx *sql.Tx) error {
+		if clearTG {
+			if _, err := tx.ExecContext(r.Context(), `DELETE FROM app_settings WHERE key='telegram_bot_token'`); err != nil {
+				return err
 			}
 		}
-		if k == "temp_folder_path" && strVal != "" {
-			strVal = config.NormalizeCloudPath(strVal)
+		if clearCD2 {
+			if _, err := tx.ExecContext(r.Context(), `DELETE FROM app_settings WHERE key='cd2_api_token'`); err != nil {
+				return err
+			}
 		}
-		if _, err := s.db.Exec(r.Context(), `
+		if clearKey {
+			if _, err := tx.ExecContext(r.Context(), `DELETE FROM app_settings WHERE key='emby_api_key'`); err != nil {
+				return err
+			}
+		}
+		if clearSecret {
+			if _, err := tx.ExecContext(r.Context(), `DELETE FROM app_settings WHERE key='emby_webhook_secret'`); err != nil {
+				return err
+			}
+		}
+		for k, v := range body.Values {
+			if !allowed[k] {
+				continue
+			}
+			var strVal string
+			switch val := v.(type) {
+			case bool:
+				if val {
+					strVal = "true"
+				} else {
+					strVal = "false"
+				}
+			case float64:
+				strVal = strconv.FormatInt(int64(val), 10)
+			case string:
+				strVal = strings.TrimSpace(val)
+			default:
+				continue
+			}
+			if (k == "emby_api_key" || k == "emby_webhook_secret" || k == "cd2_api_token" || k == "telegram_bot_token") && strVal == "" {
+				// Blank secret leaves existing saved value untouched.
+				continue
+			}
+			if k == "strm_base_url" || k == "emby_url" || k == "cd2_api_url" || k == "telegram_api_base_url" {
+				strVal = strings.TrimRight(strVal, "/")
+			}
+			if k == "telegram_batch_seconds" {
+				if n, err := strconv.Atoi(strVal); err == nil {
+					strVal = strconv.Itoa(notify.ClampBatchSeconds(n))
+				} else {
+					strVal = strconv.Itoa(notify.DefaultBatchSeconds)
+				}
+			}
+			if k == "temp_folder_path" && strVal != "" {
+				strVal = config.NormalizeCloudPath(strVal)
+			}
+			if _, err := tx.ExecContext(r.Context(), `
 INSERT INTO app_settings(key, value, updated_at) VALUES(?,?,?)
 ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at`,
-			k, strVal, now,
-		); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
-			return
+				k, strVal, now,
+			); err != nil {
+				return err
+			}
 		}
+		return nil
+	}); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
+		return
 	}
 	// Apply updated values to runtime config + lifecycle + Emby proxy/client immediately.
 	if v, ok := body.Values["emby_url"].(string); ok {
@@ -901,6 +905,15 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated
 		}
 	}
 	s.cfgMu.Lock()
+	if clearTG {
+		s.cfg.TelegramBotToken = ""
+	}
+	if clearCD2 {
+		s.cfg.CD2APIToken = ""
+	}
+	if clearKey {
+		s.cfg.EmbyAPIKey = ""
+	}
 	baseURL := s.cfg.EffectiveSTRMBaseURL()
 	strmDir := s.cfg.STRMDir
 	encoded := s.cfg.STRMContentEncoded

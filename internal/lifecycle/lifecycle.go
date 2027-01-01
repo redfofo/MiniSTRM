@@ -167,6 +167,10 @@ func (s *Service) UpsertMediaAndSTRMTo(
 	}
 	if overwritePolicy == "skip" {
 		if _, serr := os.Stat(strmPath); serr == nil {
+			if !exists {
+				// Never adopt or index a pre-existing external STRM file under skip policy.
+				return false, false, nil
+			}
 			needWrite = false
 		}
 	}
@@ -462,7 +466,24 @@ WHERE c.account_id=? AND (
 	}
 
 	err = s.db.WithWrite(ctx, func(tx *sql.Tx) error {
+		now := database.UTCNow()
 		for _, t := range targets {
+			if t.strmPath != "" {
+				var sz int64 = -1
+				var mt int64
+				if info, serr := os.Stat(t.strmPath); serr == nil {
+					sz = info.Size()
+					mt = info.ModTime().Unix()
+				}
+				if _, err := tx.ExecContext(ctx, `
+INSERT INTO pending_local_deletes(target_path, kind, expected_size, expected_mtime, attempts, last_error, created_at, updated_at)
+VALUES(?,?,?,?,0,'',?,?)
+ON CONFLICT(target_path, kind) DO UPDATE SET expected_size=excluded.expected_size, expected_mtime=excluded.expected_mtime, updated_at=excluded.updated_at`,
+					t.strmPath, "strm", sz, mt, now, now,
+				); err != nil {
+					return err
+				}
+			}
 			if _, err := tx.ExecContext(ctx,
 				`DELETE FROM media_files WHERE account_id=? AND file_id=?`,
 				accountID, t.fileID,
@@ -471,6 +492,22 @@ WHERE c.account_id=? AND (
 			}
 		}
 		for _, c := range companions {
+			if c.targetPath != "" {
+				var sz int64 = -1
+				var mt int64
+				if info, serr := os.Stat(c.targetPath); serr == nil {
+					sz = info.Size()
+					mt = info.ModTime().Unix()
+				}
+				if _, err := tx.ExecContext(ctx, `
+INSERT INTO pending_local_deletes(target_path, kind, expected_size, expected_mtime, attempts, last_error, created_at, updated_at)
+VALUES(?,?,?,?,0,'',?,?)
+ON CONFLICT(target_path, kind) DO UPDATE SET expected_size=excluded.expected_size, expected_mtime=excluded.expected_mtime, updated_at=excluded.updated_at`,
+					c.targetPath, "companion", sz, mt, now, now,
+				); err != nil {
+					return err
+				}
+			}
 			if _, err := tx.ExecContext(ctx,
 				`DELETE FROM companion_files WHERE account_id=? AND file_id=?`,
 				accountID, c.fileID,
@@ -483,37 +520,130 @@ WHERE c.account_id=? AND (
 	if err != nil {
 		return 0, err
 	}
+	var firstDelErr error
 	for _, t := range targets {
 		if t.strmPath != "" {
-			s.deleteSTRMIfUnreferenced(ctx, t.strmPath)
+			if derr := s.deleteSTRMIfUnreferenced(ctx, t.strmPath); derr != nil && firstDelErr == nil {
+				firstDelErr = derr
+			}
 		}
 	}
 	for _, c := range companions {
 		if c.targetPath != "" {
-			s.deleteCompanionIfUnreferenced(ctx, c.targetPath)
+			if derr := s.deleteCompanionIfUnreferenced(ctx, c.targetPath); derr != nil && firstDelErr == nil {
+				firstDelErr = derr
+			}
 		}
 	}
-	return len(targets) + len(companions), nil
+	return len(targets) + len(companions), firstDelErr
 }
 
-func (s *Service) deleteSTRMIfUnreferenced(ctx context.Context, strmPath string) {
+func (s *Service) deleteSTRMIfUnreferenced(ctx context.Context, strmPath string) error {
 	var count int
-	if err := s.db.QueryRow(ctx, `SELECT COUNT(*) FROM media_files WHERE strm_path=?`, strmPath).Scan(&count); err != nil || count > 0 {
-		return
+	if err := s.db.QueryRow(ctx, `SELECT COUNT(*) FROM media_files WHERE strm_path=?`, strmPath).Scan(&count); err != nil {
+		return err
 	}
-	_ = os.Remove(strmPath)
+	if count > 0 {
+		_, _ = s.db.Exec(ctx, `DELETE FROM pending_local_deletes WHERE target_path=? AND kind='strm'`, strmPath)
+		return nil
+	}
+	err := os.Remove(strmPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		_, _ = s.db.Exec(ctx, `
+UPDATE pending_local_deletes SET attempts=attempts+1, last_error=?, updated_at=?
+WHERE target_path=? AND kind='strm'`, err.Error(), database.UTCNow(), strmPath)
+		return err
+	}
+	_, _ = s.db.Exec(ctx, `DELETE FROM pending_local_deletes WHERE target_path=? AND kind='strm'`, strmPath)
 	_, root, _ := s.RuntimeConfig()
 	strm.RemoveEmptyParentDirs(strmPath, root)
+	return nil
 }
 
-func (s *Service) deleteCompanionIfUnreferenced(ctx context.Context, targetPath string) {
+func (s *Service) deleteCompanionIfUnreferenced(ctx context.Context, targetPath string) error {
 	var count int
-	if err := s.db.QueryRow(ctx, `SELECT COUNT(*) FROM companion_files WHERE target_path=?`, targetPath).Scan(&count); err != nil || count > 0 {
-		return
+	if err := s.db.QueryRow(ctx, `SELECT COUNT(*) FROM companion_files WHERE target_path=?`, targetPath).Scan(&count); err != nil {
+		return err
 	}
-	_ = os.Remove(targetPath)
+	if count > 0 {
+		_, _ = s.db.Exec(ctx, `DELETE FROM pending_local_deletes WHERE target_path=? AND kind='companion'`, targetPath)
+		return nil
+	}
+	err := os.Remove(targetPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		_, _ = s.db.Exec(ctx, `
+UPDATE pending_local_deletes SET attempts=attempts+1, last_error=?, updated_at=?
+WHERE target_path=? AND kind='companion'`, err.Error(), database.UTCNow(), targetPath)
+		return err
+	}
+	_, _ = s.db.Exec(ctx, `DELETE FROM pending_local_deletes WHERE target_path=? AND kind='companion'`, targetPath)
 	_, root, _ := s.RuntimeConfig()
 	strm.RemoveEmptyParentDirs(targetPath, root)
+	return nil
+}
+
+// RetryPendingLocalDeletes retries durable local STRM/companion deletions that previously failed.
+func (s *Service) RetryPendingLocalDeletes(ctx context.Context) (int, error) {
+	rows, err := s.db.Query(ctx, `SELECT target_path, kind, expected_size, expected_mtime FROM pending_local_deletes ORDER BY id`)
+	if err != nil {
+		return 0, err
+	}
+	type item struct {
+		path  string
+		kind  string
+		size  int64
+		mtime int64
+	}
+	var items []item
+	for rows.Next() {
+		var it item
+		if rows.Scan(&it.path, &it.kind, &it.size, &it.mtime) == nil {
+			items = append(items, it)
+		}
+	}
+	_ = rows.Close()
+	removed := 0
+	for _, it := range items {
+		// Re-check reference counts before deleting.
+		table := "media_files"
+		col := "strm_path"
+		if it.kind == "companion" {
+			table = "companion_files"
+			col = "target_path"
+		}
+		var count int
+		if err := s.db.QueryRow(ctx, `SELECT COUNT(*) FROM `+table+` WHERE `+col+`=?`, it.path).Scan(&count); err != nil {
+			continue
+		}
+		if count > 0 {
+			_, _ = s.db.Exec(ctx, `DELETE FROM pending_local_deletes WHERE target_path=? AND kind=?`, it.path, it.kind)
+			continue
+		}
+		info, serr := os.Stat(it.path)
+		if errors.Is(serr, os.ErrNotExist) {
+			_, _ = s.db.Exec(ctx, `DELETE FROM pending_local_deletes WHERE target_path=? AND kind=?`, it.path, it.kind)
+			removed++
+			continue
+		}
+		if serr != nil {
+			continue
+		}
+		// Never delete a path replaced by a different file.
+		if it.size >= 0 && (info.Size() != it.size || info.ModTime().Unix() != it.mtime) {
+			_, _ = s.db.Exec(ctx, `DELETE FROM pending_local_deletes WHERE target_path=? AND kind=?`, it.path, it.kind)
+			continue
+		}
+		if rerr := os.Remove(it.path); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			_, _ = s.db.Exec(ctx, `UPDATE pending_local_deletes SET attempts=attempts+1, last_error=?, updated_at=? WHERE target_path=? AND kind=?`,
+				rerr.Error(), database.UTCNow(), it.path, it.kind)
+			continue
+		}
+		_, _ = s.db.Exec(ctx, `DELETE FROM pending_local_deletes WHERE target_path=? AND kind=?`, it.path, it.kind)
+		_, root, _ := s.RuntimeConfig()
+		strm.RemoveEmptyParentDirs(it.path, root)
+		removed++
+	}
+	return removed, nil
 }
 
 // RefreshPlaybackURLs rewrites managed STRM files with the configured base URL/encoding,

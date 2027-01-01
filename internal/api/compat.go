@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"ministrm/internal/config"
+	"ministrm/internal/database"
 	"ministrm/internal/notify"
 	"ministrm/internal/pan115"
 	"ministrm/internal/strm"
@@ -36,6 +37,7 @@ func (s *Server) registerCompatRoutes() {
 	s.mux.HandleFunc("GET /api/logs/download", s.requireAdmin(s.handleLogsDownload))
 
 	// Upload job retry & record cleanup
+	s.mux.HandleFunc("POST /api/upload/jobs/retry-failed", s.requireAdmin(s.handleRetryAllFailedUploads))
 	s.mux.HandleFunc("POST /api/upload/jobs/{id}/retry", s.requireAdmin(s.handleRetryUploadJob))
 	s.mux.HandleFunc("DELETE /api/upload/jobs/{id}", s.requireAdmin(s.handleDeleteUploadJob))
 	s.mux.HandleFunc("POST /api/upload/jobs/clear", s.requireAdmin(s.handleClearUploadJobs))
@@ -184,7 +186,7 @@ FROM media_files ORDER BY updated_at DESC LIMIT 100`); err == nil {
 
 	running, last := s.sync.Status()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version":               "0.2.4",
+		"version":               "0.2.5",
 		"accounts":                       accounts,
 		"emby_bindings":                  bindings,
 		"qr_clients":                     qrClients,
@@ -329,7 +331,7 @@ func (s *Server) handleLogsDownload(w http.ResponseWriter, _ *http.Request) {
 	mw, err := zw.Create("meta.json")
 	if err == nil {
 		meta, _ := json.Marshal(map[string]any{
-			"version":      "0.2.4",
+			"version":      "0.2.5",
 			"exported_at":  time.Now().UTC().Format(time.RFC3339),
 			"runtime":      "go",
 		})
@@ -401,15 +403,67 @@ func (s *Server) handleRetryUploadJob(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
+func (s *Server) handleRetryAllFailedUploads(w http.ResponseWriter, r *http.Request) {
+	if s.upload == nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"detail": "upload service unavailable"})
+		return
+	}
+	rows, err := s.db.Query(r.Context(),
+		`SELECT id, local_path, remote_root, target_type FROM upload_jobs WHERE hidden_at='' AND state='failed' ORDER BY updated_at ASC`,
+	)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
+		return
+	}
+	type failedRow struct {
+		id         int64
+		localPath  string
+		remoteRoot string
+		targetType string
+	}
+	var items []failedRow
+	for rows.Next() {
+		var it failedRow
+		if rows.Scan(&it.id, &it.localPath, &it.remoteRoot, &it.targetType) == nil {
+			items = append(items, it)
+		}
+	}
+	_ = rows.Close()
+	accepted, skipped, failed := 0, 0, 0
+	for _, it := range items {
+		rule, ok := s.upload.FindRuleForJob(it.localPath, it.remoteRoot, it.targetType)
+		if !ok {
+			skipped++
+			continue
+		}
+		if s.upload.IsInFlight(it.localPath) {
+			skipped++
+			continue
+		}
+		if s.upload.EnqueueJob(rule, it.localPath) {
+			accepted++
+		} else {
+			failed++
+		}
+	}
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"ok":       true,
+		"total":    len(items),
+		"accepted": accepted,
+		"skipped":  skipped,
+		"failed":   failed,
+	})
+}
+
 func (s *Server) handleDeleteUploadJob(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "invalid job id"})
 		return
 	}
-	var state, localPath string
-	err = s.db.QueryRow(r.Context(), `SELECT state, local_path FROM upload_jobs WHERE id=?`, id).Scan(&state, &localPath)
-	if errors.Is(err, sql.ErrNoRows) {
+	var state, localPath, hiddenAt string
+	err = s.db.QueryRow(r.Context(), `SELECT state, local_path, hidden_at FROM upload_jobs WHERE id=?`, id).Scan(&state, &localPath, &hiddenAt)
+	if errors.Is(err, sql.ErrNoRows) || hiddenAt != "" {
 		writeJSON(w, http.StatusNotFound, map[string]any{"detail": "upload job not found"})
 		return
 	}
@@ -425,7 +479,9 @@ func (s *Server) handleDeleteUploadJob(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusConflict, map[string]any{"detail": "进行中的任务暂不支持删除"})
 		return
 	}
-	res, err := s.db.Exec(r.Context(), `DELETE FROM upload_jobs WHERE id=? AND state IN ('failed','completed','skipped')`, id)
+	// Soft-hide instead of deleting so deduplication state stays intact for unchanged local files.
+	now := database.UTCNow()
+	res, err := s.db.Exec(r.Context(), `UPDATE upload_jobs SET hidden_at=? WHERE id=? AND hidden_at='' AND state IN ('failed','completed','skipped')`, now, id)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
 		return
@@ -450,21 +506,22 @@ func (s *Server) handleClearUploadJobs(w http.ResponseWriter, r *http.Request) {
 	if scope == "" {
 		scope = "failed"
 	}
+	now := database.UTCNow()
 	var query string
 	switch scope {
 	case "failed":
-		query = `DELETE FROM upload_jobs WHERE state='failed'`
+		query = `UPDATE upload_jobs SET hidden_at=? WHERE hidden_at='' AND state='failed'`
 	case "completed":
-		query = `DELETE FROM upload_jobs WHERE state='completed'`
+		query = `UPDATE upload_jobs SET hidden_at=? WHERE hidden_at='' AND state='completed'`
 	case "skipped":
-		query = `DELETE FROM upload_jobs WHERE state='skipped'`
+		query = `UPDATE upload_jobs SET hidden_at=? WHERE hidden_at='' AND state='skipped'`
 	case "all":
-		query = `DELETE FROM upload_jobs WHERE state IN ('failed','completed','skipped')`
+		query = `UPDATE upload_jobs SET hidden_at=? WHERE hidden_at='' AND state IN ('failed','completed','skipped')`
 	default:
 		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "invalid scope"})
 		return
 	}
-	res, err := s.db.Exec(r.Context(), query)
+	res, err := s.db.Exec(r.Context(), query, now)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
 		return

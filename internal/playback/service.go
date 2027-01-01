@@ -344,9 +344,14 @@ func (s *Service) DecideDelivery(ctx context.Context, pickCode, filePath string,
 	return Delivery{}, &PlaybackError{StatusCode: 502, Message: fmt.Sprintf("115 直链获取失败: %v", lastErr)}
 }
 
-// RecoverDelivery invalidates a rejected sub-account transfer or main-account copy and re-resolves.
+// RecoverDelivery first tries refreshing the direct link for the existing copy/transfer.
+// Only if that fails (or the refreshed URL matches the rejected one) does it mark the old copy
+// for deferred cleanup and re-resolve a fresh target.
 func (s *Service) RecoverDelivery(ctx context.Context, prev Delivery) (Delivery, error) {
 	if prev.Target.IsSub || prev.Target.IsCopy {
+		if refreshed, rerr := s.DecideDelivery(ctx, prev.PickCode, prev.FilePath, prev.Context, true, false); rerr == nil && refreshed.Link.URL != "" && refreshed.Link.URL != prev.Link.URL {
+			return refreshed, nil
+		}
 		if source, err := s.lookupMediaSource(ctx, prev.PickCode); err == nil && source != nil {
 			_ = s.invalidateTransfer(ctx, *source, prev.Target)
 		}
@@ -449,7 +454,7 @@ func (s *Service) ensureMainCopy(ctx context.Context, source mediaSource, identi
 SELECT target_file_id, target_pick_code, target_folder_path,
        source_pick_code, source_name, source_size, source_sha1
 FROM main_playback_copies
-WHERE source_account_id=? AND source_file_id=? AND playback_identity=?`,
+WHERE source_account_id=? AND source_file_id=? AND playback_identity=? AND cleanup_pending=0`,
 		source.AccountID, source.FileID, identity,
 	).Scan(&cachedFileID, &cachedPick, &cachedFolder, &cSrcPick, &cSrcName, &cSrcSize, &cSrcSHA1)
 	if err == nil &&
@@ -607,9 +612,22 @@ ON CONFLICT(source_account_id, source_file_id, target_account_id) DO UPDATE SET
 
 func (s *Service) invalidateTransfer(ctx context.Context, source mediaSource, target playbackTarget) error {
 	if target.IsCopy {
-		_, err := s.db.Exec(ctx,
-			`DELETE FROM main_playback_copies WHERE source_account_id=? AND source_file_id=? AND playback_identity=?`,
+		// Preserve target_file_id for background cleanup instead of hard-deleting it before remote removal succeeds.
+		var targetFileID string
+		err := s.db.QueryRow(ctx,
+			`SELECT target_file_id FROM main_playback_copies WHERE source_account_id=? AND source_file_id=? AND playback_identity=? AND cleanup_pending=0`,
 			source.AccountID, source.FileID, target.PlaybackIdentity,
+		).Scan(&targetFileID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		parkedIdentity := target.PlaybackIdentity + "#cleanup#" + targetFileID
+		_, err = s.db.Exec(ctx,
+			`UPDATE main_playback_copies SET playback_identity=?, cleanup_pending=1, updated_at=? WHERE source_account_id=? AND source_file_id=? AND playback_identity=? AND target_file_id=?`,
+			parkedIdentity, database.UTCNow(), source.AccountID, source.FileID, target.PlaybackIdentity, targetFileID,
 		)
 		return err
 	}
@@ -863,7 +881,7 @@ FROM playback_records ORDER BY last_played_at DESC, id DESC LIMIT ?`, limit)
 		return nil, err
 	}
 	defer rows.Close()
-	var out []PlaybackRecord
+	out := make([]PlaybackRecord, 0)
 	for rows.Next() {
 		var r PlaybackRecord
 		if err := rows.Scan(&r.ID, &r.PickCode, &r.FilePath, &r.Client, &r.Mode, &r.Status, &r.ResolveMS, &r.ReuseCount, &r.CreatedAt, &r.LastPlayedAt); err != nil {
@@ -906,22 +924,24 @@ func (s *Service) CleanupExpiredCopies(ctx context.Context) error {
 	var due []copyRow
 	rows, err := s.db.Query(ctx, `
 SELECT c.source_account_id, c.source_file_id, c.playback_identity, c.target_file_id, c.target_folder_path,
-       a.cookie_path, a.auth_mode, (a.access_token<>'' OR a.refresh_token<>'')
+       c.cleanup_pending, a.cookie_path, a.auth_mode, (a.access_token<>'' OR a.refresh_token<>'')
 FROM main_playback_copies c JOIN accounts a ON a.id=c.source_account_id
-WHERE a.role='main' AND c.updated_at<=? ORDER BY c.updated_at`, cutoff)
+WHERE a.role='main' AND (c.cleanup_pending=1 OR c.updated_at<=?) ORDER BY c.updated_at`, cutoff)
 	if err != nil {
 		return err
 	}
 	for rows.Next() {
 		var r copyRow
 		var cookiePath, authMode string
-		var hasOpen int
-		if err := rows.Scan(&r.accountID, &r.fileID, &r.identity, &r.targetID, &r.targetFolder, &cookiePath, &authMode, &hasOpen); err != nil {
+		var hasOpen, cleanupPending int
+		if err := rows.Scan(&r.accountID, &r.fileID, &r.identity, &r.targetID, &r.targetFolder, &cleanupPending, &cookiePath, &authMode, &hasOpen); err != nil {
 			_ = rows.Close()
 			return err
 		}
-		if _, active := activeIdentities[r.identity]; active {
-			continue
+		if cleanupPending == 0 {
+			if _, active := activeIdentities[r.identity]; active {
+				continue
+			}
 		}
 		r.ref = s.accountRef(r.accountID, authMode, cookiePath, hasOpen != 0, pan115.OpFile)
 		due = append(due, r)
@@ -931,16 +951,19 @@ WHERE a.role='main' AND c.updated_at<=? ORDER BY c.updated_at`, cutoff)
 		release := s.acquireTransferLock(fmt.Sprintf("copy:%d:%s:%s", r.accountID, r.fileID, r.identity))
 		// Re-check expiration under the lock so concurrent ensureMainCopy renewals are never deleted.
 		var curUpdated string
+		var curPending int
 		if err := s.db.QueryRow(ctx,
-			`SELECT updated_at FROM main_playback_copies WHERE source_account_id=? AND source_file_id=? AND playback_identity=? AND target_file_id=?`,
+			`SELECT updated_at, cleanup_pending FROM main_playback_copies WHERE source_account_id=? AND source_file_id=? AND playback_identity=? AND target_file_id=?`,
 			r.accountID, r.fileID, r.identity, r.targetID,
-		).Scan(&curUpdated); err != nil || curUpdated > cutoff {
+		).Scan(&curUpdated, &curPending); err != nil || (curPending == 0 && curUpdated > cutoff) {
 			release()
 			continue
 		}
-		if _, active := s.activeCopyIdentities(retention)[r.identity]; active {
-			release()
-			continue
+		if curPending == 0 {
+			if _, active := s.activeCopyIdentities(retention)[r.identity]; active {
+				release()
+				continue
+			}
 		}
 		cli := s.clientFactory(r.ref)
 		if r.targetID != "" {
