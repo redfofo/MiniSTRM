@@ -1,6 +1,7 @@
 import { lazy } from 'react';
 import { createBrowserRouter, Navigate } from 'react-router';
 import { AppShell } from './components/AppShell';
+import { RouteErrorFallback } from './components/RouteErrorFallback';
 
 const OverviewView = lazy(() => import('./views/OverviewView'));
 const RulesView = lazy(() => import('./views/RulesView'));
@@ -23,6 +24,7 @@ export const router = createBrowserRouter([
   {
     path: '/',
     element: <AppShell />,
+    errorElement: <RouteErrorFallback />,
     children: [
       { id: 'overview', index: true, element: <OverviewView />, handle: { title: '运行概览' } satisfies RouteHandle },
       { id: 'rules', path: 'rules', element: <RulesView />, handle: { title: '任务管理' } satisfies RouteHandle },

@@ -64,6 +64,9 @@ type Server struct {
 	pan115Endpoints pan115.Endpoints
 	healthMu        sync.Mutex
 	healthCache     map[int64]accountHealthCacheEntry
+	embyStatusMu     sync.Mutex
+	embyStatusCache  embyStatusCacheEntry
+	embyStatusFlight map[string]*embyStatusCall
 	streamHTTP      *http.Client
 	embyProxy      *httputil.ReverseProxy
 	onEmbyUpstream func(string) error
@@ -268,7 +271,17 @@ func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	st := s.auth.Status(r.Context(), sessionCookieValue(r))
-	if !st.Authenticated && s.auth.NeedsPasswordChange(r.Context()) && auth.HasInitialPasswordFile(s.cfg.ConfigDir) {
+	if st.Authenticated {
+		// Refresh browser persistent cookie lifetime on active visits until logout or password change.
+		http.SetCookie(w, &http.Cookie{
+			Name:     auth.SessionCookieName,
+			Value:    sessionCookieValue(r),
+			Path:     auth.SessionCookiePath,
+			HttpOnly: true,
+			SameSite: http.SameSiteLaxMode,
+			MaxAge:   int(auth.SessionCookieMaxAge.Seconds()),
+		})
+	} else if s.auth.NeedsPasswordChange(r.Context()) && auth.HasInitialPasswordFile(s.configSnapshot().ConfigDir) {
 		st.InitialPasswordHint = true
 	}
 	writeJSON(w, http.StatusOK, st)
@@ -287,7 +300,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "invalid json"})
 		return
 	}
-	pctx := playback.BuildContext(r, s.cfg.TrustedProxyIPs, "")
+	pctx := playback.BuildContext(r, s.configSnapshot().TrustedProxyIPs, "")
 	tok, st, err := s.auth.Login(r.Context(), body.Username, body.Password, pctx.Identity.ClientIP)
 	if err != nil {
 		if errors.Is(err, auth.ErrRateLimited) {
@@ -307,7 +320,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		Path:     auth.SessionCookiePath,
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		MaxAge:   int(auth.SessionTTL.Seconds()),
+		MaxAge:   int(auth.SessionCookieMaxAge.Seconds()),
 	})
 	writeJSON(w, http.StatusOK, st)
 }
@@ -835,6 +848,9 @@ VALUES(?,?,?,?,?,1,?,?,?,?)`,
 					if s.playback != nil {
 						s.playback.ClearDirectLinkCache()
 					}
+					if s.upload != nil {
+						s.upload.ClearFolderCache()
+					}
 					writeJSON(w, http.StatusOK, map[string]any{"id": existingID, "name": body.Name, "role": body.Role, "updated": true, "switched": true})
 					return
 				}
@@ -1078,7 +1094,8 @@ VALUES(?,?,?,?,?,1,'cookie',?,?,?)`,
 	if existingUID == "" {
 		existingUID = pan115.ExtractUIDFromCookie(existingCookie)
 	}
-	if hasOpen != 0 && (existingUID == "" || newUID == "" || existingUID != newUID) {
+	if (hasOpen != 0 && (existingUID == "" || newUID == "" || existingUID != newUID)) ||
+		(existingUID != "" && newUID != "" && existingUID != newUID) {
 		return 0, "", false, errAccountUIDMismatch
 	}
 	nextMode := pan115.StrategyCookie

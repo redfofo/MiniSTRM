@@ -154,7 +154,7 @@ func TestEnsureRemoteDirSerializesConcurrentWorkers(t *testing.T) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			cids[idx], errs[idx] = svc.ensureRemoteDir(context.Background(), cli, parts)
+			cids[idx], errs[idx] = svc.ensureRemoteDir(context.Background(), 1, cli, parts)
 		}(i)
 	}
 	wg.Wait()

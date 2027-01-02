@@ -269,7 +269,7 @@ func (s *Server) handleSystemStats(w http.ResponseWriter, r *http.Request) {
 		hostPct = float64(hostUsed) / float64(hostTotal) * 100
 	}
 
-	strmDir := s.cfg.STRMDir
+	strmDir := s.configSnapshot().STRMDir
 	if s.lifecycle != nil {
 		_, strmDir, _ = s.lifecycle.RuntimeConfig()
 	}

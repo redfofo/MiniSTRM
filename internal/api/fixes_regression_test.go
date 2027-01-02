@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"ministrm/internal/config"
 	"ministrm/internal/database"
@@ -149,5 +152,90 @@ VALUES(1,'main','web','UID=100_A_1','main','/tmp',1,'cookie_first','tok','ref','
 	_ = db.QueryRow(ctx, `SELECT COUNT(*) FROM pan115_dir_cache WHERE account_id=1`).Scan(&caches)
 	if cursors != 0 || caches != 0 {
 		t.Fatalf("expected cursors and dir_cache cleared after switch, got cursors=%d caches=%d", cursors, caches)
+	}
+}
+
+func TestBootstrapConcurrentSettingsAndQRCookieUIDMismatch(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	db, err := database.Open(filepath.Join(tmp, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Initialize(ctx); err != nil {
+		t.Fatal(err)
+	}
+	now := database.UTCNow()
+	if _, err := db.Exec(ctx, `INSERT INTO accounts(name, client_type, cookie_path, role, temp_folder_path, enabled, auth_mode, pan115_uid, created_at, updated_at) VALUES('main','web','UID=100_A_1; CID=a; SEID=b','main','/tmp',1,'cookie','100',?,?)`, now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	var embyCalls atomic.Int32
+	embySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		embyCalls.Add(1)
+		time.Sleep(120 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"Version":"4.8.0"}`))
+	}))
+	defer embySrv.Close()
+
+	cfg := config.Config{STRMDir: filepath.Join(tmp, "strm"), EmbyUpstream: embySrv.URL, EmbyAPIKey: "k"}
+	lc := lifecycle.NewService(cfg, db)
+	srv, err := NewServer(cfg, db, nil, nil, playback.NewService(cfg, db, nil, nil), syncsvc.NewService(cfg, db, lc, nil, nil), nil, pan115.NewQRLoginManager(nil, ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// #5: Concurrent GET /api/bootstrap and PUT /api/settings must be race-free under -race.
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				w := httptest.NewRecorder()
+				srv.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/bootstrap", nil))
+			}
+		}
+	}()
+	for range 8 {
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/api/settings", bytes.NewBufferString(`{"values":{"clear_emby_api_key":true}}`)))
+	}
+	close(stop)
+	wg.Wait()
+
+	// #4: QR Cookie save on pure-Cookie main account must also reject mismatched UID.
+	_, _, _, qerr := srv.persistCookieQRAccount(httptest.NewRequest(http.MethodGet, "/api/qr", nil), &pan115.QRSession{
+		App:    "web",
+		Role:   "main",
+		Cookie: "UID=200_B_2; CID=x; SEID=y",
+	})
+	if !errors.Is(qerr, errAccountUIDMismatch) {
+		t.Fatalf("expected errAccountUIDMismatch for pure-cookie QR switch, got %v", qerr)
+	}
+
+	// #12: Canceling an Emby status request must not poison the shared cache with available=false.
+	cctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodGet, "/api/emby/status", nil).WithContext(cctx)
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		cancel()
+	}()
+	srv.ServeHTTP(httptest.NewRecorder(), req)
+
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/emby/status", nil))
+	var payload map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode emby status: %v", err)
+	}
+	if payload["available"] != true {
+		t.Fatalf("expected available=true after canceled probe, got %v", payload)
 	}
 }

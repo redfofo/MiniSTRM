@@ -53,7 +53,7 @@ export default function LoginView() {
       <Card
         role="region"
         aria-labelledby="login-title"
-        className="relative w-full gap-0 rounded-2xl border border-border/70 bg-card/85 py-0 shadow-[0_20px_50px_-24px_rgb(0_0_0_/_0.18),0_2px_8px_-2px_rgb(0_0_0_/_0.06)] ring-0 backdrop-blur-xl dark:border-white/10 dark:bg-card/75 dark:shadow-[0_24px_60px_-24px_rgb(0_0_0_/_0.75)]"
+        className="relative w-full gap-0 rounded-2xl border border-border/80 bg-card/95 py-0 shadow-[0_20px_50px_-24px_rgb(0_0_0_/_0.18),0_2px_8px_-2px_rgb(0_0_0_/_0.06)] ring-0 dark:border-white/10 dark:bg-card/95 dark:shadow-[0_24px_60px_-24px_rgb(0_0_0_/_0.75)]"
       >
         <div
           aria-hidden="true"

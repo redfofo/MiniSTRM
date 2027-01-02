@@ -3,7 +3,9 @@ package auth
 import (
 	"context"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 
 	"ministrm/internal/database"
 )
@@ -98,6 +100,60 @@ func TestVerifyPythonPBKDF2HashCompatibility(t *testing.T) {
 	}
 	if VerifyPassword("WrongPassword", pyHash) {
 		t.Fatal("wrong password should not verify")
+	}
+}
+
+func TestPersistentSessionAndConcurrentLogout(t *testing.T) {
+	ctx := context.Background()
+	db, err := database.Open(filepath.Join(t.TempDir(), "ministrm.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Initialize(ctx); err != nil {
+		t.Fatal(err)
+	}
+	mgr := NewManager(db)
+	pw, err := mgr.Initialize(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, _, err := mgr.Login(ctx, AdminUsername, pw, "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var expiresAt float64
+	if err := db.QueryRow(ctx, `SELECT expires_at FROM auth_sessions WHERE token_hash=?`, sessionTokenHash(tok)).Scan(&expiresAt); err != nil {
+		t.Fatal(err)
+	}
+	if expiresAt < float64(time.Now().Add(365*24*time.Hour).Unix()) {
+		t.Fatalf("expected persistent session expiry far in future, got %f", expiresAt)
+	}
+
+	// Concurrent Authenticate during Logout must never resurrect the deleted session.
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_ = mgr.Authenticate(ctx, tok)
+				}
+			}
+		}()
+	}
+	if err := mgr.Logout(ctx, tok); err != nil {
+		t.Fatal(err)
+	}
+	close(stop)
+	wg.Wait()
+	if mgr.Authenticate(ctx, tok) {
+		t.Fatal("expected logged-out session to stay invalid after concurrent Authenticate calls")
 	}
 }
 

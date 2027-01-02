@@ -19,6 +19,7 @@ import (
 	"ministrm/internal/config"
 	"ministrm/internal/database"
 	"ministrm/internal/emby"
+	"ministrm/internal/httpmw"
 	"ministrm/internal/lifecycle"
 	"ministrm/internal/notify"
 	"ministrm/internal/observability"
@@ -413,7 +414,7 @@ func main() {
 
 	mainHTTP := &http.Server{
 		Addr:    fmt.Sprintf("%s:%d", cfg.Host, cfg.Port),
-		Handler: apiSrv,
+		Handler: httpmw.AccessLog(logger, httpmw.Gzip(apiSrv)),
 	}
 	go func() {
 		logger.Info("MiniSTRM Go 主服务已启动", "addr", mainHTTP.Addr)

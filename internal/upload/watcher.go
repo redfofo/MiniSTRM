@@ -132,6 +132,7 @@ type Service struct {
 	dirtyLocal           map[string]config.WatchRule
 	active               map[string]*activeUploadState
 	folderCache          map[string]string
+	folderCacheAccountID int64
 	cd2FolderCache       map[string]struct{}
 	cd2APIURL            string
 	cd2APIToken          string
@@ -777,6 +778,62 @@ func (s *Service) FindRuleForTarget(remoteRoot, targetType string) (config.Watch
 	return config.WatchRule{}, false
 }
 
+// ClearFolderCache clears cached remote 115 folder IDs (e.g. after switching main account).
+func (s *Service) ClearFolderCache() {
+	s.mu.Lock()
+	clear(s.folderCache)
+	s.folderCacheAccountID = 0
+	s.mu.Unlock()
+}
+
+func dbRowMatchesFile(prevSize, prevMTime, prevMTimeNS, prevCTimeNS, prevDev, prevIno int64, cur fileIdentity) bool {
+	if prevSize != cur.size || prevMTime != cur.mtime {
+		return false
+	}
+	if prevMTimeNS != 0 && cur.mtimeNS != 0 && prevMTimeNS != cur.mtimeNS {
+		return false
+	}
+	if prevCTimeNS != 0 && cur.hasTime && prevCTimeNS != cur.ctimeNS {
+		return false
+	}
+	if prevDev != 0 && prevIno != 0 && cur.hasID {
+		if uint64(prevDev) != cur.dev || uint64(prevIno) != cur.ino {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Service) FindRuleByID(ruleID int64, localPath, remoteRoot, targetType string) (config.WatchRule, bool) {
+	norm := config.NormalizeCloudPath(remoteRoot)
+	wantType := config.NormalizeUploadTargetType(targetType)
+	absLocal, localErr := filepath.Abs(localPath)
+	if localErr != nil {
+		return config.WatchRule{}, false
+	}
+	for _, r := range s.activeRules() {
+		if r.ID != ruleID {
+			continue
+		}
+		if config.NormalizeCloudPath(r.RemotePath) != norm || config.NormalizeUploadTargetType(r.TargetType) != wantType {
+			return config.WatchRule{}, false
+		}
+		absRoot, err := filepath.Abs(r.LocalDir)
+		if err != nil {
+			return config.WatchRule{}, false
+		}
+		rel, err := filepath.Rel(absRoot, absLocal)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return config.WatchRule{}, false
+		}
+		if !shouldInclude(r, localPath) {
+			return config.WatchRule{}, false
+		}
+		return r, true
+	}
+	return config.WatchRule{}, false
+}
+
 // FindRuleForJob locates the active watch rule for a job whose LocalDir contains localPath.
 func (s *Service) FindRuleForJob(localPath, remoteRoot, targetType string) (config.WatchRule, bool) {
 	norm := config.NormalizeCloudPath(remoteRoot)
@@ -791,6 +848,9 @@ func (s *Service) FindRuleForJob(localPath, remoteRoot, targetType string) (conf
 		}
 		if absRoot, err := filepath.Abs(r.LocalDir); err == nil {
 			if rel, err := filepath.Rel(absRoot, absLocal); err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				if !shouldInclude(r, localPath) {
+					continue
+				}
 				return r, true
 			}
 		}
@@ -882,21 +942,6 @@ func (s *Service) processFile(ctx context.Context, rule config.WatchRule, localP
 		}
 		rule = current
 	}
-	stagedPath, origID, info, cleanupStage := stageLocalSnapshot(rule.LocalDir, localPath)
-	if info == nil {
-		var serr error
-		info, serr = os.Stat(localPath)
-		if serr != nil {
-			cleanupStage()
-			return pan115.UploadResult{}, serr
-		}
-		origID = captureFileIdentity(info)
-	}
-	defer cleanupStage()
-	uploadReadPath := localPath
-	if stagedPath != "" {
-		uploadReadPath = stagedPath
-	}
 	rel, err := filepath.Rel(rule.LocalDir, localPath)
 	if err != nil {
 		return pan115.UploadResult{}, err
@@ -916,24 +961,52 @@ func (s *Service) processFile(ctx context.Context, rule config.WatchRule, localP
 	}
 	defer s.releaseInFlight(flightKey, localPath)
 
+	stagedPath, preLinkID, origID, info, cleanupStage := stageLocalSnapshot(rule.LocalDir, localPath)
+	if info == nil {
+		var serr error
+		info, serr = os.Stat(localPath)
+		if serr != nil {
+			cleanupStage()
+			return pan115.UploadResult{}, serr
+		}
+		preLinkID = captureFileIdentity(info)
+		origID = preLinkID
+	}
+	defer func() {
+		afterID, unchanged := cleanupStage()
+		if stagedPath != "" && unchanged {
+			// Refresh ctime_ns after removing our hardlink (unlink decrements st_nlink and updates st_ctime).
+			_, _ = s.db.Exec(context.Background(),
+				`UPDATE upload_jobs SET ctime_ns=? WHERE local_path=? AND remote_path=? AND state IN ('pending','failed','skipped','completed') AND source_dev=? AND source_ino=? AND size=? AND mtime_ns=?`,
+				afterID.ctimeNS, localPath, remotePath, int64(afterID.dev), int64(afterID.ino), afterID.size, afterID.mtimeNS,
+			)
+		}
+	}()
+	uploadReadPath := localPath
+	if stagedPath != "" {
+		uploadReadPath = stagedPath
+	}
+
 	if config.NormalizeUploadTargetType(rule.TargetType) == "cd2" {
-		return s.processFileCD2(ctx, rule, localPath, uploadReadPath, origID, remoteRoot, remotePath, info)
+		return s.processFileCD2(ctx, rule, localPath, uploadReadPath, preLinkID, origID, remoteRoot, remotePath, info)
 	}
 
 	// Inspect prior job state (completed, skipped, delayed pending, cached SHA1, resume state).
 	var prevState, prevTarget, prevSHA1, prevNextCheckAt, prevLocalSTRM string
-	var prevSize, prevMTime int64
+	var prevSize, prevMTime, prevMTimeNS, prevCTimeNS, prevDev, prevIno int64
 	var prevRapidChecks int
 	err = s.db.QueryRow(ctx,
-		`SELECT state, target_type, size, mtime, sha1, rapid_checks, next_check_at, local_strm_path FROM upload_jobs WHERE local_path=? AND remote_path=?`,
+		`SELECT state, target_type, size, mtime, mtime_ns, ctime_ns, source_dev, source_ino, sha1, rapid_checks, next_check_at, local_strm_path FROM upload_jobs WHERE local_path=? AND remote_path=?`,
 		localPath, remotePath,
-	).Scan(&prevState, &prevTarget, &prevSize, &prevMTime, &prevSHA1, &prevRapidChecks, &prevNextCheckAt, &prevLocalSTRM)
+	).Scan(&prevState, &prevTarget, &prevSize, &prevMTime, &prevMTimeNS, &prevCTimeNS, &prevDev, &prevIno, &prevSHA1, &prevRapidChecks, &prevNextCheckAt, &prevLocalSTRM)
 	hasPrev := err == nil
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return pan115.UploadResult{}, err
 	}
 	sameTarget := hasPrev && config.NormalizeUploadTargetType(prevTarget) == "115"
-	sameFile := sameTarget && prevSize == info.Size() && prevMTime == info.ModTime().Unix()
+	sameFile := sameTarget && dbRowMatchesFile(prevSize, prevMTime, prevMTimeNS, prevCTimeNS, prevDev, prevIno, preLinkID)
+	// Do not reuse a cached SHA1 from legacy rows that lack high-precision mtime_ns metadata.
+	hasTrustedVersion := sameFile && prevMTimeNS != 0
 	if sameFile && prevState == "completed" {
 		return pan115.UploadResult{Name: filepath.Base(localPath), Size: info.Size()}, nil
 	}
@@ -945,6 +1018,8 @@ func (s *Service) processFile(ctx context.Context, rule config.WatchRule, localP
 		prevRapidChecks = 0
 		prevNextCheckAt = ""
 		prevLocalSTRM = ""
+	} else if !hasTrustedVersion {
+		prevSHA1 = ""
 	}
 	if !forceUploadNow && sameFile && prevState == "pending" && prevNextCheckAt != "" {
 		if nextAt, perr := parseTimestamp(prevNextCheckAt); perr == nil && time.Now().Before(nextAt) {
@@ -969,14 +1044,20 @@ func (s *Service) processFile(ctx context.Context, rule config.WatchRule, localP
 	}
 	now := database.UTCNow()
 	_, err = s.db.Exec(ctx, `
-INSERT INTO upload_jobs(account_id, target_type, local_path, remote_root, remote_path, size, mtime, state, attempt, rule_id, rule_version, source_dev, source_ino, staged_path, rapid_checks, delay_max_checks, next_check_at, local_strm_path, created_at, updated_at)
-VALUES(?,?,?,?,?,?,?,'uploading',1,?,?,?,?,?,?,?,?,?,?,?)
+INSERT INTO upload_jobs(account_id, target_type, local_path, remote_root, remote_path, size, mtime, mtime_ns, ctime_ns, sha1, state, attempt, rule_id, rule_version, source_dev, source_ino, staged_path, rapid_checks, delay_max_checks, next_check_at, local_strm_path, created_at, updated_at)
+VALUES(?,?,?,?,?,?,?,?,?,?,'uploading',1,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(local_path, remote_path) DO UPDATE SET
     account_id=excluded.account_id,
     target_type='115',
     size=excluded.size,
     mtime=excluded.mtime,
-    sha1=CASE WHEN upload_jobs.size=excluded.size AND upload_jobs.mtime=excluded.mtime THEN upload_jobs.sha1 ELSE '' END,
+    mtime_ns=excluded.mtime_ns,
+    ctime_ns=excluded.ctime_ns,
+    sha1=excluded.sha1,
+    oss_upload_id=CASE WHEN ?=1 THEN upload_jobs.oss_upload_id ELSE '' END,
+    oss_bucket=CASE WHEN ?=1 THEN upload_jobs.oss_bucket ELSE '' END,
+    oss_object=CASE WHEN ?=1 THEN upload_jobs.oss_object ELSE '' END,
+    oss_chunk_size=CASE WHEN ?=1 THEN upload_jobs.oss_chunk_size ELSE 0 END,
     state='uploading',
     upload_mode='',
     completed_at='',
@@ -993,9 +1074,10 @@ ON CONFLICT(local_path, remote_path) DO UPDATE SET
     local_strm_path=excluded.local_strm_path,
     last_error='',
     updated_at=excluded.updated_at`,
-		accountID, "115", localPath, remoteRoot, remotePath, info.Size(), info.ModTime().Unix(),
+		accountID, "115", localPath, remoteRoot, remotePath, info.Size(), info.ModTime().Unix(), origID.mtimeNS, origID.ctimeNS, prevSHA1,
 		rule.ID, rule.ConfigVersion, int64(origID.dev), int64(origID.ino), stagedPath,
 		prevRapidChecks, maxChecks, "", prevLocalSTRM, now, now,
+		boolToInt(sameFile), boolToInt(sameFile), boolToInt(sameFile), boolToInt(sameFile),
 	)
 	if err != nil {
 		return pan115.UploadResult{}, err
@@ -1006,7 +1088,7 @@ ON CONFLICT(local_path, remote_path) DO UPDATE SET
 	if len(remoteDirParts) == 1 && remoteDirParts[0] == "" {
 		remoteDirParts = nil
 	}
-	parentID, err := s.ensureRemoteDir(ctx, client, remoteDirParts)
+	parentID, err := s.ensureRemoteDir(ctx, accountID, client, remoteDirParts)
 	if err != nil {
 		s.notifyUploadFailure(ctx, accountID, rule, localPath, remotePath, err)
 		s.markFailed(ctx, localPath, remotePath, err)
@@ -1022,6 +1104,9 @@ ON CONFLICT(local_path, remote_path) DO UPDATE SET
 	).Scan(&jobID, &prevUploadID, &prevBucket, &prevObject, &prevChunkSize)
 	if err != nil {
 		return pan115.UploadResult{}, err
+	}
+	if !sameFile {
+		_, _ = s.db.Exec(ctx, `DELETE FROM upload_parts WHERE job_id=?`, jobID)
 	}
 	var resume *pan115.UploadResumeState
 	currentChunkSize := s.cfg.UploadChunkSize
@@ -1464,7 +1549,7 @@ WHERE id=?`,
 		}
 	}
 	if allowDelete {
-		removed, changed, rerr := removeOriginalIfUnchanged(localPath, origID)
+		removed, changed, rerr := removeOriginalIfUnchanged(localPath, origID, rule.LocalDir)
 		if changed {
 			s.logger.Warn("上传期间本地文件已被替换或修改，已保留新文件并重新排队", "path", localPath)
 			if curInfo, serr := os.Stat(localPath); serr == nil && !curInfo.IsDir() {
@@ -1496,15 +1581,15 @@ WHERE id=?`,
 	return res, nil
 }
 
-func (s *Service) processFileCD2(ctx context.Context, rule config.WatchRule, localPath, uploadReadPath string, origID fileIdentity, remoteRoot, remotePath string, info fs.FileInfo) (pan115.UploadResult, error) {
+func (s *Service) processFileCD2(ctx context.Context, rule config.WatchRule, localPath, uploadReadPath string, preLinkID, origID fileIdentity, remoteRoot, remotePath string, info fs.FileInfo) (pan115.UploadResult, error) {
 	var prevState, prevTarget string
-	var prevSize, prevMTime int64
+	var prevSize, prevMTime, prevMTimeNS, prevCTimeNS, prevDev, prevIno int64
 	err := s.db.QueryRow(ctx,
-		`SELECT state, target_type, size, mtime FROM upload_jobs WHERE local_path=? AND remote_path=?`,
+		`SELECT state, target_type, size, mtime, mtime_ns, ctime_ns, source_dev, source_ino FROM upload_jobs WHERE local_path=? AND remote_path=?`,
 		localPath, remotePath,
-	).Scan(&prevState, &prevTarget, &prevSize, &prevMTime)
+	).Scan(&prevState, &prevTarget, &prevSize, &prevMTime, &prevMTimeNS, &prevCTimeNS, &prevDev, &prevIno)
 	if err == nil && prevState == "completed" && config.NormalizeUploadTargetType(prevTarget) == "cd2" &&
-		prevSize == info.Size() && prevMTime == info.ModTime().Unix() {
+		dbRowMatchesFile(prevSize, prevMTime, prevMTimeNS, prevCTimeNS, prevDev, prevIno, preLinkID) {
 		return pan115.UploadResult{Name: filepath.Base(localPath), Size: info.Size()}, nil
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -1513,13 +1598,15 @@ func (s *Service) processFileCD2(ctx context.Context, rule config.WatchRule, loc
 
 	now := database.UTCNow()
 	_, err = s.db.Exec(ctx, `
-INSERT INTO upload_jobs(account_id, target_type, local_path, remote_root, remote_path, size, mtime, state, attempt, rule_id, rule_version, source_dev, source_ino, created_at, updated_at)
-VALUES(0,'cd2',?,?,?,?,?,'uploading',1,?,?,?,?,?,?)
+INSERT INTO upload_jobs(account_id, target_type, local_path, remote_root, remote_path, size, mtime, mtime_ns, ctime_ns, state, attempt, rule_id, rule_version, source_dev, source_ino, created_at, updated_at)
+VALUES(0,'cd2',?,?,?,?,?,?,?,'uploading',1,?,?,?,?,?,?)
 ON CONFLICT(local_path, remote_path) DO UPDATE SET
     account_id=0,
     target_type='cd2',
     size=excluded.size,
     mtime=excluded.mtime,
+    mtime_ns=excluded.mtime_ns,
+    ctime_ns=excluded.ctime_ns,
     state='uploading',
     upload_mode='',
     completed_at='',
@@ -1535,7 +1622,7 @@ ON CONFLICT(local_path, remote_path) DO UPDATE SET
     oss_chunk_size=0,
     last_error='',
     updated_at=excluded.updated_at`,
-		localPath, remoteRoot, remotePath, info.Size(), info.ModTime().Unix(),
+		localPath, remoteRoot, remotePath, info.Size(), info.ModTime().Unix(), origID.mtimeNS, origID.ctimeNS,
 		rule.ID, rule.ConfigVersion, int64(origID.dev), int64(origID.ino), now, now,
 	)
 	if err != nil {
@@ -1625,7 +1712,7 @@ WHERE id=?`,
 		}
 	}
 	if allowDelete {
-		removed, changed, rerr := removeOriginalIfUnchanged(localPath, origID)
+		removed, changed, rerr := removeOriginalIfUnchanged(localPath, origID, rule.LocalDir)
 		if changed {
 			s.logger.Warn("CD2 上传期间本地文件已被替换或修改，已保留新文件并重新排队", "path", localPath)
 			if curInfo, serr := os.Stat(localPath); serr == nil && !curInfo.IsDir() {
@@ -1967,7 +2054,7 @@ func (s *Service) shouldSkipAutoEnqueue(ctx context.Context, cand pendingCandida
 
 func (s *Service) enqueueDueDelayed(ctx context.Context) {
 	rows, err := s.db.Query(ctx, `
-SELECT id, local_path, remote_root, target_type, next_check_at, rapid_checks, delay_max_checks
+SELECT id, rule_id, local_path, remote_root, target_type, next_check_at, rapid_checks, delay_max_checks
 FROM upload_jobs
 WHERE state='pending' AND next_check_at<>'' AND target_type='115'`)
 	if err != nil {
@@ -1975,6 +2062,7 @@ WHERE state='pending' AND next_check_at<>'' AND target_type='115'`)
 	}
 	type dueRow struct {
 		id             int64
+		ruleID         int64
 		localPath      string
 		remoteRoot     string
 		targetType     string
@@ -1986,7 +2074,7 @@ WHERE state='pending' AND next_check_at<>'' AND target_type='115'`)
 	now := time.Now()
 	for rows.Next() {
 		var r dueRow
-		if err := rows.Scan(&r.id, &r.localPath, &r.remoteRoot, &r.targetType, &r.nextRaw, &r.rapidChecks, &r.delayMaxChecks); err != nil {
+		if err := rows.Scan(&r.id, &r.ruleID, &r.localPath, &r.remoteRoot, &r.targetType, &r.nextRaw, &r.rapidChecks, &r.delayMaxChecks); err != nil {
 			continue
 		}
 		nextAt, perr := parseTimestamp(r.nextRaw)
@@ -2004,8 +2092,18 @@ WHERE state='pending' AND next_check_at<>'' AND target_type='115'`)
 			)
 			continue
 		}
-		rule, ok := s.FindRuleForJob(r.localPath, r.remoteRoot, r.targetType)
+		var rule config.WatchRule
+		var ok bool
+		if r.ruleID > 0 {
+			rule, ok = s.FindRuleByID(r.ruleID, r.localPath, r.remoteRoot, r.targetType)
+		} else {
+			rule, ok = s.FindRuleForJob(r.localPath, r.remoteRoot, r.targetType)
+		}
 		if !ok {
+			_, _ = s.db.Exec(ctx,
+				`UPDATE upload_jobs SET state='skipped', next_check_at='', last_error=?, updated_at=? WHERE id=?`,
+				"关联的监控规则已删除、目标变更或文件不再匹配当前过滤规则，已停止延迟检测", database.UTCNow(), r.id,
+			)
 			continue
 		}
 		routeToUpload := r.delayMaxChecks <= 0 || r.rapidChecks >= r.delayMaxChecks
@@ -2140,24 +2238,24 @@ func (s *Service) revalidateRule(orig config.WatchRule, localPath string) (confi
 		if r.ID != orig.ID {
 			continue
 		}
-		if orig.ConfigVersion > 0 && r.ConfigVersion != orig.ConfigVersion {
-			// Rule changed since candidate was queued; ensure path still matches before proceeding.
-			if !shouldInclude(r, localPath) {
-				return config.WatchRule{}, false
-			}
-			absLocal, err := filepath.Abs(localPath)
-			if err != nil {
-				return config.WatchRule{}, false
-			}
-			absRoot, err := filepath.Abs(r.LocalDir)
-			if err != nil {
-				return config.WatchRule{}, false
-			}
-			rel, err := filepath.Rel(absRoot, absLocal)
-			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				return config.WatchRule{}, false
-			}
-			return r, true
+		if config.NormalizeUploadTargetType(orig.TargetType) != "" &&
+			config.NormalizeUploadTargetType(r.TargetType) != config.NormalizeUploadTargetType(orig.TargetType) {
+			return config.WatchRule{}, false
+		}
+		if !shouldInclude(r, localPath) {
+			return config.WatchRule{}, false
+		}
+		absLocal, err := filepath.Abs(localPath)
+		if err != nil {
+			return config.WatchRule{}, false
+		}
+		absRoot, err := filepath.Abs(r.LocalDir)
+		if err != nil {
+			return config.WatchRule{}, false
+		}
+		rel, err := filepath.Rel(absRoot, absLocal)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return config.WatchRule{}, false
 		}
 		return r, true
 	}
@@ -2224,13 +2322,24 @@ func shouldInclude(rule config.WatchRule, path string) bool {
 	return false
 }
 
-func (s *Service) ensureRemoteDir(ctx context.Context, client *pan115.Client, parts []string) (string, error) {
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func (s *Service) ensureRemoteDir(ctx context.Context, accountID int64, client *pan115.Client, parts []string) (string, error) {
 	if len(parts) == 0 {
 		return "0", nil
 	}
 	s.folderMu.Lock()
 	defer s.folderMu.Unlock()
 	s.mu.Lock()
+	if s.folderCacheAccountID != accountID {
+		clear(s.folderCache)
+		s.folderCacheAccountID = accountID
+	}
 	cacheCopy := make(map[string]string, len(s.folderCache))
 	for k, v := range s.folderCache {
 		cacheCopy[k] = v
@@ -2241,8 +2350,10 @@ func (s *Service) ensureRemoteDir(ctx context.Context, client *pan115.Client, pa
 		return "", err
 	}
 	s.mu.Lock()
-	for k, v := range cacheCopy {
-		s.folderCache[k] = v
+	if s.folderCacheAccountID == accountID {
+		for k, v := range cacheCopy {
+			s.folderCache[k] = v
+		}
 	}
 	s.mu.Unlock()
 	return cid, nil

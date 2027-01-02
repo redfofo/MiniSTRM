@@ -22,14 +22,19 @@ import (
 )
 
 const (
-	AdminUsername      = "admin"
-	SessionCookieName  = "ministrm_session"
-	SessionCookiePath  = "/api"
-	SessionTTL         = 12 * time.Hour
-	PasswordIterations = 310_000
-	LoginWindow        = 15 * time.Minute
-	MaxLoginFailures   = 8
+	AdminUsername       = "admin"
+	SessionCookieName   = "ministrm_session"
+	SessionCookiePath   = "/api"
+	SessionCookieMaxAge = 400 * 24 * time.Hour // Browser max persistent cookie lifetime.
+	SessionTTL          = 12 * time.Hour       // Kept for compatibility; sessions persist until logout or password change.
+	PasswordIterations  = 310_000
+	LoginWindow         = 15 * time.Minute
+	MaxLoginFailures    = 8
 )
+
+// PersistentSessionExpiresAt is a far-future UTC unix timestamp so admin sessions stay valid
+// until explicit logout or password change while remaining compatible with expires_at queries/indexes.
+var PersistentSessionExpiresAt = float64(time.Date(2099, 12, 31, 23, 59, 59, 0, time.UTC).Unix())
 
 var (
 	// ErrInvalidCredentials indicates wrong username or password.
@@ -206,10 +211,11 @@ func (m *Manager) Login(ctx context.Context, username, password, clientIP string
 		return "", Status{}, err
 	}
 	token := base64.RawURLEncoding.EncodeToString(tokenBytes)
-	expires := float64(time.Now().Add(SessionTTL).UnixNano()) / 1e9
+	expires := PersistentSessionExpiresAt
+	tokenHash := sessionTokenHash(token)
 	_, err = m.db.Exec(ctx,
 		`INSERT INTO auth_sessions(token_hash, username, expires_at) VALUES(?,?,?)`,
-		sessionTokenHash(token), dbUser, expires,
+		tokenHash, dbUser, expires,
 	)
 	if err != nil {
 		return "", Status{}, err
@@ -217,22 +223,24 @@ func (m *Manager) Login(ctx context.Context, username, password, clientIP string
 	return token, Status{Authenticated: true, Username: dbUser, MustChange: mustChange != 0}, nil
 }
 
-// Authenticate validates a session token cookie and returns true if unexpired.
+// Authenticate validates a session token cookie directly against SQLite so logout and
+// password changes take effect immediately without stale cache resurrection.
 func (m *Manager) Authenticate(ctx context.Context, token string) bool {
 	if strings.TrimSpace(token) == "" {
 		return false
 	}
+	tokenHash := sessionTokenHash(token)
+	now := float64(time.Now().UnixNano()) / 1e9
 	var expires float64
 	err := m.db.QueryRow(ctx,
 		`SELECT expires_at FROM auth_sessions WHERE token_hash=?`,
-		sessionTokenHash(token),
+		tokenHash,
 	).Scan(&expires)
 	if err != nil {
 		return false
 	}
-	now := float64(time.Now().UnixNano()) / 1e9
 	if expires <= now {
-		_, _ = m.db.Exec(ctx, `DELETE FROM auth_sessions WHERE token_hash=?`, sessionTokenHash(token))
+		_, _ = m.db.Exec(ctx, `DELETE FROM auth_sessions WHERE token_hash=?`, tokenHash)
 		return false
 	}
 	return true
@@ -265,7 +273,8 @@ func (m *Manager) Logout(ctx context.Context, token string) error {
 	if strings.TrimSpace(token) == "" {
 		return nil
 	}
-	_, err := m.db.Exec(ctx, `DELETE FROM auth_sessions WHERE token_hash=?`, sessionTokenHash(token))
+	tokenHash := sessionTokenHash(token)
+	_, err := m.db.Exec(ctx, `DELETE FROM auth_sessions WHERE token_hash=?`, tokenHash)
 	return err
 }
 

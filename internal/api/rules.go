@@ -121,7 +121,7 @@ func (s *Server) handleListLocalFolders(w http.ResponseWriter, r *http.Request) 
 		// Provide friendly shortcuts (existing mount roots + "/").
 		shortcuts := make([]map[string]string, 0)
 		seen := make(map[string]struct{})
-		for _, candidate := range []string{"/link", "/strm", s.cfg.STRMDir, "/"} {
+		for _, candidate := range []string{"/link", "/strm", s.configSnapshot().STRMDir, "/"} {
 			candidate = strings.TrimSpace(candidate)
 			if candidate == "" {
 				continue
@@ -176,13 +176,14 @@ func (s *Server) handleListLocalFolders(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleListCD2Folders(w http.ResponseWriter, r *http.Request) {
-	apiURL := strings.TrimRight(strings.TrimSpace(s.cfg.CD2APIURL), "/")
+	snap := s.configSnapshot()
+	apiURL := strings.TrimRight(strings.TrimSpace(snap.CD2APIURL), "/")
 	if apiURL == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "请先在系统设置中配置 CloudDrive2 API 地址"})
 		return
 	}
 	targetPath := config.NormalizeCloudPath(r.URL.Query().Get("path"))
-	cli, err := cd2.NewClient(apiURL, s.cfg.CD2APIToken)
+	cli, err := cd2.NewClient(apiURL, snap.CD2APIToken)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": err.Error()})
 		return
@@ -212,13 +213,14 @@ func (s *Server) handleTestCD2(w http.ResponseWriter, r *http.Request) {
 		APIToken string `json:"api_token"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&body)
+	snap := s.configSnapshot()
 	apiURL := strings.TrimSpace(body.APIURL)
 	if apiURL == "" {
-		apiURL = s.cfg.CD2APIURL
+		apiURL = snap.CD2APIURL
 	}
 	apiToken := strings.TrimSpace(body.APIToken)
 	if apiToken == "" {
-		apiToken = s.cfg.CD2APIToken
+		apiToken = snap.CD2APIToken
 	}
 	cli, err := cd2.NewClient(apiURL, apiToken)
 	if err != nil {
@@ -1014,6 +1016,7 @@ ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated
 		mappings := s.loadSetting(r, "emby_delete_mappings")
 		s.embyClient.SetConfig(cfgSnap.EmbyUpstream, cfgSnap.EmbyAPIKey, mappings)
 	}
+	s.invalidateEmbyStatusCache()
 	if s.sync != nil {
 		rawExts := s.loadSetting(r, "video_extensions")
 		var minMB int64

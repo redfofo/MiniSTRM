@@ -101,12 +101,11 @@ function StandalonePage({ children, showBrand = true }: { children: React.ReactN
 
   return (
     <div className="relative flex min-h-dvh w-full items-center justify-center overflow-hidden bg-background">
-      {/* Subtle dual-tone ambient glow echoing the MiniSTRM logo (cloud blue + play coral) */}
-      <div aria-hidden="true" className="pointer-events-none fixed inset-0 overflow-hidden">
-        <div className="absolute -top-32 -left-32 size-[32rem] rounded-full bg-brand-secondary/[0.09] blur-[110px] dark:bg-brand-secondary/[0.13]" />
-        <div className="absolute -right-32 -bottom-32 size-[30rem] rounded-full bg-brand/[0.08] blur-[110px] dark:bg-brand/[0.12]" />
-        <div className="absolute inset-0 bg-[radial-gradient(color-mix(in_oklch,var(--foreground)_9%,transparent)_1px,transparent_1px)] [background-size:24px_24px] [mask-image:radial-gradient(ellipse_62%_56%_at_50%_50%,#000_25%,transparent_100%)]" />
-      </div>
+      {/* Subtle dual-tone ambient glow using pure radial gradients (avoids expensive blur filters on mobile Safari). */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none fixed inset-0 overflow-hidden bg-[radial-gradient(36rem_36rem_at_0%_0%,color-mix(in_oklch,var(--brand-secondary)_11%,transparent),transparent_70%),radial-gradient(34rem_34rem_at_100%_100%,color-mix(in_oklch,var(--brand)_10%,transparent),transparent_70%)] dark:bg-[radial-gradient(36rem_36rem_at_0%_0%,color-mix(in_oklch,var(--brand-secondary)_15%,transparent),transparent_70%),radial-gradient(34rem_34rem_at_100%_100%,color-mix(in_oklch,var(--brand)_14%,transparent),transparent_70%)]"
+      />
 
       <Button
         type="button"
@@ -141,9 +140,9 @@ function AccountMenu() {
   const bootstrap = useQuery({
     queryKey: ['bootstrap'],
     queryFn: api.bootstrap,
-    staleTime: 60_000,
+    enabled: false,
   });
-  const version = bootstrap.data?.version || '0.2.5';
+  const version = bootstrap.data?.version || '0.2.6';
 
   async function signOut() {
     if (loggingOut) return;

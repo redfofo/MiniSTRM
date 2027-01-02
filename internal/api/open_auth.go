@@ -41,7 +41,7 @@ func (s *Server) handleOpenAuthStart(w http.ResponseWriter, r *http.Request) {
 		body.Role = "main"
 	}
 	if body.TempFolderPath == "" {
-		body.TempFolderPath = s.cfg.TempFolderPath
+		body.TempFolderPath = s.configSnapshot().TempFolderPath
 	}
 	sess, err := s.openAuth.Start(r.Context(), body.AppID, body.AccountName, body.Role, config.NormalizeCloudPath(body.TempFolderPath))
 	if err != nil {
@@ -131,7 +131,9 @@ VALUES(?,?,?,?,?,1,'open',?,?,?,?,?,?,?)`,
 				if existingUID == "" {
 					existingUID = pan115.ExtractUIDFromCookie(existingCookie)
 				}
-				if hasCookie != 0 && (existingUID == "" || newUID == "" || existingUID != newUID) {
+				// Require matching UID whenever merging/updating an existing main account.
+				if (hasCookie != 0 && (existingUID == "" || newUID == "" || existingUID != newUID)) ||
+					(existingUID != "" && newUID != "" && existingUID != newUID) {
 					s.openAuth.ReleaseClaim(token)
 					writeJSON(w, http.StatusConflict, map[string]any{"detail": errAccountUIDMismatch.Error()})
 					return

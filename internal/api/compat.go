@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"ministrm/internal/config"
@@ -120,9 +121,10 @@ FROM media_files ORDER BY updated_at DESC LIMIT 100`); err == nil {
 		_ = rows.Close()
 	}
 
-	strmBaseURL := s.cfg.STRMBaseURL
-	strmDir := s.cfg.STRMDir
-	strmEncoded := s.cfg.STRMContentEncoded
+	snap := s.configSnapshot()
+	strmBaseURL := snap.STRMBaseURL
+	strmDir := snap.STRMDir
+	strmEncoded := snap.STRMContentEncoded
 	strmTemplate := ""
 	if s.lifecycle != nil {
 		strmBaseURL, strmDir, strmEncoded = s.lifecycle.RuntimeConfig()
@@ -178,7 +180,7 @@ FROM media_files ORDER BY updated_at DESC LIMIT 100`); err == nil {
 		}
 	}
 	intSetting := func(key string, fallback int) int {
-		if n, err := strconv.Atoi(s.loadSetting(r, key)); err == nil {
+		if n, err := strconv.Atoi(getSetting(key)); err == nil {
 			return n
 		}
 		return fallback
@@ -186,59 +188,59 @@ FROM media_files ORDER BY updated_at DESC LIMIT 100`); err == nil {
 
 	running, last := s.sync.Status()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"version":               "0.2.5",
+		"version":               "0.2.6",
 		"accounts":                       accounts,
 		"emby_bindings":                  bindings,
 		"qr_clients":                     qrClients,
 		"strm_template_presets": strm.STRMTemplatePresets,
 		"settings": map[string]any{
 			"strm_dir":                        strmDir,
-			"public_url":                      s.cfg.PublicURL,
+			"public_url":                      snap.PublicURL,
 			"strm_base_url":                   strmBaseURL,
 			"strm_content_encoded":            strmEncoded,
 			"strm_url_template":               strmTemplate,
 			"min_video_size_mb":               minVideoMB,
 			"video_extensions":                videoExts,
 			"subtitle_extensions":             subtitleExts,
-			"emby_url":                        s.cfg.EmbyUpstream,
+			"emby_url":                        snap.EmbyUpstream,
 			"emby_delete_mappings":            embyMappings,
 			"emby_delete_mode":                embyDeleteMode,
 			"emby_webhook_secret":             embyWebhookSecret,
-			"temp_folder_path":                settingOr("temp_folder_path", s.cfg.TempFolderPath),
-			"playback_copy_retention_minutes": intSetting("playback_copy_retention_minutes", s.cfg.PlaybackCopyRetentionMinutes),
-			"direct_link_cache_ttl_seconds":   intSetting("direct_link_cache_ttl_seconds", int(s.cfg.DirectLinkCacheTTL.Seconds())),
-			"sync_enabled":                    boolSetting("sync_enabled", s.cfg.SyncEnabled),
-			"sync_interval_seconds":           intSetting("sync_interval_seconds", int(s.cfg.SyncInterval.Seconds())),
-			"upload_stable_seconds":           intSetting("upload_stable_seconds", int(s.cfg.UploadStableDuration.Seconds())),
-			"upload_poll_seconds":             intSetting("upload_poll_seconds", int(s.cfg.UploadPollInterval.Seconds())),
-			"upload_chunk_size_mb":            intSetting("upload_chunk_size_mb", int(s.cfg.UploadChunkSize/(1024*1024))),
-			"cd2_api_url":                     s.cfg.CD2APIURL,
-			"cd2_upload_immediately":          s.cfg.CD2UploadImmediately,
-			"telegram_enabled":                boolSetting("telegram_enabled", s.cfg.TelegramEnabled),
-			"telegram_chat_id":                settingOr("telegram_chat_id", s.cfg.TelegramChatID),
-			"telegram_thread_id":              intSetting("telegram_thread_id", int(s.cfg.TelegramThreadID)),
+			"temp_folder_path":                settingOr("temp_folder_path", snap.TempFolderPath),
+			"playback_copy_retention_minutes": intSetting("playback_copy_retention_minutes", snap.PlaybackCopyRetentionMinutes),
+			"direct_link_cache_ttl_seconds":   intSetting("direct_link_cache_ttl_seconds", int(snap.DirectLinkCacheTTL.Seconds())),
+			"sync_enabled":                    boolSetting("sync_enabled", snap.SyncEnabled),
+			"sync_interval_seconds":           intSetting("sync_interval_seconds", int(snap.SyncInterval.Seconds())),
+			"upload_stable_seconds":           intSetting("upload_stable_seconds", int(snap.UploadStableDuration.Seconds())),
+			"upload_poll_seconds":             intSetting("upload_poll_seconds", int(snap.UploadPollInterval.Seconds())),
+			"upload_chunk_size_mb":            intSetting("upload_chunk_size_mb", int(snap.UploadChunkSize/(1024*1024))),
+			"cd2_api_url":                     snap.CD2APIURL,
+			"cd2_upload_immediately":          snap.CD2UploadImmediately,
+			"telegram_enabled":                boolSetting("telegram_enabled", snap.TelegramEnabled),
+			"telegram_chat_id":                settingOr("telegram_chat_id", snap.TelegramChatID),
+			"telegram_thread_id":              intSetting("telegram_thread_id", int(snap.TelegramThreadID)),
 			"telegram_api_base_url": func() string {
-				if v := settingOr("telegram_api_base_url", s.cfg.TelegramAPIBaseURL); v != "" {
+				if v := settingOr("telegram_api_base_url", snap.TelegramAPIBaseURL); v != "" {
 					return v
 				}
 				return notify.DefaultTelegramAPIBase
 			}(),
-			"telegram_batch_seconds":          notify.ClampBatchSeconds(intSetting("telegram_batch_seconds", s.cfg.TelegramBatchSeconds)),
-			"telegram_silent":                 boolSetting("telegram_silent", s.cfg.TelegramSilent),
-			"trusted_proxy_ips":               settingOr("trusted_proxy_ips", s.cfg.TrustedProxyIPs),
-			"system_proxy_enabled":            boolSetting("system_proxy_enabled", s.cfg.SystemProxyEnabled),
-			"system_proxy":                    settingOr("system_proxy", s.cfg.SystemProxy),
-			"request_timeout_seconds":         intSetting("request_timeout_seconds", int(s.cfg.RequestTimeout.Seconds())),
-			"pan115_auth_strategy":            settingOr("pan115_auth_strategy", s.cfg.Pan115AuthStrategy),
-			"pan115_upload_auth":              settingOr("pan115_upload_auth", s.cfg.Pan115UploadAuth),
-			"pan115_download_auth":            settingOr("pan115_download_auth", s.cfg.Pan115DownloadAuth),
-			"pan115_file_auth":                settingOr("pan115_file_auth", s.cfg.Pan115FileAuth),
+			"telegram_batch_seconds":          notify.ClampBatchSeconds(intSetting("telegram_batch_seconds", snap.TelegramBatchSeconds)),
+			"telegram_silent":                 boolSetting("telegram_silent", snap.TelegramSilent),
+			"trusted_proxy_ips":               settingOr("trusted_proxy_ips", snap.TrustedProxyIPs),
+			"system_proxy_enabled":            boolSetting("system_proxy_enabled", snap.SystemProxyEnabled),
+			"system_proxy":                    settingOr("system_proxy", snap.SystemProxy),
+			"request_timeout_seconds":         intSetting("request_timeout_seconds", int(snap.RequestTimeout.Seconds())),
+			"pan115_auth_strategy":            settingOr("pan115_auth_strategy", snap.Pan115AuthStrategy),
+			"pan115_upload_auth":              settingOr("pan115_upload_auth", snap.Pan115UploadAuth),
+			"pan115_download_auth":            settingOr("pan115_download_auth", snap.Pan115DownloadAuth),
+			"pan115_file_auth":                settingOr("pan115_file_auth", snap.Pan115FileAuth),
 		},
 		"configured_secrets": map[string]bool{
-			"emby_api_key":        s.cfg.EmbyAPIKey != "",
+			"emby_api_key":        snap.EmbyAPIKey != "",
 			"emby_webhook_secret": hasWebhookSecret,
-			"cd2_api_token":       s.cfg.CD2APIToken != "",
-			"telegram_bot_token":  s.cfg.TelegramBotToken != "",
+			"cd2_api_token":       snap.CD2APIToken != "",
+			"telegram_bot_token":  snap.TelegramBotToken != "",
 		},
 		"status": map[string]any{"running": running, "last_run": last},
 		"runs":   runs,
@@ -246,67 +248,210 @@ FROM media_files ORDER BY updated_at DESC LIMIT 100`); err == nil {
 	})
 }
 
+const (
+	embyStatusCacheTTL         = 15 * time.Second
+	embyStatusNegativeCacheTTL = 5 * time.Second
+)
+
+type embyStatusCacheEntry struct {
+	payload   map[string]any
+	upstream  string
+	apiKey    string
+	available bool
+	checkedAt time.Time
+}
+
+type embyStatusCall struct {
+	done    chan struct{}
+	payload map[string]any
+}
+
+func (s *Server) invalidateEmbyStatusCache() {
+	s.embyStatusMu.Lock()
+	s.embyStatusCache = embyStatusCacheEntry{}
+	clear(s.embyStatusFlight)
+	s.embyStatusMu.Unlock()
+}
+
+func (s *Server) getCachedEmbyStatus(upstream, apiKey string, now time.Time) (map[string]any, bool) {
+	s.embyStatusMu.Lock()
+	defer s.embyStatusMu.Unlock()
+	c := s.embyStatusCache
+	if c.payload == nil || c.upstream != upstream || c.apiKey != apiKey {
+		return nil, false
+	}
+	ttl := embyStatusCacheTTL
+	if !c.available {
+		ttl = embyStatusNegativeCacheTTL
+	}
+	if now.Sub(c.checkedAt) > ttl {
+		return nil, false
+	}
+	return c.payload, true
+}
+
+func (s *Server) setCachedEmbyStatus(upstream, apiKey string, available bool, payload map[string]any, now time.Time) {
+	s.embyStatusMu.Lock()
+	s.embyStatusCache = embyStatusCacheEntry{
+		payload:   payload,
+		upstream:  upstream,
+		apiKey:    apiKey,
+		available: available,
+		checkedAt: now,
+	}
+	s.embyStatusMu.Unlock()
+}
+
 func (s *Server) handleEmbyStatus(w http.ResponseWriter, r *http.Request) {
-	if s.cfg.EmbyUpstream == "" {
+	snap := s.configSnapshot()
+	if snap.EmbyUpstream == "" {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"configured": false, "available": false, "version": "", "api_key_valid": nil, "item_counts": nil,
 		})
 		return
 	}
+	force := r.URL.Query().Get("refresh") == "1" || strings.EqualFold(r.URL.Query().Get("refresh"), "true")
+	if !force {
+		if cached, ok := s.getCachedEmbyStatus(snap.EmbyUpstream, snap.EmbyAPIKey, time.Now()); ok {
+			writeJSON(w, http.StatusOK, cached)
+			return
+		}
+	}
+	flightKey := snap.EmbyUpstream + "\x00" + snap.EmbyAPIKey
+	s.embyStatusMu.Lock()
+	if s.embyStatusFlight == nil {
+		s.embyStatusFlight = make(map[string]*embyStatusCall)
+	}
+	if existing, ok := s.embyStatusFlight[flightKey]; ok && !force {
+		s.embyStatusMu.Unlock()
+		select {
+		case <-existing.done:
+			if r.Context().Err() != nil {
+				return
+			}
+			writeJSON(w, http.StatusOK, existing.payload)
+		case <-r.Context().Done():
+		}
+		return
+	}
+	call := &embyStatusCall{done: make(chan struct{})}
+	s.embyStatusFlight[flightKey] = call
+	s.embyStatusMu.Unlock()
+
+	defer func() {
+		s.embyStatusMu.Lock()
+		if s.embyStatusFlight[flightKey] == call {
+			delete(s.embyStatusFlight, flightKey)
+		}
+		s.embyStatusMu.Unlock()
+		close(call.done)
+	}()
+
+	// Use a detached short timeout context so a single client disconnecting never aborts
+	// the upstream probe or poisons the shared status cache with available=false.
+	probeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
 	cli := &http.Client{Timeout: 5 * time.Second}
-	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, s.cfg.EmbyUpstream+"/System/Info/Public", nil)
+	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, snap.EmbyUpstream+"/System/Info/Public", nil)
 	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"configured": true, "available": false, "version": "", "api_key_valid": nil})
+		payload := map[string]any{"configured": true, "available": false, "version": "", "api_key_valid": nil}
+		call.payload = payload
+		if r.Context().Err() == nil && probeCtx.Err() != context.Canceled {
+			s.setCachedEmbyStatus(snap.EmbyUpstream, snap.EmbyAPIKey, false, payload, time.Now())
+		}
+		writeJSON(w, http.StatusOK, payload)
 		return
 	}
 	resp, err := cli.Do(req)
 	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{"configured": true, "available": false, "version": "", "api_key_valid": nil})
+		payload := map[string]any{"configured": true, "available": false, "version": "", "api_key_valid": nil}
+		call.payload = payload
+		if !errors.Is(err, context.Canceled) {
+			s.setCachedEmbyStatus(snap.EmbyUpstream, snap.EmbyAPIKey, false, payload, time.Now())
+		}
+		if r.Context().Err() == nil {
+			writeJSON(w, http.StatusOK, payload)
+		}
 		return
 	}
 	defer resp.Body.Close()
 	var info map[string]any
 	_ = json.NewDecoder(resp.Body).Decode(&info)
 	ver, _ := info["Version"].(string)
+	available := resp.StatusCode < 400
 
 	var apiKeyValid any
 	var itemCounts any
 	var userCount any
-	if s.cfg.EmbyAPIKey != "" && resp.StatusCode < 400 {
-		creq, cerr := http.NewRequestWithContext(r.Context(), http.MethodGet, s.cfg.EmbyUpstream+"/Items/Counts", nil)
-		if cerr == nil {
-			creq.Header.Set("X-Emby-Token", s.cfg.EmbyAPIKey)
-			if cresp, cerr := cli.Do(creq); cerr == nil {
-				defer cresp.Body.Close()
-				if cresp.StatusCode < 400 {
-					apiKeyValid = true
-					var counts map[string]any
-					if json.NewDecoder(cresp.Body).Decode(&counts) == nil {
-						itemCounts = counts
-					}
-				} else {
-					apiKeyValid = false
+	var subCanceled bool
+	if snap.EmbyAPIKey != "" && available {
+		var wg sync.WaitGroup
+		var flagMu sync.Mutex
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			creq, cerr := http.NewRequestWithContext(probeCtx, http.MethodGet, snap.EmbyUpstream+"/Items/Counts", nil)
+			if cerr != nil {
+				return
+			}
+			creq.Header.Set("X-Emby-Token", snap.EmbyAPIKey)
+			cresp, cerr := cli.Do(creq)
+			if cerr != nil {
+				if errors.Is(cerr, context.Canceled) {
+					flagMu.Lock()
+					subCanceled = true
+					flagMu.Unlock()
+				}
+				return
+			}
+			defer cresp.Body.Close()
+			if cresp.StatusCode < 400 {
+				apiKeyValid = true
+				var counts map[string]any
+				if json.NewDecoder(cresp.Body).Decode(&counts) == nil {
+					itemCounts = counts
+				}
+			} else {
+				apiKeyValid = false
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			ureq, uerr := http.NewRequestWithContext(probeCtx, http.MethodGet, snap.EmbyUpstream+"/Users", nil)
+			if uerr != nil {
+				return
+			}
+			ureq.Header.Set("X-Emby-Token", snap.EmbyAPIKey)
+			uresp, uerr := cli.Do(ureq)
+			if uerr != nil {
+				if errors.Is(uerr, context.Canceled) {
+					flagMu.Lock()
+					subCanceled = true
+					flagMu.Unlock()
+				}
+				return
+			}
+			defer uresp.Body.Close()
+			if uresp.StatusCode < 400 {
+				var users []map[string]any
+				if json.NewDecoder(uresp.Body).Decode(&users) == nil {
+					userCount = len(users)
 				}
 			}
-		}
-		if apiKeyValid == true {
-			if ureq, uerr := http.NewRequestWithContext(r.Context(), http.MethodGet, s.cfg.EmbyUpstream+"/Users", nil); uerr == nil {
-				ureq.Header.Set("X-Emby-Token", s.cfg.EmbyAPIKey)
-				if uresp, uerr := cli.Do(ureq); uerr == nil {
-					defer uresp.Body.Close()
-					if uresp.StatusCode < 400 {
-						var users []map[string]any
-						if json.NewDecoder(uresp.Body).Decode(&users) == nil {
-							userCount = len(users)
-						}
-					}
-				}
-			}
-		}
+		}()
+		wg.Wait()
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"configured": true, "available": resp.StatusCode < 400, "version": ver, "api_key_valid": apiKeyValid, "item_counts": itemCounts, "user_count": userCount,
-	})
+	payload := map[string]any{
+		"configured": true, "available": available, "version": ver, "api_key_valid": apiKeyValid, "item_counts": itemCounts, "user_count": userCount,
+	}
+	call.payload = payload
+	if !subCanceled && probeCtx.Err() != context.Canceled {
+		s.setCachedEmbyStatus(snap.EmbyUpstream, snap.EmbyAPIKey, available, payload, time.Now())
+	}
+	if r.Context().Err() == nil {
+		writeJSON(w, http.StatusOK, payload)
+	}
 }
 
 func (s *Server) handleLogsClear(w http.ResponseWriter, _ *http.Request) {
@@ -331,7 +476,7 @@ func (s *Server) handleLogsDownload(w http.ResponseWriter, _ *http.Request) {
 	mw, err := zw.Create("meta.json")
 	if err == nil {
 		meta, _ := json.Marshal(map[string]any{
-			"version":      "0.2.5",
+			"version":      "0.2.6",
 			"exported_at":  time.Now().UTC().Format(time.RFC3339),
 			"runtime":      "go",
 		})
@@ -357,10 +502,11 @@ func (s *Server) handleRetryUploadJob(w http.ResponseWriter, r *http.Request) {
 	if r.Body != nil {
 		_ = json.NewDecoder(r.Body).Decode(&body)
 	}
+	var ruleID int64
 	var localPath, remoteRoot, targetType string
 	err = s.db.QueryRow(r.Context(),
-		`SELECT local_path, remote_root, target_type FROM upload_jobs WHERE id=?`, id,
-	).Scan(&localPath, &remoteRoot, &targetType)
+		`SELECT rule_id, local_path, remote_root, target_type FROM upload_jobs WHERE id=?`, id,
+	).Scan(&ruleID, &localPath, &remoteRoot, &targetType)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"detail": "upload job not found"})
 		return
@@ -369,7 +515,13 @@ func (s *Server) handleRetryUploadJob(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"detail": "upload service unavailable"})
 		return
 	}
-	rule, ok := s.upload.FindRuleForJob(localPath, remoteRoot, targetType)
+	var rule config.WatchRule
+	var ok bool
+	if ruleID > 0 {
+		rule, ok = s.upload.FindRuleByID(ruleID, localPath, remoteRoot, targetType)
+	} else {
+		rule, ok = s.upload.FindRuleForJob(localPath, remoteRoot, targetType)
+	}
 	if !ok {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"detail": "no matching watch rule for remote_root"})
 		return
@@ -409,7 +561,7 @@ func (s *Server) handleRetryAllFailedUploads(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	rows, err := s.db.Query(r.Context(),
-		`SELECT id, local_path, remote_root, target_type FROM upload_jobs WHERE hidden_at='' AND state='failed' ORDER BY updated_at ASC`,
+		`SELECT id, rule_id, local_path, remote_root, target_type FROM upload_jobs WHERE hidden_at='' AND state='failed' ORDER BY updated_at ASC`,
 	)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"detail": err.Error()})
@@ -417,6 +569,7 @@ func (s *Server) handleRetryAllFailedUploads(w http.ResponseWriter, r *http.Requ
 	}
 	type failedRow struct {
 		id         int64
+		ruleID     int64
 		localPath  string
 		remoteRoot string
 		targetType string
@@ -424,14 +577,20 @@ func (s *Server) handleRetryAllFailedUploads(w http.ResponseWriter, r *http.Requ
 	var items []failedRow
 	for rows.Next() {
 		var it failedRow
-		if rows.Scan(&it.id, &it.localPath, &it.remoteRoot, &it.targetType) == nil {
+		if rows.Scan(&it.id, &it.ruleID, &it.localPath, &it.remoteRoot, &it.targetType) == nil {
 			items = append(items, it)
 		}
 	}
 	_ = rows.Close()
 	accepted, skipped, failed := 0, 0, 0
 	for _, it := range items {
-		rule, ok := s.upload.FindRuleForJob(it.localPath, it.remoteRoot, it.targetType)
+		var rule config.WatchRule
+		var ok bool
+		if it.ruleID > 0 {
+			rule, ok = s.upload.FindRuleByID(it.ruleID, it.localPath, it.remoteRoot, it.targetType)
+		} else {
+			rule, ok = s.upload.FindRuleForJob(it.localPath, it.remoteRoot, it.targetType)
+		}
 		if !ok {
 			skipped++
 			continue

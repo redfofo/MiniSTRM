@@ -187,6 +187,15 @@ func (db *DB) Initialize(ctx context.Context) error {
 	if err := ensureColumn(ctx, db.sqlDB, "main_playback_copies", "cleanup_pending", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return fmt.Errorf("migrate main_playback_copies.cleanup_pending: %w", err)
 	}
+	if err := ensureColumn(ctx, db.sqlDB, "main_playback_copies", "source_pan115_uid", "TEXT NOT NULL DEFAULT ''"); err != nil {
+		return fmt.Errorf("migrate main_playback_copies.source_pan115_uid: %w", err)
+	}
+	if err := ensureColumn(ctx, db.sqlDB, "upload_jobs", "mtime_ns", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("migrate upload_jobs.mtime_ns: %w", err)
+	}
+	if err := ensureColumn(ctx, db.sqlDB, "upload_jobs", "ctime_ns", "INTEGER NOT NULL DEFAULT 0"); err != nil {
+		return fmt.Errorf("migrate upload_jobs.ctime_ns: %w", err)
+	}
 	if currentVersion < SchemaVersion {
 		if _, err := db.sqlDB.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d;", SchemaVersion)); err != nil {
 			return err
@@ -267,6 +276,7 @@ CREATE TABLE IF NOT EXISTS media_files (
 CREATE INDEX IF NOT EXISTS idx_media_pick_code ON media_files(pick_code);
 CREATE INDEX IF NOT EXISTS idx_media_seen_run ON media_files(last_seen_run);
 CREATE INDEX IF NOT EXISTS idx_media_strm_path ON media_files(strm_path);
+CREATE INDEX IF NOT EXISTS idx_media_updated_at ON media_files(updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS emby_user_bindings (
     emby_user_id TEXT PRIMARY KEY,
@@ -288,6 +298,7 @@ CREATE TABLE IF NOT EXISTS playback_transfers (
     target_file_id TEXT NOT NULL,
     target_pick_code TEXT NOT NULL,
     cleanup_pending INTEGER NOT NULL DEFAULT 0,
+    source_pan115_uid TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL,
     PRIMARY KEY (source_account_id, source_file_id, target_account_id),
     FOREIGN KEY (source_account_id) REFERENCES accounts(id) ON DELETE CASCADE,
@@ -308,6 +319,7 @@ CREATE TABLE IF NOT EXISTS main_playback_copies (
     target_file_id TEXT NOT NULL,
     target_pick_code TEXT NOT NULL,
     cleanup_pending INTEGER NOT NULL DEFAULT 0,
+    source_pan115_uid TEXT NOT NULL DEFAULT '',
     updated_at TEXT NOT NULL,
     PRIMARY KEY (source_account_id, source_file_id, playback_identity),
     FOREIGN KEY (source_account_id) REFERENCES accounts(id) ON DELETE CASCADE
@@ -372,6 +384,7 @@ CREATE TABLE IF NOT EXISTS sync_runs (
     finished_at TEXT,
     message TEXT NOT NULL DEFAULT ''
 );
+CREATE INDEX IF NOT EXISTS idx_sync_runs_started_at ON sync_runs(started_at DESC);
 
 CREATE TABLE IF NOT EXISTS event_cursors (
     account_id INTEGER PRIMARY KEY,
@@ -470,6 +483,8 @@ CREATE TABLE IF NOT EXISTS upload_jobs (
     size INTEGER NOT NULL DEFAULT 0,
     sha1 TEXT NOT NULL DEFAULT '',
     mtime INTEGER NOT NULL DEFAULT 0,
+    mtime_ns INTEGER NOT NULL DEFAULT 0,
+    ctime_ns INTEGER NOT NULL DEFAULT 0,
     state TEXT NOT NULL DEFAULT 'pending'
         CHECK (state IN ('pending', 'uploading', 'completed', 'failed', 'skipped')),
     upload_mode TEXT NOT NULL DEFAULT '',

@@ -492,13 +492,14 @@ WHERE source_account_id=? AND source_file_id=? AND playback_identity=? AND clean
 	if err != nil {
 		return playbackTarget{}, err
 	}
+	sourceUID := pan115.ExtractUIDFromCookie(source.CookiePath)
 	now := database.UTCNow()
 	_, err = s.db.Exec(ctx, `
 INSERT INTO main_playback_copies(
     source_account_id, source_file_id, playback_identity,
     source_pick_code, source_name, source_size, source_sha1,
-    target_folder_path, target_file_id, target_pick_code, updated_at
-) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+    target_folder_path, target_file_id, target_pick_code, source_pan115_uid, updated_at
+) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
 ON CONFLICT(source_account_id, source_file_id, playback_identity) DO UPDATE SET
     source_pick_code=excluded.source_pick_code,
     source_name=excluded.source_name,
@@ -507,10 +508,11 @@ ON CONFLICT(source_account_id, source_file_id, playback_identity) DO UPDATE SET
     target_folder_path=excluded.target_folder_path,
     target_file_id=excluded.target_file_id,
     target_pick_code=excluded.target_pick_code,
+    source_pan115_uid=excluded.source_pan115_uid,
     updated_at=excluded.updated_at`,
 		source.AccountID, source.FileID, identity,
 		source.PickCode, source.Name, source.Size, source.SHA1,
-		folderPath, copied.FileID, copied.PickCode, now,
+		folderPath, copied.FileID, copied.PickCode, sourceUID, now,
 	)
 	if err != nil {
 		return playbackTarget{}, err
@@ -924,7 +926,7 @@ func (s *Service) CleanupExpiredCopies(ctx context.Context) error {
 	var due []copyRow
 	rows, err := s.db.Query(ctx, `
 SELECT c.source_account_id, c.source_file_id, c.playback_identity, c.target_file_id, c.target_folder_path,
-       c.cleanup_pending, a.cookie_path, a.auth_mode, (a.access_token<>'' OR a.refresh_token<>'')
+       c.cleanup_pending, c.source_pan115_uid, a.cookie_path, a.auth_mode, a.pan115_uid, (a.access_token<>'' OR a.refresh_token<>'')
 FROM main_playback_copies c JOIN accounts a ON a.id=c.source_account_id
 WHERE a.role='main' AND (c.cleanup_pending=1 OR c.updated_at<=?) ORDER BY c.updated_at`, cutoff)
 	if err != nil {
@@ -932,11 +934,19 @@ WHERE a.role='main' AND (c.cleanup_pending=1 OR c.updated_at<=?) ORDER BY c.upda
 	}
 	for rows.Next() {
 		var r copyRow
-		var cookiePath, authMode string
+		var cookiePath, authMode, copyUID, acctUID string
 		var hasOpen, cleanupPending int
-		if err := rows.Scan(&r.accountID, &r.fileID, &r.identity, &r.targetID, &r.targetFolder, &cleanupPending, &cookiePath, &authMode, &hasOpen); err != nil {
+		if err := rows.Scan(&r.accountID, &r.fileID, &r.identity, &r.targetID, &r.targetFolder, &cleanupPending, &copyUID, &cookiePath, &authMode, &acctUID, &hasOpen); err != nil {
 			_ = rows.Close()
 			return err
+		}
+		if acctUID == "" {
+			acctUID = pan115.ExtractUIDFromCookie(cookiePath)
+		}
+		if copyUID != "" && acctUID != "" && copyUID != acctUID {
+			s.logger.Warn("跳过跨主账号播放副本清理，UID 不一致",
+				"account_id", r.accountID, "target_file_id", r.targetID, "copy_uid", copyUID, "account_uid", acctUID)
+			continue
 		}
 		if cleanupPending == 0 {
 			if _, active := activeIdentities[r.identity]; active {
