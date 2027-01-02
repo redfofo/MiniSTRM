@@ -178,6 +178,7 @@ export interface ActiveSession {
   item_type: string;
   media_path: string;
   is_strm: boolean;
+  transfer_mode?: 'cdn_redirect' | 'ministrm_proxy' | 'emby_transcode' | 'emby' | 'unknown';
   client: string;
   device_name: string;
   user_id?: string;
@@ -348,9 +349,15 @@ export interface UploadStats {
   today_total: number;
   today_rapid: number;
   today_upload: number;
+  today_total_bytes: number;
+  today_rapid_bytes: number;
+  today_upload_bytes: number;
   total_completed: number;
   total_rapid: number;
   total_upload: number;
+  total_completed_bytes: number;
+  total_rapid_bytes: number;
+  total_upload_bytes: number;
   total_failed: number;
 }
 

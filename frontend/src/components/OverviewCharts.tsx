@@ -3,6 +3,7 @@ import type { EChartsCoreOption } from 'echarts/core';
 import { EChart, readCssVar } from '@/lib/echarts-core';
 import type { ResourceSample } from '@/lib/stats-history';
 import { cn } from '@/lib/utils';
+import { formatBytes } from '../api';
 import { isDark, usePreferences } from '../preferences';
 
 function useChartTheme() {
@@ -173,6 +174,7 @@ export function ResourceTrendChart({
 export interface DonutSlice {
   name: string;
   value: number;
+  bytes?: number;
   colorKey: 'chart-1' | 'chart-2' | 'chart-3' | 'chart-4';
 }
 
@@ -250,29 +252,36 @@ export function BreakdownDonutCard({
   }, [slices, total, t]);
 
   return (
-    <div className={cn('flex flex-col rounded-lg border p-2.5 sm:p-3', className)}>
+    <div className={cn('flex min-w-0 flex-col rounded-lg border p-2.5 sm:p-3', className)}>
       <div className="mb-1 text-xs font-medium">{title}</div>
-      <div className="flex flex-1 items-center gap-3">
-        <div className="relative size-24 shrink-0 sm:size-[104px]">
+      <div className="flex flex-1 flex-wrap items-center justify-center gap-x-2 gap-y-1">
+        <div className="relative size-24 shrink-0">
           <EChart option={option} className="size-full" ariaLabel={title} />
           <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center text-center leading-tight">
-            <span className="font-mono text-sm font-semibold tabular-nums">{centerValue}</span>
+            <span className={cn('font-mono font-semibold tabular-nums', centerValue.length > 6 ? 'text-[10px]' : 'text-sm')}>
+              {centerValue}
+            </span>
             <span className="text-[10px] text-muted-foreground">{centerLabel}</span>
           </div>
         </div>
-        <div className="flex min-w-0 flex-1 flex-col gap-1.5 text-xs">
+        <div className="flex min-w-0 grow basis-[7.5rem] flex-col gap-1.5 text-xs">
           {slices.map((s) => {
             const pct = total > 0 ? Math.round((s.value / total) * 100) : 0;
             return (
-              <div key={s.name} className="flex items-center justify-between gap-2">
-                <span className="flex min-w-0 items-center gap-1.5 text-muted-foreground">
-                  <span className={cn('size-2 shrink-0 rounded-full', dotBgClass[s.colorKey])} aria-hidden="true" />
-                  <span className="truncate">{s.name}</span>
-                </span>
-                <span className="shrink-0 font-mono text-[11px] tabular-nums">
-                  {s.value}
-                  {total > 0 && <span className="ml-1 text-muted-foreground">{pct}%</span>}
-                </span>
+              <div key={s.name}>
+                <div className="flex flex-wrap items-center justify-between gap-x-1.5">
+                  <span className="flex items-center gap-1.5 text-muted-foreground">
+                    <span className={cn('size-2 shrink-0 rounded-full', dotBgClass[s.colorKey])} aria-hidden="true" />
+                    {s.name}
+                  </span>
+                  <span className="ml-auto font-mono text-[11px] tabular-nums">
+                    {s.value}
+                    {total > 0 && <span className="ml-1 text-muted-foreground">{pct}%</span>}
+                  </span>
+                </div>
+                {s.bytes != null && (
+                  <div className="text-right text-[11px] text-muted-foreground tabular-nums">{formatBytes(s.bytes)}</div>
+                )}
               </div>
             );
           })}

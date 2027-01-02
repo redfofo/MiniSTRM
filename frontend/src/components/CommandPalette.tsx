@@ -107,10 +107,6 @@ export function CommandPalette({ open, onOpenChange, onQuickSync }: CommandPalet
             <History />
             <span>记录中心</span>
           </CommandItem>
-          <CommandItem value="同步记录 sync runs" onSelect={() => run(() => navigate('/records/sync-runs'))}>
-            <RefreshCw />
-            <span>同步记录</span>
-          </CommandItem>
           <CommandItem value="播放记录 playback" onSelect={() => run(() => navigate('/records/playback'))}>
             <Play />
             <span>播放记录</span>
@@ -118,6 +114,10 @@ export function CommandPalette({ open, onOpenChange, onQuickSync }: CommandPalet
           <CommandItem value="媒体文件 strm media" onSelect={() => run(() => navigate('/records/strm'))}>
             <Film />
             <span>媒体文件</span>
+          </CommandItem>
+          <CommandItem value="同步记录 sync runs" onSelect={() => run(() => navigate('/records/sync-runs'))}>
+            <RefreshCw />
+            <span>同步记录</span>
           </CommandItem>
           <CommandItem value="实时日志 logs stream" onSelect={() => run(() => navigate('/logs'))}>
             <FileText />

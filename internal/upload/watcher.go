@@ -61,16 +61,22 @@ type Job struct {
 	UpdatedAt      string `json:"updated_at"`
 }
 
-// UploadStats aggregates daily (server local timezone) and cumulative upload vs rapid-hit counts.
+// UploadStats counts visible jobs and their file sizes (including rapid hits).
 type UploadStats struct {
-	Date           string `json:"date"`
-	TodayTotal     int    `json:"today_total"`
-	TodayRapid     int    `json:"today_rapid"`
-	TodayUpload    int    `json:"today_upload"`
-	TotalCompleted int    `json:"total_completed"`
-	TotalRapid     int    `json:"total_rapid"`
-	TotalUpload    int    `json:"total_upload"`
-	TotalFailed    int    `json:"total_failed"`
+	Date                string `json:"date"`
+	TodayTotal          int    `json:"today_total"`
+	TodayRapid          int    `json:"today_rapid"`
+	TodayUpload         int    `json:"today_upload"`
+	TodayTotalBytes     int64  `json:"today_total_bytes"`
+	TodayRapidBytes     int64  `json:"today_rapid_bytes"`
+	TodayUploadBytes    int64  `json:"today_upload_bytes"`
+	TotalCompleted      int    `json:"total_completed"`
+	TotalRapid          int    `json:"total_rapid"`
+	TotalUpload         int    `json:"total_upload"`
+	TotalCompletedBytes int64  `json:"total_completed_bytes"`
+	TotalRapidBytes     int64  `json:"total_rapid_bytes"`
+	TotalUploadBytes    int64  `json:"total_upload_bytes"`
+	TotalFailed         int    `json:"total_failed"`
 }
 
 type pendingCandidate struct {
@@ -700,12 +706,12 @@ FROM upload_jobs `+where+` ORDER BY updated_at DESC LIMIT ? OFFSET ?`, qArgs...)
 	return jobs, total, rows.Err()
 }
 
-// Stats computes today's (server local timezone) and cumulative upload / rapid-hit counts.
+// Stats computes today's (server local timezone) and cumulative file counts and sizes.
 func (s *Service) Stats(ctx context.Context) (UploadStats, error) {
 	return s.StatsAt(ctx, time.Now())
 }
 
-// StatsAt computes daily (in now's timezone) and cumulative upload / rapid-hit counts.
+// StatsAt computes daily (in now's timezone) and cumulative file counts and sizes.
 func (s *Service) StatsAt(ctx context.Context, now time.Time) (UploadStats, error) {
 	loc := now.Location()
 	if loc == nil {
@@ -721,15 +727,22 @@ SELECT
     COALESCE(SUM(CASE WHEN state='completed' THEN 1 ELSE 0 END), 0),
     COALESCE(SUM(CASE WHEN state='completed' AND upload_mode='rapid' THEN 1 ELSE 0 END), 0),
     COALESCE(SUM(CASE WHEN state='completed' AND upload_mode='upload' THEN 1 ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN state='completed' THEN size ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN state='completed' AND upload_mode='rapid' THEN size ELSE 0 END), 0),
+    COALESCE(SUM(CASE WHEN state='completed' AND upload_mode='upload' THEN size ELSE 0 END), 0),
     COALESCE(SUM(CASE WHEN state='failed' THEN 1 ELSE 0 END), 0)
-FROM upload_jobs WHERE hidden_at=''`).Scan(&stats.TotalCompleted, &stats.TotalRapid, &stats.TotalUpload, &stats.TotalFailed); err != nil {
+FROM upload_jobs WHERE hidden_at=''`).Scan(
+		&stats.TotalCompleted, &stats.TotalRapid, &stats.TotalUpload,
+		&stats.TotalCompletedBytes, &stats.TotalRapidBytes, &stats.TotalUploadBytes,
+		&stats.TotalFailed,
+	); err != nil {
 		return stats, err
 	}
 
 	// Query completed jobs from just before UTC startOfDay to avoid RFC3339 fractional-second ordering quirks.
 	lowerBound := startOfDay.UTC().Add(-time.Second).Format(time.RFC3339)
 	rows, err := s.db.Query(ctx, `
-SELECT upload_mode, COALESCE(NULLIF(completed_at,''), updated_at)
+SELECT upload_mode, size, COALESCE(NULLIF(completed_at,''), updated_at)
 FROM upload_jobs
 WHERE hidden_at='' AND state='completed' AND COALESCE(NULLIF(completed_at,''), updated_at) >= ?`, lowerBound)
 	if err != nil {
@@ -738,8 +751,9 @@ WHERE hidden_at='' AND state='completed' AND COALESCE(NULLIF(completed_at,''), u
 	defer rows.Close()
 	for rows.Next() {
 		var mode, tsRaw string
-		if err := rows.Scan(&mode, &tsRaw); err != nil {
-			continue
+		var size int64
+		if err := rows.Scan(&mode, &size, &tsRaw); err != nil {
+			return stats, err
 		}
 		ts, perr := parseTimestamp(tsRaw)
 		if perr != nil {
@@ -749,11 +763,14 @@ WHERE hidden_at='' AND state='completed' AND COALESCE(NULLIF(completed_at,''), u
 			continue
 		}
 		stats.TodayTotal++
+		stats.TodayTotalBytes += size
 		switch mode {
 		case "rapid":
 			stats.TodayRapid++
+			stats.TodayRapidBytes += size
 		case "upload":
 			stats.TodayUpload++
+			stats.TodayUploadBytes += size
 		}
 	}
 	return stats, rows.Err()

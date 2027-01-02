@@ -47,7 +47,13 @@ type ConfirmAction =
   | { kind: 'clear-runs'; title: string; description: string }
   | { kind: 'clear-playback'; title: string; description: string };
 
-export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabKey }) {
+function playbackModeLabel(mode: string) {
+  if (mode === '115直连') return '115 直链解析';
+  if (mode === '复制播放') return '副本直链解析';
+  return mode;
+}
+
+export default function RecordsView({ defaultTab = 'uploads' }: { defaultTab?: TabKey }) {
   const UPLOAD_PAGE_SIZE = 50;
   const [tab, setTab] = useState<TabKey>(defaultTab);
   const [uploadFilter, setUploadFilter] = useState<UploadFilter>('all');
@@ -122,7 +128,7 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
     const q = search.trim().toLowerCase();
     return (playback.data?.items ?? []).filter((rec) => {
       if (!q) return true;
-      return `${rec.file_path || ''} ${rec.pick_code} ${rec.client || ''} ${rec.mode}`.toLowerCase().includes(q);
+      return `${rec.file_path || ''} ${rec.pick_code} ${rec.client || ''} ${rec.mode} ${playbackModeLabel(rec.mode)}`.toLowerCase().includes(q);
     });
   }, [playback.data?.items, search]);
 
@@ -253,6 +259,7 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
         <ToggleGroup
           type="single"
           variant="outline"
+          className="grid w-full grid-cols-4 gap-1 max-sm:*:px-1 max-sm:*:text-xs sm:flex sm:w-fit sm:gap-2"
           value={tab}
           onValueChange={(v) => {
             if (!v) return;
@@ -261,10 +268,10 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
             if (next === 'runs') setSearch('');
           }}
         >
-          <ToggleGroupItem value="runs">同步记录</ToggleGroupItem>
           <ToggleGroupItem value="uploads">上传任务</ToggleGroupItem>
           <ToggleGroupItem value="playback">播放记录</ToggleGroupItem>
           <ToggleGroupItem value="media">媒体文件</ToggleGroupItem>
+          <ToggleGroupItem value="runs">同步记录</ToggleGroupItem>
         </ToggleGroup>
         <div className="flex w-full items-center gap-2 sm:w-auto">
           {tab !== 'runs' && (
@@ -376,106 +383,102 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
               ))}
             </div>
           )}
-          <Section
-            id="records-uploads"
-            title="上传任务"
-            action={
-              <div className="flex flex-wrap items-center gap-2">
-                <ToggleGroup
-                  type="single"
-                  variant="outline"
-                  size="sm"
-                  value={uploadFilter}
-                  onValueChange={(v) => {
-                    if (v) {
-                      setUploadFilter(v as UploadFilter);
-                      setUploadPage(0);
-                    }
-                  }}
-                >
-                  <ToggleGroupItem value="all">全部</ToggleGroupItem>
-                  <ToggleGroupItem value="waiting">等待秒传 ({waitingUploads.length})</ToggleGroupItem>
-                  <ToggleGroupItem value="rapid">秒传</ToggleGroupItem>
-                  <ToggleGroupItem value="upload">上传</ToggleGroupItem>
-                  <ToggleGroupItem value="failed">失败 ({uploadStats?.total_failed ?? failedUploads.length})</ToggleGroupItem>
-                  <ToggleGroupItem value="uploading">进行中</ToggleGroupItem>
-                  <ToggleGroupItem value="completed">已完成</ToggleGroupItem>
-                  {skippedUploads.length > 0 && <ToggleGroupItem value="skipped">已跳过 ({skippedUploads.length})</ToggleGroupItem>}
-                </ToggleGroup>
-                {(uploadStats?.total_failed ?? failedUploads.length) > 0 && (
-                  <Button variant="outline" size="sm" disabled={retryingAll || clearing} onClick={() => void retryAllFailed()}>
-                    {retryingAll ? <Spinner /> : <RotateCcw />}
-                    重试全部失败 ({uploadStats?.total_failed ?? failedUploads.length})
-                  </Button>
-                )}
-                {(failedUploads.length > 0 || completedUploads.length > 0 || skippedUploads.length > 0) && (
-                  <DropdownMenu>
-                    <DropdownMenuTrigger asChild>
-                      <Button variant="outline" size="sm" disabled={retryingAll || clearing}>
-                        <Trash2 />
-                        清理记录
-                        <ChevronDown className="size-3.5 opacity-70" />
-                      </Button>
-                    </DropdownMenuTrigger>
-                    <DropdownMenuContent align="end">
-                      <DropdownMenuItem
-                        disabled={failedUploads.length === 0}
-                        onClick={() =>
-                          setConfirmAction({
-                            kind: 'clear-uploads',
-                            scope: 'failed',
-                            title: '清理所有失败任务？',
-                            description: `将从上传任务列表中移除全部失败记录（当前页可见 ${failedUploads.length} 条），不会影响云盘或本地已上传的文件。`,
-                          })
-                        }
-                      >
-                        清理失败任务 ({failedUploads.length})
-                      </DropdownMenuItem>
-                      <DropdownMenuItem
-                        disabled={completedUploads.length === 0}
-                        onClick={() =>
-                          setConfirmAction({
-                            kind: 'clear-uploads',
-                            scope: 'completed',
-                            title: '清理所有已完成记录？',
-                            description: '仅隐藏已完成的历史记录（统计数据会同步减少），不会影响云盘/STRM 文件，也不会让未变化的本地文件重新上传。',
-                          })
-                        }
-                      >
-                        清理已完成记录 ({completedUploads.length})
-                      </DropdownMenuItem>
-                      <DropdownMenuItem
-                        disabled={skippedUploads.length === 0}
-                        onClick={() =>
-                          setConfirmAction({
-                            kind: 'clear-uploads',
-                            scope: 'skipped',
-                            title: '清理所有已跳过记录？',
-                            description: '将删除所有因秒传检测达上限而跳过的记录，不会删除本地文件。',
-                          })
-                        }
-                      >
-                        清理已跳过记录 ({skippedUploads.length})
-                      </DropdownMenuItem>
-                      <DropdownMenuItem
-                        variant="destructive"
-                        onClick={() =>
-                          setConfirmAction({
-                            kind: 'clear-uploads',
-                            scope: 'all',
-                            title: '清理全部已结束任务？',
-                            description: '将删除所有失败、已跳过和已完成的上传任务记录（进行中与等待中的任务保留），不会影响云盘或 STRM 文件。',
-                          })
-                        }
-                      >
-                        清理全部已结束
-                      </DropdownMenuItem>
-                    </DropdownMenuContent>
-                  </DropdownMenu>
-                )}
-              </div>
-            }
-          >
+          <Section id="records-uploads" title="上传任务">
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <ToggleGroup
+                type="single"
+                variant="outline"
+                size="sm"
+                className="max-w-full flex-wrap"
+                value={uploadFilter}
+                onValueChange={(v) => {
+                  if (v) {
+                    setUploadFilter(v as UploadFilter);
+                    setUploadPage(0);
+                  }
+                }}
+              >
+                <ToggleGroupItem value="all">全部</ToggleGroupItem>
+                <ToggleGroupItem value="waiting">等待秒传 ({waitingUploads.length})</ToggleGroupItem>
+                <ToggleGroupItem value="rapid">秒传</ToggleGroupItem>
+                <ToggleGroupItem value="upload">上传</ToggleGroupItem>
+                <ToggleGroupItem value="failed">失败 ({uploadStats?.total_failed ?? failedUploads.length})</ToggleGroupItem>
+                <ToggleGroupItem value="uploading">进行中</ToggleGroupItem>
+                <ToggleGroupItem value="completed">已完成</ToggleGroupItem>
+                {skippedUploads.length > 0 && <ToggleGroupItem value="skipped">已跳过 ({skippedUploads.length})</ToggleGroupItem>}
+              </ToggleGroup>
+              {(uploadStats?.total_failed ?? failedUploads.length) > 0 && (
+                <Button variant="outline" size="sm" disabled={retryingAll || clearing} onClick={() => void retryAllFailed()}>
+                  {retryingAll ? <Spinner /> : <RotateCcw />}
+                  重试全部失败 ({uploadStats?.total_failed ?? failedUploads.length})
+                </Button>
+              )}
+              {(failedUploads.length > 0 || completedUploads.length > 0 || skippedUploads.length > 0) && (
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button variant="outline" size="sm" disabled={retryingAll || clearing}>
+                      <Trash2 />
+                      清理记录
+                      <ChevronDown className="size-3.5 opacity-70" />
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="end">
+                    <DropdownMenuItem
+                      disabled={failedUploads.length === 0}
+                      onClick={() =>
+                        setConfirmAction({
+                          kind: 'clear-uploads',
+                          scope: 'failed',
+                          title: '清理所有失败任务？',
+                          description: `将从上传任务列表中移除全部失败记录（当前页可见 ${failedUploads.length} 条），不会影响云盘或本地已上传的文件。`,
+                        })
+                      }
+                    >
+                      清理失败任务 ({failedUploads.length})
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      disabled={completedUploads.length === 0}
+                      onClick={() =>
+                        setConfirmAction({
+                          kind: 'clear-uploads',
+                          scope: 'completed',
+                          title: '清理所有已完成记录？',
+                          description: '仅隐藏已完成的历史记录（统计数据会同步减少），不会影响云盘/STRM 文件，也不会让未变化的本地文件重新上传。',
+                        })
+                      }
+                    >
+                      清理已完成记录 ({completedUploads.length})
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      disabled={skippedUploads.length === 0}
+                      onClick={() =>
+                        setConfirmAction({
+                          kind: 'clear-uploads',
+                          scope: 'skipped',
+                          title: '清理所有已跳过记录？',
+                          description: '将删除所有因秒传检测达上限而跳过的记录，不会删除本地文件。',
+                        })
+                      }
+                    >
+                      清理已跳过记录 ({skippedUploads.length})
+                    </DropdownMenuItem>
+                    <DropdownMenuItem
+                      variant="destructive"
+                      onClick={() =>
+                        setConfirmAction({
+                          kind: 'clear-uploads',
+                          scope: 'all',
+                          title: '清理全部已结束任务？',
+                          description: '将删除所有失败、已跳过和已完成的上传任务记录（进行中与等待中的任务保留），不会影响云盘或 STRM 文件。',
+                        })
+                      }
+                    >
+                      清理全部已结束
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              )}
+            </div>
           {uploadStats && (
             <div className="mb-3 grid grid-cols-2 gap-2 rounded-lg border bg-muted/30 p-3 sm:grid-cols-4">
               <div>
@@ -656,6 +659,7 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
         <Section
           id="records-playback"
           title="播放直链记录"
+          tip="直链可能由播放器或 Emby 服务器请求。仅凭解析记录无法确认客户端是否直连 CDN。"
           action={
             (playback.data?.items?.length ?? 0) > 0 ? (
               <Button
@@ -694,7 +698,7 @@ export default function RecordsView({ defaultTab = 'runs' }: { defaultTab?: TabK
                     meta={
                       <>
                         <Badge variant="secondary" className="font-normal">
-                          {rec.mode}
+                          {playbackModeLabel(rec.mode)}
                         </Badge>
                         <span>{rec.client || '未知客户端'}</span>
                         <span className="font-mono text-[11px] tabular-nums">{formatLatency(rec.resolve_ms)}</span>

@@ -338,14 +338,21 @@ func TestUploadStatsDailyBoundariesAndModes(t *testing.T) {
 		{"/d", "/d", "completed", "rapid", "2026-12-27T15:59:59.999Z", "2026-12-27T15:59:59.999Z"},  // yesterday CST
 		{"/e", "/e", "failed", "", "", "2026-12-28T06:00:00Z"},                                      // failed
 	}
-	for _, r := range rows {
+	const gib = 1 << 30
+	for i, r := range rows {
 		if _, err := db.Exec(ctx, `
-INSERT INTO upload_jobs(account_id, target_type, local_path, remote_root, remote_path, state, upload_mode, completed_at, created_at, updated_at)
-VALUES(0,'115',?,'/',?,?,?,?,?,?)`,
-			r.local, r.remote, r.state, r.mode, r.completed, r.updated, r.updated,
+INSERT INTO upload_jobs(account_id, target_type, local_path, remote_root, remote_path, state, upload_mode, completed_at, created_at, updated_at, size)
+VALUES(0,'115',?,'/',?,?,?,?,?,?,?)`,
+			r.local, r.remote, r.state, r.mode, r.completed, r.updated, r.updated, int64(i+1)*gib,
 		); err != nil {
 			t.Fatal(err)
 		}
+	}
+
+	if _, err := db.Exec(ctx, `
+INSERT INTO upload_jobs(account_id, target_type, local_path, remote_root, remote_path, state, upload_mode, created_at, updated_at, size, hidden_at)
+VALUES(0,'115','/hidden','/','/hidden','completed','upload',?,?,999,?)`, rows[0].updated, rows[0].updated, rows[0].updated); err != nil {
+		t.Fatal(err)
 	}
 
 	svc := NewService(config.Config{}, db, nil, nil, nil)
@@ -361,6 +368,13 @@ VALUES(0,'115',?,'/',?,?,?,?,?,?)`,
 	}
 	if st.TotalCompleted != 4 || st.TotalRapid != 2 || st.TotalUpload != 1 || st.TotalFailed != 1 {
 		t.Fatalf("unexpected total stats: %+v", st)
+	}
+	// Legacy jobs count towards totals even if their upload mode is unknown.
+	if st.TodayTotalBytes != 6*gib || st.TodayRapidBytes != gib || st.TodayUploadBytes != 2*gib {
+		t.Fatalf("unexpected daily file sizes: %+v", st)
+	}
+	if st.TotalCompletedBytes != 10*gib || st.TotalRapidBytes != 5*gib || st.TotalUploadBytes != 2*gib {
+		t.Fatalf("unexpected cumulative file sizes: %+v", st)
 	}
 }
 

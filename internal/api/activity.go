@@ -112,6 +112,7 @@ func (s *Server) handleActivity(w http.ResponseWriter, r *http.Request) {
 	sessions := []emby.ActiveSession{}
 	if s.embyClient != nil && s.embyClient.Configured() {
 		if live, err := s.embyClient.ActiveSessions(r.Context()); err == nil {
+			s.transfers.annotate(live, time.Now())
 			sessions = live
 		}
 	}

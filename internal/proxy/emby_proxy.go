@@ -47,6 +47,13 @@ func NewEmbyGateway(embyUpstream string, trustedProxies string, ministrmHandler 
 }
 
 type origHostKey struct{}
+type gatewayKey struct{}
+
+// ViaEmbyGateway distinguishes client requests on the proxy listener from
+// requests (including Emby's own STRM fetches) on the main HTTP listener.
+func ViaEmbyGateway(ctx context.Context) bool {
+	return ctx.Value(gatewayKey{}) == true
+}
 
 // SetUpstream validates and atomically swaps the target Emby server URL.
 func (g *EmbyGateway) SetUpstream(raw string) error {
@@ -141,7 +148,7 @@ func (g *EmbyGateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if shouldRouteToMiniSTRM(r.Method, r.URL.Path) {
-		g.ministrmHandler.ServeHTTP(targetWriter, r)
+		g.ministrmHandler.ServeHTTP(targetWriter, r.WithContext(context.WithValue(r.Context(), gatewayKey{}, true)))
 	} else if embyProxy != nil {
 		embyProxy.ServeHTTP(targetWriter, r)
 	} else {

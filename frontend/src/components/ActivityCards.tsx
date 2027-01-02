@@ -101,6 +101,14 @@ function ProgressFooter({
   );
 }
 
+const transferLabels = {
+  cdn_redirect: '已跳转至 CDN（302）',
+  ministrm_proxy: 'MiniSTRM 中转',
+  emby_transcode: 'Emby 转码中转',
+  emby: 'Emby 服务器',
+  unknown: '可能经 Emby 中转',
+};
+
 export function PlaybackSessionCard({ session }: { session: ActiveSession }) {
   const [failedPosterURL, setFailedPosterURL] = useState('');
   const [failedBackdropURL, setFailedBackdropURL] = useState('');
@@ -112,7 +120,7 @@ export function PlaybackSessionCard({ session }: { session: ActiveSession }) {
       : session.play_method === 'DirectStream'
         ? '直接串流'
         : '直接播放';
-  const transferLabel = session.is_strm ? '客户端直连 CDN，不经过服务器' : '直连 Emby 服务器';
+  const transferMode = session.transfer_mode ?? (session.is_strm ? 'unknown' : 'emby');
   const videoParts = [session.video_resolution, session.video_codec ? `(${session.video_codec})` : ''].filter(Boolean).join(' ');
   const audioParts = [session.audio_language, [session.audio_codec, session.audio_channels].filter(Boolean).join(' ')]
     .filter(Boolean)
@@ -216,7 +224,11 @@ export function PlaybackSessionCard({ session }: { session: ActiveSession }) {
                 <span className="truncate font-mono text-[11px] text-muted-foreground">{fileName || session.container || '—'}</span>
               </span>
             </CardRow>
-            <CardRow label="传输">{transferLabel}</CardRow>
+            <CardRow label="传输">
+              <span title={transferMode === 'unknown' ? '未匹配到本次播放的反代视频请求，无法确认传输路径。' : undefined}>
+                {transferLabels[transferMode]}
+              </span>
+            </CardRow>
             <CardRow label="视频">{[videoParts, playLabel].filter(Boolean).join(' · ') || playLabel}</CardRow>
             <CardRow label="音频">{[audioParts, playLabel].filter(Boolean).join(' · ') || '—'}</CardRow>
           </div>

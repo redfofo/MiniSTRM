@@ -323,6 +323,7 @@ func TestEmbyPlaybackInfoPreservesPlaySessionAndUserID(t *testing.T) {
 	ms, _ := sources[0].(map[string]any)
 	directURL, _ := ms["DirectStreamUrl"].(string)
 	if !strings.Contains(directURL, "/redirect/p/pc_demo/Movie.mkv?") ||
+		!strings.Contains(directURL, "ItemId=101") ||
 		!strings.Contains(directURL, "PlaySessionId=ps-abc-123") ||
 		!strings.Contains(directURL, "UserId=user-999") {
 		t.Fatalf("expected PlaySessionId and UserId preserved in DirectStreamUrl, got %q", directURL)

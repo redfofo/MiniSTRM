@@ -56,6 +56,7 @@ type Server struct {
 	upload        *upload.Service
 	lifecycle      *lifecycle.Service
 	embyClient     *emby.Client
+	transfers      transferTracker
 	notifier       *notify.Notifier
 	clientFactory  func(cookieOrRef string) *pan115.Client
 	qr              *pan115.QRLoginManager
@@ -167,6 +168,9 @@ func (s *Server) applyEmbyUpstream(raw string) error {
 	}
 	s.cfgMu.Lock()
 	s.embyProxy = rp
+	if s.cfg.EmbyUpstream != trimmed {
+		s.transfers.reset()
+	}
 	s.cfg.EmbyUpstream = trimmed
 	s.cfgMu.Unlock()
 	return nil
@@ -397,11 +401,16 @@ func (s *Server) handleRedirect(w http.ResponseWriter, r *http.Request) {
 	}
 	if delivery.CanRedirect() {
 		s.logger.Info("直链 302 跳转", "file", fileName, "pickcode", pickCode, "client", pctx.ClientName, "mode", delivery.Mode())
-		w.Header().Set("Cache-Control", "no-store")
-		http.Redirect(w, r, delivery.Link.URL, http.StatusFound)
+		s.redirectToCDN(w, r, delivery)
 		return
 	}
 	s.streamDelivery(w, r, delivery, fileName)
+}
+
+func (s *Server) redirectToCDN(w http.ResponseWriter, r *http.Request, delivery playback.Delivery) {
+	w.Header().Set("Cache-Control", "no-store")
+	http.Redirect(w, r, delivery.Link.URL, http.StatusFound)
+	s.transfers.record(r, delivery.Context, "cdn_redirect")
 }
 
 func (s *Server) streamDelivery(w http.ResponseWriter, r *http.Request, delivery playback.Delivery, filename string) {
@@ -431,8 +440,7 @@ func (s *Server) streamDelivery(w http.ResponseWriter, r *http.Request, delivery
 				if rerr == nil {
 					delivery = next
 					if delivery.CanRedirect() {
-						w.Header().Set("Cache-Control", "no-store")
-						http.Redirect(w, r, delivery.Link.URL, http.StatusFound)
+						s.redirectToCDN(w, r, delivery)
 						return
 					}
 					continue
@@ -453,8 +461,7 @@ func (s *Server) streamDelivery(w http.ResponseWriter, r *http.Request, delivery
 			if rerr == nil {
 				delivery = next
 				if delivery.CanRedirect() {
-					w.Header().Set("Cache-Control", "no-store")
-					http.Redirect(w, r, delivery.Link.URL, http.StatusFound)
+					s.redirectToCDN(w, r, delivery)
 					return
 				}
 				continue
@@ -476,6 +483,9 @@ func (s *Server) streamDelivery(w http.ResponseWriter, r *http.Request, delivery
 			w.Header().Set("X-MiniSTRM-Filename", url.QueryEscape(filename))
 		}
 		w.WriteHeader(resp.StatusCode)
+		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent {
+			s.transfers.record(r, delivery.Context, "ministrm_proxy")
+		}
 		if r.Method != http.MethodHead {
 			_, _ = io.Copy(w, resp.Body)
 		}
@@ -486,23 +496,22 @@ func (s *Server) streamDelivery(w http.ResponseWriter, r *http.Request, delivery
 func (s *Server) handleEmbySessionEvent(stopped bool, stripPrefix string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		pctx := playback.BuildContext(r, s.configSnapshot().TrustedProxyIPs, "")
-		playSessionID := pctx.PlaySessionID
+		var event struct {
+			PlaySessionID string `json:"PlaySessionId"`
+			ItemID        string `json:"ItemId"`
+		}
 		if r.Body != nil {
 			body, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
 			if err == nil && len(body) > 0 {
-				var payload map[string]any
-				if json.Unmarshal(body, &payload) == nil {
-					if v, ok := payload["PlaySessionId"].(string); ok && strings.TrimSpace(v) != "" {
-						playSessionID = strings.TrimSpace(v)
-					} else if v, ok := payload["playSessionId"].(string); ok && strings.TrimSpace(v) != "" {
-						playSessionID = strings.TrimSpace(v)
-					}
+				if json.Unmarshal(body, &event) == nil && strings.TrimSpace(event.PlaySessionID) != "" {
+					pctx.PlaySessionID = strings.TrimSpace(event.PlaySessionID)
 				}
 				r.Body = io.NopCloser(strings.NewReader(string(body)))
 				r.ContentLength = int64(len(body))
 			}
 		}
-		s.playback.NoteEmbySessionEvent(playSessionID, stopped)
+		s.playback.NoteEmbySessionEvent(pctx.PlaySessionID, stopped)
+		s.transfers.sessionEvent(r, pctx, event.ItemID, stopped)
 		rp := s.getEmbyProxy()
 		if rp == nil {
 			w.WriteHeader(http.StatusNoContent)
@@ -538,6 +547,9 @@ func (s *Server) handleEmbyVideoProxy(stripPrefix string) http.HandlerFunc {
 					r2 := r.Clone(r.Context())
 					u := *r.URL
 					u.Path = "/redirect/p/" + url.PathEscape(pickCode) + "/" + strm.EncodeRFC3986Segment(fileName)
+					q := u.Query()
+					q.Set("ItemId", itemID)
+					u.RawQuery = q.Encode()
 					r2.URL = &u
 					s.handleRedirect(w, r2)
 					return
@@ -708,6 +720,7 @@ func (s *Server) handleEmbyPlaybackInfo(w http.ResponseWriter, r *http.Request) 
 					}
 					directURL := "/redirect/p/" + url.PathEscape(pc) + "/" + strm.EncodeRFC3986Segment(fileName)
 					q := url.Values{}
+					q.Set("ItemId", path.Base(path.Dir(targetPath)))
 					if playSessionID != "" {
 						q.Set("PlaySessionId", playSessionID)
 					}

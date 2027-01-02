@@ -142,7 +142,7 @@ function AccountMenu() {
     queryFn: api.bootstrap,
     enabled: false,
   });
-  const version = bootstrap.data?.version || '0.2.6';
+  const version = bootstrap.data?.version || '0.2.7';
 
   async function signOut() {
     if (loggingOut) return;

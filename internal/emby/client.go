@@ -366,6 +366,9 @@ func (c *Client) RefreshDirectories(ctx context.Context, localDirs []string) str
 // ActiveSession describes a live Emby playback session for dashboard cards.
 type ActiveSession struct {
 	ID              string  `json:"id"`
+	PlaySessionID   string  `json:"-"`
+	DeviceID        string  `json:"-"`
+	TransferMode    string  `json:"transfer_mode,omitempty"`
 	ItemID          string  `json:"item_id"`
 	Title           string  `json:"title"`
 	Subtitle        string  `json:"subtitle"`
@@ -421,6 +424,8 @@ func (c *Client) ActiveSessions(ctx context.Context) ([]ActiveSession, error) {
 
 	var raw []struct {
 		ID                  string `json:"Id"`
+		DeviceID            string `json:"DeviceId"`
+		PlaySessionID       string `json:"PlaySessionId"`
 		Client              string `json:"Client"`
 		DeviceName          string `json:"DeviceName"`
 		UserID              string `json:"UserId"`
@@ -428,6 +433,7 @@ func (c *Client) ActiveSessions(ctx context.Context) ([]ActiveSession, error) {
 		UserPrimaryImageTag string `json:"UserPrimaryImageTag"`
 		RemoteEndPoint      string `json:"RemoteEndPoint"`
 		PlayState          struct {
+			PlaySessionID string `json:"PlaySessionId"`
 			IsPaused      bool   `json:"IsPaused"`
 			PositionTicks int64  `json:"PositionTicks"`
 			PlayMethod    string `json:"PlayMethod"`
@@ -575,14 +581,20 @@ func (c *Client) ActiveSessions(ctx context.Context) ([]ActiveSession, error) {
 			backdropType = "Primary"
 		}
 
+		playSessionID := s.PlayState.PlaySessionID
+		if playSessionID == "" {
+			playSessionID = s.PlaySessionID
+		}
 		out = append(out, ActiveSession{
 			ID:              s.ID,
+			PlaySessionID:   playSessionID,
+			DeviceID:        s.DeviceID,
 			ItemID:          it.ID,
 			Title:           title,
 			Subtitle:        subtitle,
 			ItemType:        it.Type,
 			MediaPath:       mediaPath,
-			IsSTRM:          strings.HasSuffix(strings.ToLower(mediaPath), ".strm"),
+			IsSTRM:          strings.HasSuffix(strings.ToLower(it.Path), ".strm") || strings.HasSuffix(strings.ToLower(mediaPath), ".strm"),
 			Client:          s.Client,
 			DeviceName:      s.DeviceName,
 			UserID:          s.UserID,

@@ -127,8 +127,9 @@ export default function OverviewView() {
   const seriesCount = counts?.SeriesCount ?? 0;
   const episodeCount = counts?.EpisodeCount ?? 0;
   const libraryTotal = movieCount + seriesCount + episodeCount;
-  const totalRapid = st?.upload_stats?.total_rapid ?? 0;
-  const totalUpload = st?.upload_stats?.total_upload ?? 0;
+  const uploadStats = st?.upload_stats;
+  const totalRapid = uploadStats?.total_rapid ?? 0;
+  const totalUpload = uploadStats?.total_upload ?? 0;
   const uploadTotal = totalRapid + totalUpload;
   const rapidRate = uploadTotal > 0 ? Math.round((totalRapid / uploadTotal) * 100) : 0;
 
@@ -426,6 +427,7 @@ export default function OverviewView() {
 
         <Section
           id="overview-data"
+          className="@container"
           title="服务与媒体库统计"
           action={
             <Button variant="ghost" size="sm" disabled={clearingCache} onClick={() => void clearCaches()}>
@@ -434,7 +436,7 @@ export default function OverviewView() {
             </Button>
           }
         >
-          <div className="grid grid-cols-3 gap-2 sm:gap-3">
+          <div className="grid grid-cols-2 gap-2 @min-[23rem]:grid-cols-3 sm:gap-3">
             <div className="rounded-lg border p-2.5 sm:p-3">
               <div className="text-xs text-muted-foreground">Emby 电影</div>
               <div className="mt-1 text-base font-semibold tabular-nums sm:text-lg">{counts?.MovieCount ?? '—'}</div>
@@ -465,39 +467,52 @@ export default function OverviewView() {
             </div>
           </div>
 
-          <div className="grid grid-cols-3 gap-2 rounded-lg border bg-muted/30 p-3 text-center">
-            <div>
-              <div className="flex items-center justify-center gap-1 text-[11px] text-muted-foreground">
-                <Zap className="size-3 text-amber-500" />
-                今日秒传
+          <div className="@container grid grid-cols-3 gap-2 rounded-lg border bg-muted/30 p-2.5 text-center tabular-nums sm:p-3">
+            {[
+              {
+                label: '今日秒传',
+                icon: <Zap className="size-3 text-amber-500" />,
+                today: uploadStats?.today_rapid,
+                todayBytes: uploadStats?.today_rapid_bytes,
+                total: totalRapid,
+                totalBytes: uploadStats?.total_rapid_bytes,
+              },
+              {
+                label: '今日上传',
+                icon: <Upload className="size-3 text-sky-500" />,
+                today: uploadStats?.today_upload,
+                todayBytes: uploadStats?.today_upload_bytes,
+                total: totalUpload,
+                totalBytes: uploadStats?.total_upload_bytes,
+              },
+              {
+                label: '今日合计',
+                date: uploadStats?.date,
+                today: uploadStats?.today_total,
+                todayBytes: uploadStats?.today_total_bytes,
+                total: uploadStats?.total_completed,
+                totalBytes: uploadStats?.total_completed_bytes,
+              },
+            ].map((stat) => (
+              <div key={stat.label} className="min-w-0 space-y-1 text-[11px] text-muted-foreground">
+                <div className="flex items-center justify-center gap-1">
+                  {stat.icon}
+                  {stat.label}
+                  {stat.date && <span className="hidden @min-[19rem]:inline">({stat.date.slice(5)})</span>}
+                </div>
+                <div className="flex flex-col items-center justify-center gap-x-1.5 @min-[28rem]:flex-row @min-[28rem]:flex-wrap">
+                  <NumberTicker className="font-mono text-sm font-semibold text-foreground" value={stat.today ?? 0} />
+                  <span>{stat.todayBytes == null ? '—' : formatBytes(stat.todayBytes)}</span>
+                </div>
+                <div className="flex flex-col justify-center gap-x-1.5 border-t pt-1 @min-[28rem]:flex-row @min-[28rem]:flex-wrap">
+                  <span>累计 {stat.total ?? 0}</span>
+                  <span>{stat.totalBytes == null ? '—' : formatBytes(stat.totalBytes)}</span>
+                </div>
               </div>
-              <div className="font-mono text-sm font-semibold tabular-nums">
-                <NumberTicker value={st?.upload_stats?.today_rapid ?? 0} />
-              </div>
-              <div className="text-[10px] text-muted-foreground tabular-nums">累计 {totalRapid}</div>
-            </div>
-            <div>
-              <div className="flex items-center justify-center gap-1 text-[11px] text-muted-foreground">
-                <Upload className="size-3 text-sky-500" />
-                今日上传
-              </div>
-              <div className="font-mono text-sm font-semibold tabular-nums">
-                <NumberTicker value={st?.upload_stats?.today_upload ?? 0} />
-              </div>
-              <div className="text-[10px] text-muted-foreground tabular-nums">累计 {totalUpload}</div>
-            </div>
-            <div>
-              <div className="text-[11px] text-muted-foreground">
-                今日合计{st?.upload_stats?.date ? ` (${st.upload_stats.date.slice(5)})` : ''}
-              </div>
-              <div className="font-mono text-sm font-semibold tabular-nums">
-                <NumberTicker value={st?.upload_stats?.today_total ?? 0} />
-              </div>
-              <div className="text-[10px] text-muted-foreground tabular-nums">累计 {st?.upload_stats?.total_completed ?? 0}</div>
-            </div>
+            ))}
           </div>
 
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 sm:gap-3">
+          <div className="grid grid-cols-[repeat(auto-fit,minmax(min(100%,13rem),1fr))] gap-2.5 sm:gap-3">
             <Suspense fallback={<Skeleton className="h-[138px] w-full rounded-lg" />}>
               <BreakdownDonutCard
                 title="Emby 媒体库构成"
@@ -516,8 +531,8 @@ export default function OverviewView() {
                 centerValue={uploadTotal > 0 ? `${rapidRate}%` : '—'}
                 centerLabel="秒传率"
                 slices={[
-                  { name: '秒传', value: totalRapid, colorKey: 'chart-4' },
-                  { name: '普通上传', value: totalUpload, colorKey: 'chart-2' },
+                  { name: '秒传', value: totalRapid, bytes: uploadStats?.total_rapid_bytes, colorKey: 'chart-4' },
+                  { name: '普通上传', value: totalUpload, bytes: uploadStats?.total_upload_bytes, colorKey: 'chart-2' },
                 ]}
               />
             </Suspense>

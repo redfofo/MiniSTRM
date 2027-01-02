@@ -17,10 +17,12 @@ import (
 	"ministrm/internal/auth"
 	"ministrm/internal/config"
 	"ministrm/internal/database"
+	"ministrm/internal/emby"
 	"ministrm/internal/lifecycle"
 	"ministrm/internal/observability"
 	"ministrm/internal/pan115"
 	"ministrm/internal/playback"
+	"ministrm/internal/proxy"
 	syncsvc "ministrm/internal/sync"
 	"ministrm/internal/upload"
 )
@@ -122,13 +124,70 @@ func TestRedirectAndProxyRecoveryFlow(t *testing.T) {
 		t.Fatalf("expected 302 log fallback with file=Film.mkv, got %+v", entriesNoName)
 	}
 
+	// An Emby-origin fetch can get the exact same 302 as a proxy client.
+	embySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/emby/Sessions":
+			io.WriteString(w, `[{"Id":"login","DeviceId":"device-private","UserId":"u1",
+				"RemoteEndPoint":"192.0.2.1:1234","PlayState":{"PlayMethod":"DirectPlay","PlaySessionId":"ps-private"},
+				"NowPlayingItem":{"Id":"42","Path":"/死神.S01E09.strm","MediaSources":[{"Path":"http://example.com/redirect/p/pc1/Film.mkv"}]}}]`)
+		case "/Items":
+			io.WriteString(w, `{"Items":[{"Path":"http://example.com/redirect/p/pc1/Film.mkv"}]}`)
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer embySrv.Close()
+	srv.SetEmbyClient(emby.NewClient(embySrv.URL, "key", "", nil))
+	srv.cfg.EmbyAPIKey = "key"
+	if err := srv.applyEmbyUpstream(embySrv.URL); err != nil {
+		t.Fatal(err)
+	}
+	gateway, err := proxy.NewEmbyGateway(embySrv.URL, "", srv, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkActivity := func(want string) {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/activity", nil))
+		var activity struct{ Sessions []emby.ActiveSession }
+		if err := json.Unmarshal(rec.Body.Bytes(), &activity); err != nil || len(activity.Sessions) != 1 ||
+			!activity.Sessions[0].IsSTRM || activity.Sessions[0].TransferMode != want || strings.Contains(rec.Body.String(), "-private") {
+			t.Fatalf("want STRM mode %s without private session identifiers, got %s", want, rec.Body.String())
+		}
+	}
+	const directURL = "/redirect/p/pc1/Film.mkv?ItemId=42&UserId=u1&PlaySessionId=ps-private"
+	for _, tc := range []struct {
+		handler           http.Handler
+		method, url, want string
+	}{
+		{srv, "GET", directURL, "unknown"},
+		{gateway, "HEAD", directURL, "unknown"},
+		{gateway, "GET", "/Videos/42/stream?UserId=u1", "cdn_redirect"},
+		{gateway, "GET", directURL, "cdn_redirect"},
+	} {
+		res := httptest.NewRecorder()
+		tc.handler.ServeHTTP(res, httptest.NewRequest(tc.method, tc.url, nil))
+		if res.Code != http.StatusFound {
+			t.Fatalf("%s %s: status %d", tc.method, tc.url, res.Code)
+		}
+		checkActivity(tc.want)
+		if tc.want == "cdn_redirect" {
+			gateway.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/Sessions/Playing/Stopped?UserId=u1",
+				strings.NewReader(`{"PlaySessionId":"ps-private","ItemId":"42"}`)))
+			checkActivity("unknown")
+		}
+	}
+
 	// 2. Proxy mode with extra CDN header: explicit refresh forces re-resolve; first hit returns 403 -> automatic refresh -> 206 partial content
 	mode.Store("proxy")
-	req2 := httptest.NewRequest(http.MethodGet, "/redirect/p/pc1/Film.mkv?refresh=1", nil)
+	req2 := httptest.NewRequest(http.MethodGet, directURL+"&refresh=1", nil)
 	req2.Header.Set("User-Agent", "Infuse/8")
 	req2.Header.Set("Range", "bytes=2-5")
 	rec2 := httptest.NewRecorder()
-	srv.ServeHTTP(rec2, req2)
+	gateway.ServeHTTP(rec2, req2)
+	checkActivity("ministrm_proxy")
 	if rec2.Code != http.StatusPartialContent || rec2.Body.String() != "2345" {
 		t.Fatalf("expected recovered 206 '2345', got status=%d body=%q", rec2.Code, rec2.Body.String())
 	}
