@@ -15,7 +15,7 @@ import (
 )
 
 // SchemaVersion is the SQLite PRAGMA user_version written for new databases.
-const SchemaVersion = 17
+const SchemaVersion = 18
 
 // UTCNow returns an ISO-8601 UTC timestamp matching Python's datetime.now(UTC).isoformat().
 func UTCNow() string {
@@ -470,6 +470,18 @@ CREATE TABLE IF NOT EXISTS pan115_dir_cache (
     FOREIGN KEY (account_id) REFERENCES accounts(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_pan115_dir_cache_parent ON pan115_dir_cache(account_id, parent_id);
+
+CREATE TABLE IF NOT EXISTS active_playback_routes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    play_session_id TEXT NOT NULL DEFAULT '',
+    item_id TEXT NOT NULL DEFAULT '',
+    user_id TEXT NOT NULL DEFAULT '',
+    device_id TEXT NOT NULL DEFAULT '',
+    client_ip TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL,
+    seen_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_active_playback_routes_seen ON active_playback_routes(seen_at);
 `
 
 const uploadSchema = `

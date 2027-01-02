@@ -158,12 +158,18 @@ func TestRedirectAndProxyRecoveryFlow(t *testing.T) {
 		}
 	}
 	const directURL = "/redirect/p/pc1/Film.mkv?ItemId=42&UserId=u1&PlaySessionId=ps-private"
+	// During startup grace period, an unmatched STRM session reports pending.
+	checkActivity("pending")
+	// Advance past startup grace period to test deterministic direct_origin detection.
+	srv.transfers.mu.Lock()
+	srv.transfers.startedAt = time.Now().Add(-time.Minute)
+	srv.transfers.mu.Unlock()
 	for _, tc := range []struct {
 		handler           http.Handler
 		method, url, want string
 	}{
-		{srv, "GET", directURL, "unknown"},
-		{gateway, "HEAD", directURL, "unknown"},
+		{srv, "GET", directURL, "direct_origin"},
+		{gateway, "HEAD", directURL, "direct_origin"},
 		{gateway, "GET", "/Videos/42/stream?UserId=u1", "cdn_redirect"},
 		{gateway, "GET", directURL, "cdn_redirect"},
 	} {
@@ -176,9 +182,14 @@ func TestRedirectAndProxyRecoveryFlow(t *testing.T) {
 		if tc.want == "cdn_redirect" {
 			gateway.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/Sessions/Playing/Stopped?UserId=u1",
 				strings.NewReader(`{"PlaySessionId":"ps-private","ItemId":"42"}`)))
-			checkActivity("unknown")
+			checkActivity("direct_origin")
 		}
 	}
+
+	// Progress heartbeat arriving via proxy without prior stream GET marks session as proxy_only.
+	gateway.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", "/Sessions/Playing/Progress?UserId=u1",
+		strings.NewReader(`{"PlaySessionId":"ps-private","ItemId":"42"}`)))
+	checkActivity("proxy_only")
 
 	// 2. Proxy mode with extra CDN header: explicit refresh forces re-resolve; first hit returns 403 -> automatic refresh -> 206 partial content
 	mode.Store("proxy")

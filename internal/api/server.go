@@ -118,6 +118,7 @@ func NewServer(
 		embyProxy:  embyProxy,
 		mux:        http.NewServeMux(),
 	}
+	s.transfers.init(db, time.Now())
 	s.registerRoutes()
 	s.registerCompatRoutes()
 	s.registerOpenAuthRoutes()
@@ -511,7 +512,11 @@ func (s *Server) handleEmbySessionEvent(stopped bool, stripPrefix string) http.H
 			}
 		}
 		s.playback.NoteEmbySessionEvent(pctx.PlaySessionID, stopped)
-		s.transfers.sessionEvent(r, pctx, event.ItemID, stopped)
+		itemID := strings.TrimSpace(event.ItemID)
+		if itemID == "" {
+			itemID = strings.TrimSpace(r.URL.Query().Get("ItemId"))
+		}
+		s.transfers.sessionEvent(r, pctx, itemID, stopped)
 		rp := s.getEmbyProxy()
 		if rp == nil {
 			w.WriteHeader(http.StatusNoContent)
@@ -734,6 +739,7 @@ func (s *Server) handleEmbyPlaybackInfo(w http.ResponseWriter, r *http.Request) 
 					rewritten = true
 				}
 				if rewritten {
+					s.transfers.recordProxySeen(r, reqCtx, path.Base(path.Dir(targetPath)), playSessionID)
 					if out, merr := json.Marshal(payload); merr == nil {
 						body = out
 					}

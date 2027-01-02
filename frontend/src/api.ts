@@ -178,7 +178,14 @@ export interface ActiveSession {
   item_type: string;
   media_path: string;
   is_strm: boolean;
-  transfer_mode?: 'cdn_redirect' | 'ministrm_proxy' | 'emby_transcode' | 'emby' | 'unknown';
+  transfer_mode?:
+    | 'cdn_redirect'
+    | 'ministrm_proxy'
+    | 'emby_transcode'
+    | 'emby'
+    | 'proxy_only'
+    | 'direct_origin'
+    | 'pending';
   client: string;
   device_name: string;
   user_id?: string;

@@ -102,11 +102,19 @@ function ProgressFooter({
 }
 
 const transferLabels = {
-  cdn_redirect: '已跳转至 CDN（302）',
+  cdn_redirect: 'CDN 直连',
   ministrm_proxy: 'MiniSTRM 中转',
-  emby_transcode: 'Emby 转码中转',
-  emby: 'Emby 服务器',
-  unknown: '可能经 Emby 中转',
+  emby_transcode: 'Emby 转码',
+  emby: '本地文件',
+  proxy_only: '反代接入（未捕获流请求）',
+  direct_origin: 'Emby 源端口',
+  pending: '待确认',
+};
+
+const transferTips: Partial<Record<keyof typeof transferLabels, string>> = {
+  proxy_only: '已在反代端口收到该会话的播放或进度请求，但未捕获到起播时的视频请求。',
+  direct_origin: '未在反代端口观测到该会话的任何播放、进度或视频请求。',
+  pending: '服务刚启动，等待下一次播放请求确认传输路径。',
 };
 
 export function PlaybackSessionCard({ session }: { session: ActiveSession }) {
@@ -120,7 +128,7 @@ export function PlaybackSessionCard({ session }: { session: ActiveSession }) {
       : session.play_method === 'DirectStream'
         ? '直接串流'
         : '直接播放';
-  const transferMode = session.transfer_mode ?? (session.is_strm ? 'unknown' : 'emby');
+  const transferMode = session.transfer_mode ?? (session.is_strm ? 'direct_origin' : 'emby');
   const videoParts = [session.video_resolution, session.video_codec ? `(${session.video_codec})` : ''].filter(Boolean).join(' ');
   const audioParts = [session.audio_language, [session.audio_codec, session.audio_channels].filter(Boolean).join(' ')]
     .filter(Boolean)
@@ -225,7 +233,7 @@ export function PlaybackSessionCard({ session }: { session: ActiveSession }) {
               </span>
             </CardRow>
             <CardRow label="传输">
-              <span title={transferMode === 'unknown' ? '未匹配到本次播放的反代视频请求，无法确认传输路径。' : undefined}>
+              <span title={transferTips[transferMode]}>
                 {transferLabels[transferMode]}
               </span>
             </CardRow>
