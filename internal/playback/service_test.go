@@ -179,6 +179,48 @@ func TestRecordPlaybackMergesReusedDirectLink(t *testing.T) {
 	if recs[1].ResolveMS != 279 || recs[1].ReuseCount != 3 {
 		t.Fatalf("expected merged record resolve=279 reuse=3, got %+v", recs[1])
 	}
+
+	// Different users / IPs / proxy entry sharing the same cached direct link stay separate records.
+	base := PlaybackRecordMeta{
+		PickCode: "pc2", FilePath: "/show/ep4.mkv", Client: "Infuse-Library", Mode: "115直连",
+		LinkURL: "https://cdn.example/shared", ResolveMS: 120,
+		EmbyUserID: "u1", UserName: "Beans", ClientIP: "116.11.65.34", DeviceName: "Apple TV",
+		DeviceID: "dev1", UserAgent: "Infuse/8", AccountName: "主账号", FileSize: 1024, ViaProxy: true, DeliveryMode: "cdn_redirect",
+	}
+	if err := svc.RecordPlaybackWithMeta(ctx, base); err != nil {
+		t.Fatal(err)
+	}
+	sameReuse := base
+	sameReuse.ResolveMS = 0
+	if err := svc.RecordPlaybackWithMeta(ctx, sameReuse); err != nil {
+		t.Fatal(err)
+	}
+	otherUser := base
+	otherUser.EmbyUserID, otherUser.UserName = "u2", "Alice"
+	if err := svc.RecordPlaybackWithMeta(ctx, otherUser); err != nil {
+		t.Fatal(err)
+	}
+	embyFetch := base
+	embyFetch.ViaProxy, embyFetch.DeliveryMode, embyFetch.ClientIP = false, "emby_fetch", "172.18.0.5"
+	if err := svc.RecordPlaybackWithMeta(ctx, embyFetch); err != nil {
+		t.Fatal(err)
+	}
+	recs, err = svc.ListRecords(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(recs) != 5 {
+		t.Fatalf("expected 5 records after distinct user/proxy inserts, got %d: %+v", len(recs), recs)
+	}
+	if recs[0].DeliveryMode != "emby_fetch" || recs[0].ViaProxy || recs[0].ClientIP != "172.18.0.5" {
+		t.Fatalf("unexpected emby_fetch record: %+v", recs[0])
+	}
+	if recs[1].UserName != "Alice" || recs[1].EmbyUserID != "u2" || recs[1].ReuseCount != 1 {
+		t.Fatalf("unexpected second user record: %+v", recs[1])
+	}
+	if recs[2].UserName != "Beans" || recs[2].ReuseCount != 2 || recs[2].AccountName != "主账号" || recs[2].FileSize != 1024 || !recs[2].ViaProxy || recs[2].DeliveryMode != "cdn_redirect" {
+		t.Fatalf("unexpected merged Beans record: %+v", recs[2])
+	}
 }
 
 func TestCleanupExpiredCopiesProtectsActiveSessionAndUsesAccountRef(t *testing.T) {

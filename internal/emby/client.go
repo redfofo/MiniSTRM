@@ -21,6 +21,7 @@ const (
 	itemCacheTTL      = 5 * time.Minute
 	negativeCacheTTL  = time.Minute
 	deviceUserTTL     = 60 * time.Second
+	userNameTTL       = 10 * time.Minute
 	maxCacheEntries   = 1024
 )
 
@@ -54,6 +55,7 @@ type Client struct {
 	cacheMu     sync.Mutex
 	itemCache   map[string]cacheEntry
 	deviceUsers map[string]cacheEntry
+	userNames   map[string]cacheEntry
 }
 
 // NewClient constructs a pooled Emby API client (ignores HTTP_PROXY env vars for LAN reliability).
@@ -72,6 +74,7 @@ func NewClient(baseURL, apiKey, rawMappings string, logger *slog.Logger) *Client
 		logger:      logger.With("logger", "ministrm.emby"),
 		itemCache:   make(map[string]cacheEntry),
 		deviceUsers: make(map[string]cacheEntry),
+		userNames:   make(map[string]cacheEntry),
 	}
 	c.SetConfig(baseURL, apiKey, rawMappings)
 	return c
@@ -117,9 +120,10 @@ func (c *Client) Configured() bool {
 func (c *Client) ClearCaches() int {
 	c.cacheMu.Lock()
 	defer c.cacheMu.Unlock()
-	n := len(c.itemCache) + len(c.deviceUsers)
+	n := len(c.itemCache) + len(c.deviceUsers) + len(c.userNames)
 	c.itemCache = make(map[string]cacheEntry)
 	c.deviceUsers = make(map[string]cacheEntry)
+	c.userNames = make(map[string]cacheEntry)
 	return n
 }
 
@@ -277,20 +281,27 @@ func (c *Client) ResolveDeviceUser(ctx context.Context, deviceID string) string 
 	var sessions []struct {
 		DeviceID string `json:"DeviceId"`
 		UserID   string `json:"UserId"`
+		UserName string `json:"UserName"`
 	}
 	if json.NewDecoder(resp.Body).Decode(&sessions) != nil {
 		return ""
 	}
-	seen := make(map[string]struct{})
+	seen := make(map[string]string)
 	for _, s := range sessions {
-		if strings.EqualFold(strings.TrimSpace(s.DeviceID), deviceID) && strings.TrimSpace(s.UserID) != "" {
-			seen[strings.TrimSpace(s.UserID)] = struct{}{}
+		uid := strings.TrimSpace(s.UserID)
+		if strings.EqualFold(strings.TrimSpace(s.DeviceID), deviceID) && uid != "" {
+			if _, ok := seen[uid]; !ok || seen[uid] == "" {
+				seen[uid] = strings.TrimSpace(s.UserName)
+			}
 		}
 	}
 	userID := ""
 	if len(seen) == 1 {
-		for u := range seen {
+		for u, name := range seen {
 			userID = u
+			if name != "" {
+				c.setUserName(u, name, userNameTTL)
+			}
 		}
 	}
 	c.cacheMu.Lock()
@@ -303,6 +314,74 @@ func (c *Client) ResolveDeviceUser(ctx context.Context, deviceID string) string 
 	c.deviceUsers[key] = cacheEntry{value: userID, expiresAt: time.Now().Add(deviceUserTTL)}
 	c.cacheMu.Unlock()
 	return userID
+}
+
+func (c *Client) setUserName(userID, userName string, ttl time.Duration) {
+	key := strings.ToLower(strings.TrimSpace(userID))
+	if key == "" {
+		return
+	}
+	c.cacheMu.Lock()
+	defer c.cacheMu.Unlock()
+	if len(c.userNames) >= maxCacheEntries {
+		for k := range c.userNames {
+			delete(c.userNames, k)
+			break
+		}
+	}
+	c.userNames[key] = cacheEntry{value: strings.TrimSpace(userName), expiresAt: time.Now().Add(ttl)}
+}
+
+// ResolveUserName looks up an Emby user's display name with TTL caching.
+func (c *Client) ResolveUserName(ctx context.Context, userID string) string {
+	userID = strings.TrimSpace(userID)
+	baseURL, apiKey := c.Config()
+	if userID == "" || baseURL == "" || apiKey == "" {
+		return ""
+	}
+	key := strings.ToLower(userID)
+	now := time.Now()
+
+	c.cacheMu.Lock()
+	if ent, ok := c.userNames[key]; ok {
+		if now.Before(ent.expiresAt) {
+			c.cacheMu.Unlock()
+			return ent.value
+		}
+		delete(c.userNames, key)
+	}
+	c.cacheMu.Unlock()
+
+	endpoint := fmt.Sprintf("%s/emby/Users/%s", baseURL, url.PathEscape(userID))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return ""
+	}
+	req.Header.Set("X-Emby-Token", apiKey)
+	resp, err := c.httpClient.Do(req)
+	if err != nil || resp.StatusCode >= 400 {
+		if resp != nil {
+			_ = resp.Body.Close()
+		}
+		c.setUserName(userID, "", negativeCacheTTL)
+		return ""
+	}
+	defer resp.Body.Close()
+
+	var user struct {
+		Name string `json:"Name"`
+	}
+	if json.NewDecoder(resp.Body).Decode(&user) != nil {
+		c.setUserName(userID, "", negativeCacheTTL)
+		return ""
+	}
+	name := strings.TrimSpace(user.Name)
+	ttl := userNameTTL
+	if name == "" {
+		ttl = negativeCacheTTL
+	}
+	c.setUserName(userID, name, ttl)
+	return name
 }
 
 // RefreshDirectories notifies Emby of updated local STRM directories,
@@ -584,6 +663,9 @@ func (c *Client) ActiveSessions(ctx context.Context) ([]ActiveSession, error) {
 		playSessionID := s.PlayState.PlaySessionID
 		if playSessionID == "" {
 			playSessionID = s.PlaySessionID
+		}
+		if s.UserID != "" && s.UserName != "" {
+			c.setUserName(s.UserID, s.UserName, userNameTTL)
 		}
 		out = append(out, ActiveSession{
 			ID:              s.ID,

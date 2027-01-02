@@ -38,7 +38,7 @@ func TestClientCachesAndDeviceUserResolution(t *testing.T) {
 			sessHits.Add(1)
 			dev := r.URL.Query().Get("DeviceId")
 			if dev == "dev-single" {
-				_ = json.NewEncoder(w).Encode([]any{map[string]any{"DeviceId": "dev-single", "UserId": "u1"}})
+				_ = json.NewEncoder(w).Encode([]any{map[string]any{"DeviceId": "dev-single", "UserId": "u1", "UserName": "Beans"}})
 				return
 			}
 			_ = json.NewEncoder(w).Encode([]any{
@@ -83,6 +83,9 @@ func TestClientCachesAndDeviceUserResolution(t *testing.T) {
 	if got := cli.ResolveDeviceUser(ctx, "dev-single"); got != "u1" || sessHits.Load() != 1 {
 		t.Fatalf("expected cached u1 with 1 hit, got %q hits=%d", got, sessHits.Load())
 	}
+	if got := cli.ResolveUserName(ctx, "u1"); got != "Beans" {
+		t.Fatalf("expected cached user name Beans from session lookup, got %q", got)
+	}
 	if got := cli.ResolveDeviceUser(ctx, "dev-multi"); got != "" {
 		t.Fatalf("expected empty user on ambiguous multi-user device, got %q", got)
 	}
@@ -100,8 +103,8 @@ func TestClientCachesAndDeviceUserResolution(t *testing.T) {
 	if stats.PickCodeEntries != 2 || stats.DeviceUserEntries != 2 {
 		t.Fatalf("unexpected cache stats: %+v", stats)
 	}
-	if cleared := cli.ClearCaches(); cleared != 4 {
-		t.Fatalf("expected 4 cleared entries, got %d", cleared)
+	if cleared := cli.ClearCaches(); cleared != 5 {
+		t.Fatalf("expected 5 cleared entries, got %d", cleared)
 	}
 }
 

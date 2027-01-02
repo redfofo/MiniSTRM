@@ -34,6 +34,7 @@ import {
   syncModeParts,
   syncStatusLabel,
   uploadStateLabel,
+  type PlaybackRecord,
 } from '../api';
 import { queryClient } from '../query';
 import { UploadProgressCard, useActivity } from '../components/ActivityCards';
@@ -47,10 +48,98 @@ type ConfirmAction =
   | { kind: 'clear-runs'; title: string; description: string }
   | { kind: 'clear-playback'; title: string; description: string };
 
-function playbackModeLabel(mode: string) {
+function playbackModeLabel(mode: string, deliveryMode?: string) {
+  if (deliveryMode === 'cdn_redirect') return 'CDN 直连';
+  if (deliveryMode === 'ministrm_proxy') return 'MiniSTRM 中转';
+  if (deliveryMode === 'emby_fetch') return '主端口拉取';
   if (mode === '115直连') return '115 直链解析';
   if (mode === '复制播放') return '副本直链解析';
   return mode;
+}
+
+function PlaybackRecordRow({
+  rec,
+  deleting,
+  disabled,
+  onDelete,
+}: {
+  rec: PlaybackRecord;
+  deleting: boolean;
+  disabled: boolean;
+  onDelete: (id: number) => void;
+}) {
+  const [avatarFailed, setAvatarFailed] = useState(false);
+  const file = splitPath(rec.file_path);
+  const modeLabel = playbackModeLabel(rec.mode, rec.delivery_mode);
+  const badgeVariant = rec.delivery_mode === 'emby_fetch' ? 'outline' : 'secondary';
+  const showUser = Boolean(rec.user_name);
+  const avatarURL = rec.emby_user_id ? api.embyUserAvatarURL(rec.emby_user_id) : '';
+  const showAvatar = Boolean(avatarURL && !avatarFailed);
+  const clientLabel = rec.client || '未知客户端';
+  const showDevice = Boolean(rec.device_name && rec.device_name.toLowerCase() !== clientLabel.toLowerCase());
+  const clientDisplay = showDevice ? `${clientLabel} · ${rec.device_name}` : clientLabel;
+
+  return (
+    <RecordRow
+      title={
+        <span className="min-w-0 truncate" title={rec.file_path || rec.pick_code}>
+          {file.name || rec.pick_code}
+        </span>
+      }
+      meta={
+        <>
+          <Badge variant={badgeVariant} className="font-normal">
+            {modeLabel}
+          </Badge>
+          {showUser && (
+            <span className="inline-flex items-center gap-1 text-foreground/90" title={rec.emby_user_id ? `Emby 用户 ID: ${rec.emby_user_id}` : undefined}>
+              {showAvatar && (
+                <img
+                  src={avatarURL}
+                  alt=""
+                  aria-hidden="true"
+                  decoding="async"
+                  className="size-4 shrink-0 rounded-full object-cover ring-1 ring-border/60"
+                  onError={() => setAvatarFailed(true)}
+                />
+              )}
+              <span>{rec.user_name}</span>
+            </span>
+          )}
+          <span title={rec.user_agent || undefined}>{clientDisplay}</span>
+          {rec.client_ip && <span className="font-mono text-[11px] tabular-nums">{rec.client_ip}</span>}
+          <span className="font-mono text-[11px] tabular-nums">{formatLatency(rec.resolve_ms)}</span>
+          {rec.reuse_count > 0 && <span className="tabular-nums">复用 {rec.reuse_count} 次</span>}
+        </>
+      }
+      detail={
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-[11px]">
+          {file.dir && file.dir !== '/' && (
+            <span className="min-w-0 truncate" title={rec.file_path}>
+              {file.dir}
+            </span>
+          )}
+          {(rec.file_size ?? 0) > 0 && <span className="shrink-0 tabular-nums">{formatBytes(rec.file_size ?? 0)}</span>}
+          {rec.account_name && <span className="shrink-0 font-sans">{rec.account_name}</span>}
+          <span className="shrink-0 text-muted-foreground/70" title={`pickcode: ${rec.pick_code}`}>
+            #{rec.pick_code}
+          </span>
+        </div>
+      }
+      aside={<span title={formatTime(rec.last_played_at)}>{formatCompactTime(rec.last_played_at)}</span>}
+      actions={
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          title="删除记录"
+          disabled={disabled}
+          onClick={() => onDelete(rec.id)}
+        >
+          {deleting ? <Spinner /> : <Trash2 className="size-3.5 text-muted-foreground" />}
+        </Button>
+      }
+    />
+  );
 }
 
 export default function RecordsView({ defaultTab = 'uploads' }: { defaultTab?: TabKey }) {
@@ -128,7 +217,9 @@ export default function RecordsView({ defaultTab = 'uploads' }: { defaultTab?: T
     const q = search.trim().toLowerCase();
     return (playback.data?.items ?? []).filter((rec) => {
       if (!q) return true;
-      return `${rec.file_path || ''} ${rec.pick_code} ${rec.client || ''} ${rec.mode} ${playbackModeLabel(rec.mode)}`.toLowerCase().includes(q);
+      return `${rec.file_path || ''} ${rec.pick_code} ${rec.client || ''} ${rec.device_name || ''} ${rec.user_name || ''} ${rec.emby_user_id || ''} ${rec.client_ip || ''} ${rec.account_name || ''} ${rec.mode} ${rec.delivery_mode || ''} ${playbackModeLabel(rec.mode, rec.delivery_mode)}`
+        .toLowerCase()
+        .includes(q);
     });
   }, [playback.data?.items, search]);
 
@@ -659,7 +750,7 @@ export default function RecordsView({ defaultTab = 'uploads' }: { defaultTab?: T
         <Section
           id="records-playback"
           title="播放直链记录"
-          tip="直链可能由播放器或 Emby 服务器请求。仅凭解析记录无法确认客户端是否直连 CDN。"
+          tip="新记录会区分反代端口（CDN 直连 / MiniSTRM 中转）与主端口拉取；历史旧记录保留原解析标签。"
           action={
             (playback.data?.items?.length ?? 0) > 0 ? (
               <Button
@@ -685,53 +776,15 @@ export default function RecordsView({ defaultTab = 'uploads' }: { defaultTab?: T
             <EmptyState description={(playback.data?.items?.length ?? 0) > 0 ? '没有匹配的播放记录。' : '暂无播放解析记录。'} />
           ) : (
             <div className="flex flex-col gap-2">
-              {filteredPlayback.map((rec) => {
-                const file = splitPath(rec.file_path);
-                return (
-                  <RecordRow
-                    key={rec.id}
-                    title={
-                      <span className="min-w-0 truncate" title={rec.file_path || rec.pick_code}>
-                        {file.name || rec.pick_code}
-                      </span>
-                    }
-                    meta={
-                      <>
-                        <Badge variant="secondary" className="font-normal">
-                          {playbackModeLabel(rec.mode)}
-                        </Badge>
-                        <span>{rec.client || '未知客户端'}</span>
-                        <span className="font-mono text-[11px] tabular-nums">{formatLatency(rec.resolve_ms)}</span>
-                        {rec.reuse_count > 0 && <span className="tabular-nums">复用 {rec.reuse_count} 次</span>}
-                      </>
-                    }
-                    detail={
-                      <div className="flex items-center gap-2 font-mono text-[11px]">
-                        {file.dir && file.dir !== '/' && (
-                          <span className="min-w-0 truncate" title={rec.file_path}>
-                            {file.dir}
-                          </span>
-                        )}
-                        <span className="shrink-0 text-muted-foreground/70" title={`pickcode: ${rec.pick_code}`}>
-                          #{rec.pick_code}
-                        </span>
-                      </div>
-                    }
-                    aside={<span title={formatTime(rec.last_played_at)}>{formatCompactTime(rec.last_played_at)}</span>}
-                    actions={
-                      <Button
-                        variant="ghost"
-                        size="icon-sm"
-                        title="删除记录"
-                        disabled={deletingKey === `playback:${rec.id}` || clearing}
-                        onClick={() => void deletePlaybackRecord(rec.id)}
-                      >
-                        {deletingKey === `playback:${rec.id}` ? <Spinner /> : <Trash2 className="size-3.5 text-muted-foreground" />}
-                      </Button>
-                    }
-                  />
-                );
-              })}
+              {filteredPlayback.map((rec) => (
+                <PlaybackRecordRow
+                  key={rec.id}
+                  rec={rec}
+                  deleting={deletingKey === `playback:${rec.id}`}
+                  disabled={deletingKey === `playback:${rec.id}` || clearing}
+                  onDelete={(id) => void deletePlaybackRecord(id)}
+                />
+              ))}
             </div>
           )}
         </Section>

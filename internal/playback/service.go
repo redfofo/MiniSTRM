@@ -69,6 +69,7 @@ func (d Delivery) Mode() string {
 
 type mediaSource struct {
 	AccountID   int64
+	AccountName string
 	CookiePath  string
 	DownloadRef string
 	FileID      string
@@ -82,6 +83,7 @@ type mediaSource struct {
 
 type playbackTarget struct {
 	AccountID        int64
+	AccountName      string
 	CookiePath       string
 	DownloadRef      string
 	PickCode         string
@@ -127,8 +129,38 @@ type PlaybackRecord struct {
 	Status       string `json:"status"`
 	ResolveMS    int64  `json:"resolve_ms"`
 	ReuseCount   int    `json:"reuse_count"`
+	EmbyUserID   string `json:"emby_user_id"`
+	UserName     string `json:"user_name"`
+	ClientIP     string `json:"client_ip"`
+	DeviceName   string `json:"device_name"`
+	DeviceID     string `json:"device_id"`
+	UserAgent    string `json:"user_agent"`
+	AccountName  string `json:"account_name"`
+	FileSize     int64  `json:"file_size"`
+	ViaProxy     bool   `json:"via_proxy"`
+	DeliveryMode string `json:"delivery_mode"`
 	CreatedAt    string `json:"created_at"`
 	LastPlayedAt string `json:"last_played_at"`
+}
+
+// PlaybackRecordMeta holds enriched metadata persisted for a playback resolution event.
+type PlaybackRecordMeta struct {
+	PickCode     string
+	FilePath     string
+	Client       string
+	Mode         string
+	LinkURL      string
+	ResolveMS    int64
+	EmbyUserID   string
+	UserName     string
+	ClientIP     string
+	DeviceName   string
+	DeviceID     string
+	UserAgent    string
+	AccountName  string
+	FileSize     int64
+	ViaProxy     bool
+	DeliveryMode string
 }
 
 type keyedLock struct {
@@ -337,7 +369,48 @@ func (s *Service) DecideDelivery(ctx context.Context, pickCode, filePath string,
 			Target:   target,
 		}
 		if record {
-			_ = s.RecordPlayback(ctx, pickCode, filePath, pctx.ClientName, delivery.Mode(), link.URL, resolveMS)
+			userID := strings.TrimSpace(pctx.EmbyUserID)
+			userName := ""
+			if s.embyClient != nil {
+				lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+				if userID == "" && strings.TrimSpace(pctx.Identity.EmbyDeviceID) != "" {
+					userID = s.embyClient.ResolveDeviceUser(lookupCtx, pctx.Identity.EmbyDeviceID)
+				}
+				if userID != "" {
+					userName = s.embyClient.ResolveUserName(lookupCtx, userID)
+				}
+				cancel()
+			}
+			deliveryMode := "emby_fetch"
+			if pctx.ViaProxy {
+				if delivery.CanRedirect() {
+					deliveryMode = "cdn_redirect"
+				} else {
+					deliveryMode = "ministrm_proxy"
+				}
+			}
+			accountName := target.AccountName
+			if accountName == "" {
+				accountName = source.AccountName
+			}
+			_ = s.RecordPlaybackWithMeta(ctx, PlaybackRecordMeta{
+				PickCode:     pickCode,
+				FilePath:     filePath,
+				Client:       pctx.ClientName,
+				Mode:         delivery.Mode(),
+				LinkURL:      link.URL,
+				ResolveMS:    resolveMS,
+				EmbyUserID:   userID,
+				UserName:     userName,
+				ClientIP:     pctx.Identity.ClientIP,
+				DeviceName:   pctx.Identity.EmbyDeviceName,
+				DeviceID:     pctx.Identity.EmbyDeviceID,
+				UserAgent:    pctx.UserAgent,
+				AccountName:  accountName,
+				FileSize:     source.Size,
+				ViaProxy:     pctx.ViaProxy,
+				DeliveryMode: deliveryMode,
+			})
 		}
 		return delivery, nil
 	}
@@ -379,26 +452,35 @@ func (s *Service) NoteEmbySessionEvent(playSessionID string, stopped bool) {
 func (s *Service) resolveTarget(ctx context.Context, source mediaSource, embyUserID, playSessionID string) (playbackTarget, error) {
 	if embyUserID != "" {
 		var subID int64
-		var subCookie, subTemp, subAuth string
+		var subName, subCookie, subTemp, subAuth string
 		var subEnabled, subHasOpen int
 		err := s.db.QueryRow(ctx, `
-SELECT a.id, a.cookie_path, a.auth_mode, (a.access_token<>'' OR a.refresh_token<>''), a.temp_folder_path, a.enabled
+SELECT a.id, a.name, a.cookie_path, a.auth_mode, (a.access_token<>'' OR a.refresh_token<>''), a.temp_folder_path, a.enabled
 FROM emby_user_bindings b JOIN accounts a ON a.id=b.account_id
 WHERE b.emby_user_id=? AND a.role='sub' LIMIT 1`, embyUserID,
-		).Scan(&subID, &subCookie, &subAuth, &subHasOpen, &subTemp, &subEnabled)
+		).Scan(&subID, &subName, &subCookie, &subAuth, &subHasOpen, &subTemp, &subEnabled)
 		if err == nil && subEnabled != 0 {
 			subFileRef := s.accountRef(subID, subAuth, subCookie, subHasOpen != 0, pan115.OpFile)
 			subDownloadRef := s.accountRef(subID, subAuth, subCookie, subHasOpen != 0, pan115.OpDownload)
-			return s.ensureSubTransfer(ctx, source, subID, subFileRef, subDownloadRef, subTemp)
+			target, terr := s.ensureSubTransfer(ctx, source, subID, subFileRef, subDownloadRef, subTemp)
+			if terr == nil {
+				target.AccountName = subName
+			}
+			return target, terr
 		}
 	}
 
 	// Main account: first active session uses original source; concurrent additional sessions get a copy.
 	if s.admitMainSession(source, playSessionID) {
-		return s.ensureMainCopy(ctx, source, playSessionIdentity(playSessionID))
+		target, cerr := s.ensureMainCopy(ctx, source, playSessionIdentity(playSessionID))
+		if cerr == nil {
+			target.AccountName = source.AccountName
+		}
+		return target, cerr
 	}
 	return playbackTarget{
 		AccountID:   source.AccountID,
+		AccountName: source.AccountName,
 		CookiePath:  source.CookiePath,
 		DownloadRef: source.DownloadRef,
 		PickCode:    source.PickCode,
@@ -742,10 +824,10 @@ func (s *Service) lookupMediaSource(ctx context.Context, pickCode string) (*medi
 	var authMode string
 	var hasOpen int
 	err := s.db.QueryRow(ctx, `
-SELECT a.id, a.cookie_path, a.auth_mode, (a.access_token<>'' OR a.refresh_token<>''), m.file_id, m.pick_code, m.source_name, m.size, m.sha1, m.remote_path, m.source_path
+SELECT a.id, a.name, a.cookie_path, a.auth_mode, (a.access_token<>'' OR a.refresh_token<>''), m.file_id, m.pick_code, m.source_name, m.size, m.sha1, m.remote_path, m.source_path
 FROM media_files m JOIN accounts a ON a.id=m.account_id
 WHERE a.enabled=1 AND a.role='main' AND m.pick_code=? LIMIT 1`, pickCode,
-	).Scan(&src.AccountID, &src.CookiePath, &authMode, &hasOpen, &src.FileID, &src.PickCode, &src.Name, &src.Size, &src.SHA1, &src.RemotePath, &src.SourcePath)
+	).Scan(&src.AccountID, &src.AccountName, &src.CookiePath, &authMode, &hasOpen, &src.FileID, &src.PickCode, &src.Name, &src.Size, &src.SHA1, &src.RemotePath, &src.SourcePath)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -758,15 +840,31 @@ WHERE a.enabled=1 AND a.role='main' AND m.pick_code=? LIMIT 1`, pickCode,
 	return &src, nil
 }
 
-// RecordPlayback inserts a playback history row, or merges into the latest matching row when the
-// same cached direct link (link_key) is reused for the same pick_code, client, and delivery mode.
+// RecordPlayback inserts a playback history row with basic fields.
 func (s *Service) RecordPlayback(ctx context.Context, pickCode, filePath, clientName, mode, linkURL string, resolveMS int64) error {
+	return s.RecordPlaybackWithMeta(ctx, PlaybackRecordMeta{
+		PickCode:  pickCode,
+		FilePath:  filePath,
+		Client:    clientName,
+		Mode:      mode,
+		LinkURL:   linkURL,
+		ResolveMS: resolveMS,
+	})
+}
+
+// RecordPlaybackWithMeta inserts a playback history row, or merges into the latest matching row when the
+// same cached direct link (link_key) is reused for the same pick_code, client, mode, user, IP, and entry path.
+func (s *Service) RecordPlaybackWithMeta(ctx context.Context, m PlaybackRecordMeta) error {
 	now := database.UTCNow()
-	ms := max(resolveMS, 0)
+	ms := max(m.ResolveMS, 0)
 	var linkKey string
-	if strings.TrimSpace(linkURL) != "" {
-		sum := sha256.Sum256([]byte(linkURL))
+	if strings.TrimSpace(m.LinkURL) != "" {
+		sum := sha256.Sum256([]byte(m.LinkURL))
 		linkKey = hex.EncodeToString(sum[:8])
+	}
+	viaProxy := 0
+	if m.ViaProxy {
+		viaProxy = 1
 	}
 	return s.db.WithWrite(ctx, func(tx *sql.Tx) error {
 		if linkKey != "" {
@@ -774,8 +872,9 @@ func (s *Service) RecordPlayback(ctx context.Context, pickCode, filePath, client
 			err := tx.QueryRowContext(ctx, `
 SELECT id FROM playback_records
 WHERE pick_code=? AND client=? AND mode=? AND link_key=?
+  AND emby_user_id=? AND client_ip=? AND via_proxy=?
 ORDER BY id DESC LIMIT 1`,
-				pickCode, clientName, mode, linkKey,
+				m.PickCode, m.Client, m.Mode, linkKey, m.EmbyUserID, m.ClientIP, viaProxy,
 			).Scan(&existingID)
 			if err == nil {
 				_, uerr := tx.ExecContext(ctx, `
@@ -783,9 +882,26 @@ UPDATE playback_records
 SET reuse_count = reuse_count + 1,
     last_played_at = ?,
     resolve_ms = CASE WHEN resolve_ms = 0 AND ? > 0 THEN ? ELSE resolve_ms END,
-    file_path = CASE WHEN file_path = '' AND ? <> '' THEN ? ELSE file_path END
+    file_path = CASE WHEN file_path = '' AND ? <> '' THEN ? ELSE file_path END,
+    user_name = CASE WHEN user_name = '' AND ? <> '' THEN ? ELSE user_name END,
+    device_name = CASE WHEN device_name = '' AND ? <> '' THEN ? ELSE device_name END,
+    device_id = CASE WHEN device_id = '' AND ? <> '' THEN ? ELSE device_id END,
+    user_agent = CASE WHEN user_agent = '' AND ? <> '' THEN ? ELSE user_agent END,
+    account_name = CASE WHEN account_name = '' AND ? <> '' THEN ? ELSE account_name END,
+    file_size = CASE WHEN file_size = 0 AND ? > 0 THEN ? ELSE file_size END,
+    delivery_mode = CASE WHEN delivery_mode = '' AND ? <> '' THEN ? ELSE delivery_mode END
 WHERE id = ?`,
-					now, ms, ms, filePath, filePath, existingID,
+					now,
+					ms, ms,
+					m.FilePath, m.FilePath,
+					m.UserName, m.UserName,
+					m.DeviceName, m.DeviceName,
+					m.DeviceID, m.DeviceID,
+					m.UserAgent, m.UserAgent,
+					m.AccountName, m.AccountName,
+					m.FileSize, m.FileSize,
+					m.DeliveryMode, m.DeliveryMode,
+					existingID,
 				)
 				return uerr
 			}
@@ -794,9 +910,15 @@ WHERE id = ?`,
 			}
 		}
 		_, err := tx.ExecContext(ctx, `
-INSERT INTO playback_records(pick_code, file_path, remote_path, client, mode, status, link_key, resolve_ms, reuse_count, created_at, last_played_at)
-VALUES(?,?,?,?,?,'resolved',?,?,1,?,?)`,
-			pickCode, filePath, filePath, clientName, mode, linkKey, ms, now, now,
+INSERT INTO playback_records(
+    pick_code, file_path, remote_path, client, mode, status, link_key, resolve_ms, reuse_count,
+    emby_user_id, user_name, client_ip, device_name, device_id, user_agent, account_name, file_size, via_proxy, delivery_mode,
+    created_at, last_played_at
+)
+VALUES(?,?,?,?,?,'resolved',?,?,1,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			m.PickCode, m.FilePath, m.FilePath, m.Client, m.Mode, linkKey, ms,
+			m.EmbyUserID, m.UserName, m.ClientIP, m.DeviceName, m.DeviceID, m.UserAgent, m.AccountName, m.FileSize, viaProxy, m.DeliveryMode,
+			now, now,
 		)
 		return err
 	})
@@ -877,7 +999,9 @@ func (s *Service) ListRecords(ctx context.Context, limit int) ([]PlaybackRecord,
 		limit = 100
 	}
 	rows, err := s.db.Query(ctx, `
-SELECT id, pick_code, file_path, client, mode, status, resolve_ms, reuse_count, created_at, last_played_at
+SELECT id, pick_code, file_path, client, mode, status, resolve_ms, reuse_count,
+       emby_user_id, user_name, client_ip, device_name, device_id, user_agent, account_name, file_size, via_proxy, delivery_mode,
+       created_at, last_played_at
 FROM playback_records ORDER BY last_played_at DESC, id DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
@@ -886,9 +1010,15 @@ FROM playback_records ORDER BY last_played_at DESC, id DESC LIMIT ?`, limit)
 	out := make([]PlaybackRecord, 0)
 	for rows.Next() {
 		var r PlaybackRecord
-		if err := rows.Scan(&r.ID, &r.PickCode, &r.FilePath, &r.Client, &r.Mode, &r.Status, &r.ResolveMS, &r.ReuseCount, &r.CreatedAt, &r.LastPlayedAt); err != nil {
+		var viaProxy int
+		if err := rows.Scan(
+			&r.ID, &r.PickCode, &r.FilePath, &r.Client, &r.Mode, &r.Status, &r.ResolveMS, &r.ReuseCount,
+			&r.EmbyUserID, &r.UserName, &r.ClientIP, &r.DeviceName, &r.DeviceID, &r.UserAgent, &r.AccountName, &r.FileSize, &viaProxy, &r.DeliveryMode,
+			&r.CreatedAt, &r.LastPlayedAt,
+		); err != nil {
 			return nil, err
 		}
+		r.ViaProxy = viaProxy != 0
 		out = append(out, r)
 	}
 	return out, rows.Err()

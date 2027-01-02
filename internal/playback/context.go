@@ -36,6 +36,7 @@ type PlaybackRequestContext struct {
 	MediaSourceID string
 	PlaySessionID string
 	ClientName    string
+	ViaProxy      bool
 }
 
 // BuildContext parses playback identity headers and query parameters, honoring forwarded IPs

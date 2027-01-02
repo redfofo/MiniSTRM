@@ -27,6 +27,7 @@ import (
 	"ministrm/internal/outbound"
 	"ministrm/internal/pan115"
 	"ministrm/internal/playback"
+	"ministrm/internal/proxy"
 	"ministrm/internal/strm"
 	syncsvc "ministrm/internal/sync"
 	"ministrm/internal/upload"
@@ -390,6 +391,7 @@ func (s *Server) handleRedirect(w http.ResponseWriter, r *http.Request) {
 	refreshParam := strings.ToLower(r.URL.Query().Get("refresh"))
 	forceRefresh := refreshParam == "1" || refreshParam == "true" || requestWantsRefresh(r)
 	pctx := playback.BuildContext(r, s.cfg.TrustedProxyIPs, "")
+	pctx.ViaProxy = proxy.ViaEmbyGateway(r.Context())
 
 	delivery, err := s.playback.DecideDelivery(r.Context(), pickCode, filePath, pctx, forceRefresh, true)
 	if err != nil {

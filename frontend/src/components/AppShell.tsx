@@ -11,9 +11,12 @@ import {
   History,
   LayoutDashboard,
   LogOut,
+  Monitor,
+  Moon,
   RefreshCw,
   Search,
   Settings,
+  Sun,
   Tag,
   UserRound,
   type LucideIcon,
@@ -51,7 +54,7 @@ import { cn } from '@/lib/utils';
 import { api } from '../api';
 import logoUrl from '@/assets/logo.svg';
 import { useAuth } from '../auth';
-import { isDark, usePreferences } from '../preferences';
+import { isDark, usePreferences, type ThemeMode } from '../preferences';
 import { queryClient } from '../query';
 import type { RouteHandle } from '../router';
 import LoginView from '../views/LoginView';
@@ -96,8 +99,9 @@ function Brand({ className }: { className?: string }) {
 
 function StandalonePage({ children, showBrand = true }: { children: React.ReactNode; showBrand?: boolean }) {
   const theme = usePreferences((state) => state.theme);
+  const systemDark = usePreferences((state) => state.systemDark);
   const setTheme = usePreferences((state) => state.setTheme);
-  const dark = isDark(theme);
+  const dark = isDark(theme, systemDark);
 
   return (
     <div className="relative flex min-h-dvh w-full items-center justify-center overflow-hidden bg-background">
@@ -131,18 +135,23 @@ function StandalonePage({ children, showBrand = true }: { children: React.ReactN
   );
 }
 
+const themeModeOptions: { value: ThemeMode; label: string; icon: LucideIcon }[] = [
+  { value: 'light', label: '浅色', icon: Sun },
+  { value: 'dark', label: '深色', icon: Moon },
+  { value: 'system', label: '跟随系统', icon: Monitor },
+];
+
 function AccountMenu() {
   const username = useAuth((state) => state.username);
   const theme = usePreferences((state) => state.theme);
   const setTheme = usePreferences((state) => state.setTheme);
-  const dark = isDark(theme);
   const [loggingOut, setLoggingOut] = useState(false);
   const bootstrap = useQuery({
     queryKey: ['bootstrap'],
     queryFn: api.bootstrap,
     enabled: false,
   });
-  const version = bootstrap.data?.version || '0.2.8';
+  const version = bootstrap.data?.version || '0.2.9';
 
   async function signOut() {
     if (loggingOut) return;
@@ -185,11 +194,36 @@ function AccountMenu() {
           </span>
           <span className="font-mono text-xs tabular-nums text-foreground">v{version}</span>
         </div>
-        <DropdownMenuItem onSelect={(e) => { e.preventDefault(); setTheme(dark ? 'light' : 'dark'); }}>
-          <ThemeToggleIcon dark={dark} />
-          <span className="flex-1">主题切换</span>
-          <span className="text-xs text-muted-foreground">{dark ? '深色' : '浅色'}</span>
-        </DropdownMenuItem>
+        <div className="px-2 py-1.5">
+          <div
+            role="radiogroup"
+            aria-label="界面主题"
+            className="grid grid-cols-3 gap-1 rounded-lg bg-muted/60 p-1"
+          >
+            {themeModeOptions.map(({ value, label, icon: Icon }) => {
+              const active = theme === value;
+              return (
+                <button
+                  key={value}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  aria-label={label}
+                  title={label}
+                  onClick={() => setTheme(value)}
+                  className={cn(
+                    'flex h-7 items-center justify-center rounded-md transition-colors outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                    active
+                      ? 'bg-background text-foreground shadow-xs ring-1 ring-border/60'
+                      : 'text-muted-foreground hover:bg-background/50 hover:text-foreground',
+                  )}
+                >
+                  <Icon className="size-4" />
+                </button>
+              );
+            })}
+          </div>
+        </div>
         <DropdownMenuSeparator />
         <DropdownMenuItem variant="destructive" disabled={loggingOut} onSelect={() => void signOut()}>
           <LogOut />

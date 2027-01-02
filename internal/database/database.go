@@ -15,7 +15,7 @@ import (
 )
 
 // SchemaVersion is the SQLite PRAGMA user_version written for new databases.
-const SchemaVersion = 18
+const SchemaVersion = 19
 
 // UTCNow returns an ISO-8601 UTC timestamp matching Python's datetime.now(UTC).isoformat().
 func UTCNow() string {
@@ -195,6 +195,22 @@ func (db *DB) Initialize(ctx context.Context) error {
 	}
 	if err := ensureColumn(ctx, db.sqlDB, "upload_jobs", "ctime_ns", "INTEGER NOT NULL DEFAULT 0"); err != nil {
 		return fmt.Errorf("migrate upload_jobs.ctime_ns: %w", err)
+	}
+	for _, col := range []struct{ name, def string }{
+		{"emby_user_id", "TEXT NOT NULL DEFAULT ''"},
+		{"user_name", "TEXT NOT NULL DEFAULT ''"},
+		{"client_ip", "TEXT NOT NULL DEFAULT ''"},
+		{"device_name", "TEXT NOT NULL DEFAULT ''"},
+		{"device_id", "TEXT NOT NULL DEFAULT ''"},
+		{"user_agent", "TEXT NOT NULL DEFAULT ''"},
+		{"account_name", "TEXT NOT NULL DEFAULT ''"},
+		{"file_size", "INTEGER NOT NULL DEFAULT 0"},
+		{"via_proxy", "INTEGER NOT NULL DEFAULT 0"},
+		{"delivery_mode", "TEXT NOT NULL DEFAULT ''"},
+	} {
+		if err := ensureColumn(ctx, db.sqlDB, "playback_records", col.name, col.def); err != nil {
+			return fmt.Errorf("migrate playback_records.%s: %w", col.name, err)
+		}
 	}
 	if currentVersion < SchemaVersion {
 		if _, err := db.sqlDB.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d;", SchemaVersion)); err != nil {
@@ -407,6 +423,16 @@ CREATE TABLE IF NOT EXISTS playback_records (
     link_key TEXT NOT NULL DEFAULT '',
     resolve_ms INTEGER NOT NULL DEFAULT 0,
     reuse_count INTEGER NOT NULL DEFAULT 1,
+    emby_user_id TEXT NOT NULL DEFAULT '',
+    user_name TEXT NOT NULL DEFAULT '',
+    client_ip TEXT NOT NULL DEFAULT '',
+    device_name TEXT NOT NULL DEFAULT '',
+    device_id TEXT NOT NULL DEFAULT '',
+    user_agent TEXT NOT NULL DEFAULT '',
+    account_name TEXT NOT NULL DEFAULT '',
+    file_size INTEGER NOT NULL DEFAULT 0,
+    via_proxy INTEGER NOT NULL DEFAULT 0,
+    delivery_mode TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     last_played_at TEXT NOT NULL DEFAULT ''
 );

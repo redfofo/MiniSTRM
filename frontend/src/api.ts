@@ -402,6 +402,16 @@ export interface PlaybackRecord {
   status: string;
   resolve_ms?: number;
   reuse_count: number;
+  emby_user_id?: string;
+  user_name?: string;
+  client_ip?: string;
+  device_name?: string;
+  device_id?: string;
+  user_agent?: string;
+  account_name?: string;
+  file_size?: number;
+  via_proxy?: boolean;
+  delivery_mode?: 'cdn_redirect' | 'ministrm_proxy' | 'emby_fetch' | '';
   created_at: string;
   last_played_at: string;
 }
